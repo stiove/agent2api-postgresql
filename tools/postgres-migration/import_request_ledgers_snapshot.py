@@ -1,13 +1,11 @@
 """Stage the v45 API-key usage and account limiter ledgers for PostgreSQL v7."""
 
-import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Generator
 
-from import_accounts_and_kv import MAX_SQLITE_ROWID
 from import_accounts_kv_and_logs import ImportExtension
-from import_kv import ImportFailure, bytea_field, copy_row, validate_shape
+from import_kv import ImportFailure, bytea_field, copy_row, next_autoincrement_row_id, validate_shape
 
 
 LEDGERS = (
@@ -23,27 +21,13 @@ class LedgerCounts:
     account_limiter_events: int = 0
 
 
-def _next_row_id(db: sqlite3.Connection, table: str, text_fields: tuple[str, ...]) -> int:
+def _validate_ledger(db: sqlite3.Connection, table: str, text_fields: tuple[str, ...]):
     expected = [
         ("row_id", "INTEGER", 0, 1, 0),
         *((name, "TEXT", 1, 0, 0) for name in text_fields),
         *((name, "INTEGER", 1, 0, 0) for name in INTEGER_FIELDS),
     ]
     validate_shape(db, table, expected)
-    ddl = db.execute(
-        "SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()[0]
-    if not re.search(r"\brow_id\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", ddl, re.I):
-        raise ImportFailure(f"The source {table} does not use the reviewed AUTOINCREMENT identity.")
-    sequence = db.execute("SELECT seq FROM main.sqlite_sequence WHERE name = ?", (table,)).fetchmany(2)
-    if len(sequence) > 1 or (sequence and (type(sequence[0][0]) is not int or sequence[0][0] < 0)):
-        raise ImportFailure(f"The source {table} has an invalid SQLite sequence high-water mark.")
-    highest = db.execute(f"SELECT max(row_id) FROM main.{table}").fetchone()[0]
-    watermark = max(0, highest if highest is not None else 0, sequence[0][0] if sequence else 0)
-    if watermark >= MAX_SQLITE_ROWID:
-        raise ImportFailure(f"The source {table} identity is exhausted.")
-    return watermark + 1
 
 
 def ledger_chunks(
@@ -58,7 +42,8 @@ def ledger_chunks(
     inserts = []
     verifications = []
     for table, text_fields, error_code in LEDGERS:
-        next_id = _next_row_id(db, table, text_fields)
+        _validate_ledger(db, table, text_fields)
+        next_id = next_autoincrement_row_id(db, table)
         fields = ("row_id", *text_fields, *INTEGER_FIELDS)
         field_list = ", ".join(fields)
         stage = f"pg_temp.{table}_import_stage"

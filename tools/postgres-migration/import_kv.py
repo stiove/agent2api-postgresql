@@ -16,6 +16,7 @@ from snapshot_audit import SOURCE_SCHEMA_VERSION, open_snapshot
 
 
 POSTGRES_SCHEMA_VERSION = 1
+MAX_SQLITE_ROWID = 2**63 - 1
 # Must match db/postgres/migrate.rs. Keep this lock until import verification commits.
 MIGRATION_LOCK = int.from_bytes(b"A2API_DB", "big")
 PSQL_OPTIONS = [
@@ -147,6 +148,25 @@ def validate_shape(db: sqlite3.Connection, table_name: str, expected: list[tuple
         raise ImportFailure(f"The source {table_name.upper()} table is not the reviewed v45 shape.")
 
 
+def next_autoincrement_row_id(db: sqlite3.Connection, table: str) -> int:
+    """Read the next row ID after checking the shape of a reviewed table."""
+    ddl = db.execute(
+        "SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()[0]
+    if not re.search(r"\brow_id\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", ddl, re.I):
+        raise ImportFailure(f"The source {table} does not use the reviewed AUTOINCREMENT identity.")
+    sequence = db.execute("SELECT seq FROM main.sqlite_sequence WHERE name = ?", (table,)).fetchmany(2)
+    if len(sequence) > 1 or (sequence and (type(sequence[0][0]) is not int or sequence[0][0] < 0)):
+        raise ImportFailure(f"The source {table} has an invalid SQLite sequence high-water mark.")
+    quoted_table = '"' + table.replace('"', '""') + '"'
+    highest = db.execute(f"SELECT max(row_id) FROM main.{quoted_table}").fetchone()[0]
+    watermark = max(0, highest if highest is not None else 0, sequence[0][0] if sequence else 0)
+    if watermark >= MAX_SQLITE_ROWID:
+        raise ImportFailure(f"The source {table} identity is exhausted.")
+    return watermark + 1
+
+
 def extract_kv_rows(db: sqlite3.Connection) -> ExtractedKv:
     validate_shape(db, "kv", [("key", "TEXT", 0, 1, 0), ("value", "TEXT", 1, 0, 0)])
     payload = bytearray()
@@ -204,6 +224,7 @@ def run_psql(
             b"A2K10": "PostgreSQL downstream request bodies differ from the source. The transaction was rolled back.",
             b"A2K11": "PostgreSQL API key usage events differ from the source. The transaction was rolled back.",
             b"A2K12": "PostgreSQL account limiter events differ from the source. The transaction was rolled back.",
+            b"A2K13": "PostgreSQL check-in records differ from the source. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
         }
         raise ImportFailure(reasons.get(state, "PostgreSQL did not confirm the import. Check the connection and target schema."))

@@ -9,6 +9,7 @@ use sqlx::PgPool;
 
 mod accounts;
 mod assistant;
+mod checkin_records;
 mod config;
 mod logs;
 mod migrate;
@@ -113,6 +114,10 @@ impl PostgresStore {
 
     pub fn assistant(&self) -> AssistantRepository<'_> {
         AssistantRepository::new(&self.pool)
+    }
+
+    pub(crate) fn checkin_records(&self) -> checkin_records::CheckinRepository<'_> {
+        checkin_records::CheckinRepository::new(&self.pool)
     }
 
     pub fn logs(&self) -> LogRepository<'_> {

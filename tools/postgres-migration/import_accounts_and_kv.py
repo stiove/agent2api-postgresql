@@ -11,13 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from import_kv import (
-    KV_DIFFERENCE, KV_STAGE, ExtractedKv, ImportFailure, copy_row, extract_kv_rows,
+    KV_DIFFERENCE, KV_STAGE, MAX_SQLITE_ROWID, ExtractedKv, ImportFailure, copy_row, extract_kv_rows,
     is_pg_text, parse_cli, read_v45_snapshot, run_psql, transaction_start, validate_shape,
 )
 
 
 POSTGRES_SCHEMA_VERSION = 2
-MAX_SQLITE_ROWID = 2**63 - 1
 ACCOUNT_COLUMNS = [
     ("id", "TEXT", 0, 1, 0),
     ("provider", "TEXT", 1, 0, 0),
