@@ -89,6 +89,7 @@ mod routing_profiles;
 pub(crate) mod routing_workspace;
 mod sanitize_config;
 pub(crate) mod sql;
+pub(crate) mod storage;
 mod types;
 mod update_policy;
 
@@ -117,6 +118,7 @@ pub use update_policy::{
 pub(crate) use update_policy::{sync_installed_update_channel, KEY_INSTALLED_UPDATE_VERSION};
 
 use parse::*;
+use storage::{ConfigSnapshot, SqliteConfigStore};
 
 /// 运行期生效的配置快照。
 ///
@@ -511,8 +513,8 @@ fn number_u32(value: &Value) -> Option<u32> {
 /// 读配置底稿：优先统一库，**必要时回落旧文件**。
 ///
 /// ── 为什么需要回落（时序：先有鸡还是先有蛋）─────────────────
-/// `config::init()` 在 `bootstrap` 里**早于** `Db::open` 被调用，而且它必须
-/// 早：`db::migrate` 的 `import_logs` / `import_requests` / `import_debug`
+/// `config::init()` 在 `bootstrap` 里于 `Db::open` 之后、旧文件迁移之前调用：
+/// `db::migrate` 的 `import_logs` / `import_requests` / `import_debug`
 /// 三项要读 `storage_dirs()`（旧文件的候选目录）与 `retention_settings()`
 /// （日志裁剪天数），两者都来自配置快照。顺序反了，那三项就会拿默认目录去找
 /// 旧文件（找不到 → 用户的日志永远留在旧文件里）并按默认 30 天裁一次日志
@@ -534,21 +536,7 @@ fn number_u32(value: &Value) -> Option<u32> {
 /// 标记键与迁移数据在同一个事务里落（见 `sql::import_conn`），所以「标记在」
 /// 等价于「这份旧文件已经完整导入过」，是唯一可靠的判据。
 fn read_raw() -> Map<String, Value> {
-    if let Some(db) = db() {
-        if let Some((raw, migrated)) = sql::read_snapshot(&db) {
-            // 迁移未完成：库里可能只有运行期写的零星几项，其余仍在旧文件里，
-            // 因此两份都要（旧文件里的项优先，它是用户完整的旧配置）。
-            // 迁移完成后（标记在）就以库为唯一真相，不再看文件。
-            if migrated {
-                return raw;
-            }
-            return merge_legacy(raw);
-        }
-    }
-    // 库读不出来（未装入 / 锁中毒 / SQL 出错）：回落旧文件，与改造前一致。
-    // 不在这里报错：这个函数在启动极早期就会被调用，而调用方（`init`）
-    // 已经能通过 `db()` 是否为空判断降级状态。
-    read_legacy_file()
+    snapshot_from_db().unwrap_or_else(read_legacy_file)
 }
 
 /// 读旧 `{config_dir}/config.json`（缺失 / 损坏 / 类型不符都当空对象，
@@ -991,12 +979,7 @@ pub fn init(db: Option<Db>) -> RuntimeConfig {
     // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
     model_key_source::before_reload();
     plugin_task_grants::before_reload();
-    let db = db.filter(|db| {
-        // 打不开的库句柄不该装进来（`Db` 只在打开成功时才有值，这里是防御）
-        let _ = db;
-        true
-    });
-    let _ = DB.set(db);
+    let _ = CONFIG_STORE.set(db.map(SqliteConfigStore::new));
     let (snapshot, _) = publish_reload_locked(read_raw(), true);
     snapshot
 }
@@ -1029,8 +1012,7 @@ pub(crate) fn try_reload_from_db() -> bool {
 }
 
 fn snapshot_from_db() -> Option<Map<String, Value>> {
-    let db = db()?;
-    let (raw, migrated) = sql::read_snapshot(&db)?;
+    let ConfigSnapshot { raw, migrated } = config_store()?.read_snapshot().ok()?;
     Some(if migrated { raw } else { merge_legacy(raw) })
 }
 
@@ -1070,16 +1052,11 @@ pub(super) fn write_snapshot_or_recover() -> Option<RuntimeConfig> {
     snapshot
 }
 
-/// 进程级库句柄（与 `logging` / `core::debug_traffic` 同一模式）。
-///
-/// `OnceLock<Option<Db>>` 而不是 `OnceLock<Db>`：`Db::open` 可能失败，而
-/// `init` 的签名要接 `Option<Db>`（调用点手里就是它）—— 包在 `Option` 里让
-/// 「未初始化」与「初始化了但库不可用」共用同一条取值路径（都是 `None`）。
-static DB: std::sync::OnceLock<Option<Db>> = std::sync::OnceLock::new();
+/// 初始化时记录配置存储。SQLite 打开失败时仍允许内存配置。
+static CONFIG_STORE: std::sync::OnceLock<Option<SqliteConfigStore>> = std::sync::OnceLock::new();
 
-/// 进程级库句柄（未初始化或库不可用时为 `None`）
-fn db() -> Option<Db> {
-    DB.get().and_then(|slot| slot.as_ref()).cloned()
+fn config_store() -> Option<&'static SqliteConfigStore> {
+    CONFIG_STORE.get().and_then(Option::as_ref)
 }
 
 /// 读取当前生效配置的克隆。
@@ -1360,7 +1337,7 @@ pub fn cline_upstream_overrides() -> Vec<(String, String)> {
 /// `mutate` 只改内存快照；落库由本函数统一负责，避免两处都写库。
 ///
 /// 「原子」有两层：内存快照的替换是一次写锁（`CONFIG.write()`），而库那一侧
-/// 由 `sql::write_all` 的一个事务保证（多行 UPSERT + 删除要么全成、要么全不成）。
+/// 由配置存储的一个事务保证（多行 UPSERT + 删除要么全成、要么全不成）。
 static CONFIG_UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn update<F>(mutate: F) -> bool
@@ -1447,7 +1424,7 @@ fn synced_fingerprint(raw: &Map<String, Value>) -> String {
 /// 「删掉一个配置项」（`set_api_key(None)` 会 `raw.remove`）能生效。
 /// 进库后行是**逐键**存在的，如果只做 UPSERT，被删掉的键会留在库里 ——
 /// 用户下次启动会看到刚清掉的那项又回来了。所以
-/// `sql::write_all` 在同一个事务里做「逐键 UPSERT + 删掉不在 `raw` 里的配置键」，
+/// 配置存储在同一个事务里做「逐键 UPSERT + 删掉不在 `raw` 里的配置键」，
 /// 删除范围**排除** `db::schema::RESERVED_KV_KEYS`（那些是别的模块的状态）。
 ///
 /// ── 为什么成功与否都要让内存快照生效 ────────────────────────
@@ -1456,10 +1433,10 @@ fn synced_fingerprint(raw: &Map<String, Value>) -> String {
 /// 与改造前「写文件失败只打日志、不中断请求」一致：失败影响的只是
 /// 「重启后还在不在」，不该让正在跑的请求或被改的配置报错。
 ///
-/// ── 日志为什么在 {@link sql::write_all} 之外打 ──────────────
+/// ── 日志为什么在配置存储事务之外打 ──────────────
 /// `Db::with` 持的是**全局唯一那把连接锁**，而 `logging::log` 的入库那一路
 /// 要往同一个库写 `logs` 表 —— `std::sync::Mutex` 不可重入，在闭包里打日志
-/// 等于当场死锁。所以 `write_all` 只把 `Result` 交出来，这里在锁外记
+/// 等于当场死锁。所以存储层只把 `Result` 交出来，这里在锁外记
 /// （与日志库的处置相同）。
 ///
 /// 注意本函数**在日志库初始化之前就可能被调用**（`bootstrap` 里
@@ -1467,14 +1444,14 @@ fn synced_fingerprint(raw: &Map<String, Value>) -> String {
 /// 那一路会静默丢弃，只剩控制台 —— 这也正是它该用的通道（`console_line`
 /// 与 `log` 的控制台部分是同一个输出）。
 pub fn save_raw(raw: &Map<String, Value>) -> bool {
-    let Some(db) = db() else {
+    let Some(store) = config_store() else {
         crate::server::logging::log(
             "[Config]",
             "❌ 保存失败: 数据库不可用（本次改动仅内存生效）",
         );
         return false;
     };
-    match sql::write_all(&db, raw) {
+    match store.replace(raw) {
         Ok(()) => true,
         Err(error) => {
             crate::server::logging::log("[Config]", &format!("❌ 保存失败: {error}"));
@@ -2790,7 +2767,7 @@ mod auto_continue_tests {
                 });
 
                 let saved = set_auto_continue(true);
-                assert_eq!(saved, db().is_some(), "返回值只该由「落库成不成功」决定（测试进程里没有库）");
+                assert_eq!(saved, config_store().is_some(), "返回值只该由「落库成不成功」决定（测试进程里没有库）");
                 assert!(auto_continue(), "开关必须能被在线打开（轻量读取走的是解析字段）");
                 assert_eq!(current().raw()[KEY_AUTO_CONTINUE], json!(true), "底稿里必须带上这一项，否则写盘写不出它");
                 assert!(current().auto_continue(), "快照 getter 与轻量读取必须是同一个值");

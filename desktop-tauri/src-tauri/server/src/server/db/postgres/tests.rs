@@ -24,11 +24,15 @@ async fn config_replacement_preserves_reserved_state_and_is_atomic() -> Result<(
 
     let initial = config(json!({"debugMode": true, "obsoleteKey": [1, 2]}));
     first.config().replace(&initial).await?;
-    assert_eq!(second.config().load().await?, initial);
+    let snapshot = second.config().read_snapshot().await?;
+    assert_eq!(snapshot.raw, initial);
+    assert!(snapshot.migrated);
 
     let replacement = config(json!({"debugMode": false, "newKey": {"enabled": true}}));
     second.config().replace(&replacement).await?;
-    assert_eq!(first.config().load().await?, replacement);
+    let snapshot = first.config().read_snapshot().await?;
+    assert_eq!(snapshot.raw, replacement);
+    assert!(snapshot.migrated);
 
     let invalid = config(json!({"debugMode": true, "configMigrated": false}));
     assert!(first.config().replace(&invalid).await.is_err());

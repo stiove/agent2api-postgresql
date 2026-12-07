@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 
-use crate::server::config::sql::{encode_config_entry, stale_config_keys, ConfigSnapshot};
+use crate::server::config::storage::{encode_config_entry, stale_config_keys, ConfigSnapshot};
 
 pub struct ConfigRepository<'a> {
     pool: &'a PgPool,
@@ -13,12 +13,17 @@ impl<'a> ConfigRepository<'a> {
     }
 
     pub async fn load(&self) -> Result<Map<String, Value>, String> {
+        self.read_snapshot().await.map(|snapshot| snapshot.raw)
+    }
+
+    /// Read both settings and the old-file migration marker from one query.
+    pub(crate) async fn read_snapshot(&self) -> Result<ConfigSnapshot, String> {
         let rows: Vec<(String, Option<String>)> =
             sqlx::query_as("SELECT key, value FROM agent2api.kv")
                 .fetch_all(self.pool)
                 .await
                 .map_err(config_error)?;
-        Ok(ConfigSnapshot::from_rows(rows).raw)
+        Ok(ConfigSnapshot::from_rows(rows))
     }
 
     /// Replace only configuration rows. Reserved keys belong to other repositories.

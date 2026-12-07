@@ -5,9 +5,9 @@ This inventory follows the persistence paths in Agent2API `v3.6.3` (`8711222031b
 ## Current implementation
 
 - The PostgreSQL pool and migrations through version 4 support configuration, account rows, panel administrator and session state, event log pagination and retention, assistant sessions and images, and background task snapshots and claims. The gateway bootstrap currently uses SQLite. See the [PostgreSQL repositories](../desktop-tauri/src-tauri/server/src/server/db/postgres) and [isolated tests](../tests/postgres/README.md).
-- [`config/sql.rs`](../desktop-tauri/src-tauri/server/src/server/config/sql.rs) shares the typed configuration snapshot and the reserved-key and stale-key rules across storage adapters. Reading the config and migration marker uses one database snapshot. The existing SQLite config write and JSON import retain their respective replacement and upsert semantics.
+- [`config/storage.rs`](../desktop-tauri/src-tauri/server/src/server/config/storage.rs) shares the typed configuration snapshot and reserved-key rules across storage adapters. Gateway configuration startup, reload and save use the SQLite adapter. Both adapters read the config and migration marker from the same snapshot. The SQLite config write and JSON import retain their respective replacement and upsert semantics.
 - [`core/account_store/sql.rs`](../desktop-tauri/src-tauri/server/src/server/core/account_store/sql.rs) exposes the typed durable row and shares the accounts-scoped encryption and decode path. The SQLite account transactions still control credential version checks and queue order.
-- The combined v4 importer verifies KV, accounts, logs, assistant sessions and images in one transaction. Its source is a standalone SQLite v45 snapshot, and its tests use synthetic rows and attachments. See the [migration tools](../tools/postgres-migration/README.md).
+- The combined v4 importer verifies KV, accounts, logs, assistant sessions and images in one transaction. Its source is a standalone SQLite v45 snapshot. Its tests restore a PostgreSQL dump into an empty database and verify row and sequence parity using synthetic data. See the [migration tools](../tools/postgres-migration/README.md).
 
 ## Runtime domains
 
