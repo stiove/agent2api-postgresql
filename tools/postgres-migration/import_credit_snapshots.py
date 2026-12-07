@@ -73,6 +73,8 @@ def source_rows(db: sqlite3.Connection, table: str, columns: list[tuple], *, opt
                 encoded.append(None)
             elif kind == "TEXT" and isinstance(value, str):
                 encoded.append(bytea_field(value))
+            elif kind == "BLOB" and isinstance(value, bytes):
+                encoded.append(bytea_field(value))
             elif kind == "INTEGER" and type(value) is int:
                 encoded.append(str(value))
             elif kind == "REAL" and type(value) in (float, int):
