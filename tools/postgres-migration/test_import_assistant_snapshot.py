@@ -2,13 +2,14 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 
 from import_assistant_snapshot import AssistantCounts, import_into_postgres, script_chunks
-from import_kv import ImportFailure
+from import_kv import ImportFailure, PSQL_OPTIONS
 from postgres_fixture import PostgresFixture
 from test_import_accounts_and_kv import FIXTURE_ENVELOPE, make_snapshot
 from test_import_accounts_kv_and_logs import add_logs
@@ -140,6 +141,47 @@ class AssistantPostgresTests(PostgresFixture):
         finally:
             self.sql("DROP TRIGGER fixture_image_mutation ON agent2api.assistant_images")
             self.sql("DROP FUNCTION agent2api.fixture_mutate_image()")
+
+    def test_dump_restores_verified_rows_and_identity_watermarks(self):
+        add_assistant(
+            self.snapshot,
+            [("restore-session", "Fixture", "[]", None, None, 0, 0, 0)],
+            [("restore-image", "restore-session", "image/png", bytes(range(256)), 1)],
+        )
+        self.assertEqual(self.apply_snapshot()["status"], "imported")
+        secondary = "agent2api_restore_fixture"
+        admin = ["docker", "exec", self.container]
+        subprocess.run(
+            admin + ["createdb", "-U", "postgres", "--owner=agent2api_fixture", secondary],
+            check=True, capture_output=True, timeout=25,
+        )
+        self.addCleanup(
+            subprocess.run,
+            admin + ["dropdb", "-U", "postgres", secondary],
+            check=True, capture_output=True, timeout=25,
+        )
+        connection = ["-h", "127.0.0.1", "-U", "agent2api_fixture"]
+        client = self.psql[:self.psql.index("psql")]
+        archive = subprocess.run(
+            client + ["pg_dump", *connection, "-Fc", "-n", "agent2api", "agent2api_fixture"],
+            check=True, capture_output=True, timeout=25,
+        ).stdout
+        subprocess.run(
+            client + ["pg_restore", *connection, "-d", secondary, "--single-transaction", "--no-owner"],
+            input=archive, check=True, capture_output=True, timeout=25,
+        )
+        restored_psql = [*self.psql[:-1], secondary]
+        restored = import_into_postgres(self.snapshot, restored_psql, os.environ.copy())
+        self.assertEqual(restored["status"], "already_identical")
+        sequences = ["logs_id_seq", "accounts_storage_order_seq", "account_revision"]
+        for sequence in sequences:
+            with self.subTest(sequence=sequence):
+                query = f"SELECT last_value, is_called FROM agent2api.{sequence}"
+                restored_state = subprocess.run(
+                    restored_psql + PSQL_OPTIONS + ["-c", query],
+                    check=True, capture_output=True, timeout=25,
+                ).stdout.decode("utf-8").splitlines()
+                self.assertEqual(restored_state, self.sql(query))
 
 
 if __name__ == "__main__":

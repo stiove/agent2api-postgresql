@@ -27,3 +27,13 @@ Use `--container-only` to keep PostgreSQL inside the disposable container networ
 ```sh
 python tests/postgres/with_postgres.py --container-only -- sh -c 'docker run --rm --network "container:$AGENT2API_TEST_POSTGRES_CONTAINER" postgres:18-alpine psql "$AGENT2API_TEST_POSTGRES_CONTAINER_URL" -Atc "SELECT current_database()"'
 ```
+
+## SQLite gateway compatibility
+
+Pass a local, Docker-compatible Agent2API image to the gateway smoke check.
+
+```sh
+python tests/postgres/gateway_sqlite_smoke.py aimodcc/agent2api:3.6.3
+```
+
+The check starts a fresh container with SQLite selected, a private network namespace, and a new data directory in the container's writable layer. It verifies that config requests require authentication, signs in with a fixture administrator, updates the locale, and confirms the change survives a restart. It checks the SQLite file and verifies debug mode is off before and after the restart. The container's disposable filesystem and anonymous volumes are removed at the end.

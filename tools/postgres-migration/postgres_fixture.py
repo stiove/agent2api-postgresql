@@ -31,6 +31,7 @@ class PostgresFixture(unittest.TestCase):
         )
         if not re.fullmatch(r"agent2api-pg-test-[a-f0-9]{12}", inspected.stdout.strip()):
             raise RuntimeError("Repository harness must create the PostgreSQL fixture")
+        cls.container = container
         cls.psql = [
             "docker", "exec", "-i", "-e", "PGPASSWORD=fixture-app-only", "-e", "PGCLIENTENCODING=UTF8",
             container, "psql", "-h", "127.0.0.1", "-U", "agent2api_fixture", "-d", "agent2api_fixture",

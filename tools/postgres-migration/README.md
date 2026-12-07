@@ -47,6 +47,8 @@ This importer preserves the original message JSON text, title flag, nullable mod
 
 Reports include scope, status and verified counts only. These slices still leave other Agent2API tables for subsequent migrations.
 
+The v4 test suite also dumps the imported PostgreSQL schema with `pg_dump -Fc` and restores it into an empty fixture database with `pg_restore --single-transaction`. It verifies the restored rows against the SQLite snapshot and compares all three account and log sequence states. Application files and keys are outside this database archive.
+
 Run the synthetic tests from the repository root:
 
 ```sh
