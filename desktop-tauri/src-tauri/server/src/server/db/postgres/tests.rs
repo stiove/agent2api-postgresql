@@ -332,6 +332,18 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
 
     let wb_first = "user-pg-queue-first";
     let wb_second = "user-pg-queue-second";
+    let checkin_at = crate::server::logging::now_ms();
+    assert!(gateway.mark_checkin(wb_first, checkin_at));
+    assert!(gateway.mark_streak_days(wb_first, 4));
+    assert!(gateway.set_needs_relogin(wb_first, Some("fixture expired")));
+    assert!(gateway.needs_relogin(wb_first));
+    assert!(gateway.set_needs_relogin(wb_first, None));
+    assert!(gateway.mark_rate_limited(wb_first, "fixture-model", 429, None, None, "fixture").is_some());
+    assert!(gateway.clear_rate_limit(wb_first, "fixture-model"));
+    let observed = accounts.load(wb_first).await?.expect("persisted account updates").record;
+    assert_eq!(observed.checkin_at(), checkin_at);
+    assert_eq!(observed.get("streakDays"), Some(&json!(4)));
+    assert!(!gateway.needs_relogin(wb_first));
     let wb_intl = "user-pg-queue-intl";
     let order = [wb_second, wb_first, wb_intl, imported.id(), second.id()].map(str::to_owned);
     let reordered = gateway.reorder_accounts(&order).map_err(|error| error.to_string())?;

@@ -9,6 +9,7 @@ use crate::server::request_stats::{
 
 mod local_direct;
 mod model_recency;
+mod panel_reads;
 mod queries;
 mod retention;
 mod usage_report;

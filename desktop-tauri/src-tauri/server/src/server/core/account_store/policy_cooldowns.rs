@@ -2,8 +2,10 @@ use serde_json::{json, Value};
 
 use crate::server::config::error_policy::{CooldownMode, CooldownScope, ErrorKind, ErrorRule};
 use crate::server::logging;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::run_blocking;
 
-use super::{sql, state::StoredAccount, store::AccountStore, store_util::truncate_chars};
+use super::{state::StoredAccount, store::AccountStore, store_util::truncate_chars};
 
 const PROVIDER_STATE: &str = "routingProviderCooldowns";
 const DEFAULT_RETAIN_MS: i64 = 1_800_000;
@@ -167,12 +169,27 @@ impl AccountStore {
         status: i32, code: Option<i64>, reset_at: Option<i64>, message: &str, rule: &ErrorRule, floor_ms: u64,
         balance_baseline: Option<f64>) -> Option<Value> {
         let guard = self.guard();
-        let mut record = self.record_by_id(&guard, account_id)?;
+        let (mut record, revision) = self.account_for_write(&guard, account_id).ok().flatten()?;
         let now = logging::now_ms();
         let provider = record.provider().to_string();
+        if scope == CooldownScope::Provider {
+            return self.change_provider_cooldowns(&guard, |state| {
+                let previous = state.get(&provider).and_then(|models| models.get("@provider"));
+                let entry = cooldown_entry(previous, status, code, reset_at, message, rule, scope, floor_ms, now);
+                if let Some(providers) = state.as_object_mut() {
+                    providers.retain(|_, limits| {
+                        if let Some(models) = limits.as_object_mut() {
+                            models.retain(|_, entry| entry["resetAt"].as_i64().is_some_and(|at| at.saturating_add(retain_window_ms(entry)) > now));
+                            !models.is_empty()
+                        } else { false }
+                    });
+                }
+                if !state[&provider].is_object() { state[&provider] = json!({}); }
+                state[&provider]["@provider"] = entry.clone();
+                entry
+            }).ok();
+        }
         let (key, previous) = match scope {
-            CooldownScope::Provider => ("@provider".to_string(), self.with_conn(&guard, |conn| load_providers(conn)).ok()
-                .and_then(|state| state.get(&provider).and_then(|models| models.get("@provider")).cloned())),
             CooldownScope::Account => ("@account".into(), record.get("routingCooldowns").and_then(|limits| limits.get("@account")).cloned()),
             _ => (model.to_string(), record.get("rateLimits").and_then(|limits| limits.get(model)).cloned()),
         };
@@ -194,50 +211,30 @@ impl AccountStore {
                 object.insert("balanceBaseline".to_string(), json!(value));
             }
         }
-        let saved = match scope {
-            CooldownScope::Provider => self.with_conn(&guard, |conn| {
-                let mut state = load_providers(conn)?;
-                if let Some(providers) = state.as_object_mut() {
-                    providers.retain(|_, limits| {
-                        if let Some(models) = limits.as_object_mut() {
-                            models.retain(|_, entry| entry["resetAt"].as_i64().is_some_and(|at| at.saturating_add(retain_window_ms(entry)) > now));
-                            !models.is_empty()
-                        } else { false }
-                    });
-                }
-                if !state.is_object() { state = json!({}); }
-                if !state[&provider].is_object() { state[&provider] = json!({}); }
-                state[&provider][&key] = entry.clone();
-                save_providers(conn, &state)
-            }).is_ok(),
-            _ => {
-                let field = if scope == CooldownScope::Account { "routingCooldowns" } else { "rateLimits" };
-                let mut limits = record.get(field).filter(|value| value.is_object()).cloned().unwrap_or_else(|| json!({}));
-                if let Some(object) = limits.as_object_mut() {
-                    object.retain(|_, entry| entry["resetAt"].as_i64().or_else(|| entry["resetAt"].as_f64().filter(|value| value.is_finite()).map(|value| value as i64))
-                        .is_some_and(|at| at.saturating_add(retain_window_ms(entry)) > now));
-                    if object.len() >= 1024 && !object.contains_key(&key) { return None; }
-                }
-                limits[&key] = entry.clone(); record.set(field, limits); record.set_updated_at(now);
-                self.with_conn(&guard, |conn| sql::update_in_place(conn, &record)).is_ok()
-            }
-        };
-        saved.then_some(entry)
+        let field = if scope == CooldownScope::Account { "routingCooldowns" } else { "rateLimits" };
+        let mut limits = record.get(field).filter(|value| value.is_object()).cloned().unwrap_or_else(|| json!({}));
+        if let Some(object) = limits.as_object_mut() {
+            object.retain(|_, entry| entry["resetAt"].as_i64().or_else(|| entry["resetAt"].as_f64().filter(|value| value.is_finite()).map(|value| value as i64))
+                .is_some_and(|at| at.saturating_add(retain_window_ms(entry)) > now));
+            if object.len() >= 1024 && !object.contains_key(&key) { return None; }
+        }
+        limits[&key] = entry.clone();
+        record.set(field, limits);
+        record.set_updated_at(now);
+        self.save_account_edit(&guard, &record, revision).ok()?;
+        Some(entry)
     }
 
     pub(crate) fn policy_cooldown_snapshot(&self) -> PolicyCooldownState {
         let guard = self.guard();
-        let providers = self
-            .with_conn(&guard, |conn| load_providers(conn))
-            .ok()
+        let providers = self.read_provider_cooldowns(&guard).ok()
             .unwrap_or_else(|| json!({}));
         PolicyCooldownState { providers }
     }
 
     pub(crate) fn policy_cooldown_for(&self, provider: &str, model: &str) -> Option<Value> {
         let guard = self.guard();
-        self.with_conn(&guard, |conn| load_providers(conn))
-            .ok()
+        self.read_provider_cooldowns(&guard).ok()
             .and_then(|state| pick_policy_cooldown(&state, provider, model, logging::now_ms()))
     }
 
@@ -245,12 +242,9 @@ impl AccountStore {
         let guard = self.guard();
         let record = self.record_by_id(&guard, account_id).ok_or_else(|| "账号不存在".to_string())?;
         let provider = record.provider().to_string();
-        self.with_conn(&guard, |conn| {
-            let mut state = load_providers(conn)?;
+        self.change_provider_cooldowns(&guard, |state| {
             let removed = state.as_object_mut().and_then(|object| object.remove(&provider));
-            let count = removed.as_ref().and_then(Value::as_object).map_or(0, |entries| entries.len());
-            if removed.is_some() { save_providers(conn, &state)?; }
-            Ok(count)
+            removed.as_ref().and_then(Value::as_object).map_or(0, |entries| entries.len())
         }).map_err(|_| "提供商共享冷却清除失败".to_string())
     }
 
@@ -261,7 +255,7 @@ impl AccountStore {
     /// 账号级条目清掉了就报，与改动前一致。
     pub(crate) fn clear_policy_cooldown(&self, account_id: &str, model: &str) -> ClearedCooldown {
         let guard = self.guard();
-        let Some(mut record) = self.record_by_id(&guard, account_id) else { return ClearedCooldown::default() };
+        let Ok(Some((mut record, revision))) = self.account_for_write(&guard, account_id) else { return ClearedCooldown::default() };
         let now = logging::now_ms();
         let mut cleared_account = false;
         if let Some(mut limits) = record.get("routingCooldowns").filter(|value| value.is_object()).cloned() {
@@ -279,14 +273,12 @@ impl AccountStore {
                 }
                 record.set_updated_at(now);
                 // 写库失败时条目还在：不算解除
-                cleared_account &= self.with_conn(&guard, |conn| sql::update_in_place(conn, &record)).is_ok();
+                cleared_account &= self.save_account_edit(&guard, &record, revision).is_ok();
             }
         }
         let provider = record.provider().to_string();
         // 结果由写库这一步给出：任何一步出错都按未解除报
-        let cleared_shared = self.with_conn(&guard, |conn| {
-            let mut state = load_providers(conn)?;
-            let before = state.clone();
+        let cleared_shared = self.change_provider_cooldowns(&guard, |state| {
             let mut cleared = ClearedCooldown::default();
             if let Some(object) = state.get_mut(&provider).and_then(Value::as_object_mut) {
                 // 这家提供商的这个模型刚请求成功：作用于它的共享冷却已被证伪，未到期也一并解除
@@ -295,10 +287,47 @@ impl AccountStore {
                 cleared.provider = object.remove("@provider").is_some_and(|entry| in_effect(&entry));
                 if object.is_empty() { state.as_object_mut().map(|object| object.remove(&provider)); }
             }
-            if state != before { save_providers(conn, &state)?; }
-            Ok(cleared)
+            cleared
         }).unwrap_or_default();
         ClearedCooldown { account: cleared_account, ..cleared_shared }
+    }
+
+    fn read_provider_cooldowns(&self, guard: &std::sync::MutexGuard<'_, ()>) -> Result<Value, String> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let raw = run_blocking(|| store.reserved_value(PROVIDER_STATE))?;
+            return Ok(decode_providers(raw.as_deref()));
+        }
+        self.with_conn(guard, load_providers).map_err(|error| error.to_string())
+    }
+
+    fn change_provider_cooldowns<T: Send>(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        update: impl Fn(&mut Value) -> T + Send,
+    ) -> Result<T, String> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return run_blocking(move || async move {
+                for _ in 0..8 {
+                    let raw = store.reserved_value(PROVIDER_STATE).await?;
+                    let before = decode_providers(raw.as_deref());
+                    let mut state = before.clone();
+                    let result = update(&mut state);
+                    if state == before || store.compare_reserved_value(PROVIDER_STATE, raw.as_deref(), &state.to_string()).await? {
+                        return Ok(result);
+                    }
+                }
+                Err("提供商共享冷却已变更，请重试".to_string())
+            });
+        }
+        self.with_conn(guard, |conn| {
+            let before = load_providers(conn)?;
+            let mut state = before.clone();
+            let result = update(&mut state);
+            if state != before { save_providers(conn, &state)?; }
+            Ok(result)
+        }).map_err(|error| error.to_string())
     }
 }
 
@@ -335,7 +364,11 @@ pub(crate) fn cooldown_entry(previous: Option<&Value>, status: i32, code: Option
 fn load_providers(conn: &rusqlite::Connection) -> rusqlite::Result<Value> {
     use rusqlite::OptionalExtension;
     let value: Option<String> = conn.query_row("SELECT value FROM kv WHERE key = ?1", [PROVIDER_STATE], |row| row.get(0)).optional()?;
-    Ok(value.and_then(|value| serde_json::from_str(&value).ok()).filter(Value::is_object).unwrap_or_else(|| json!({})))
+    Ok(decode_providers(value.as_deref()))
+}
+
+fn decode_providers(text: Option<&str>) -> Value {
+    text.and_then(|value| serde_json::from_str(value).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
 fn save_providers(conn: &rusqlite::Connection, value: &Value) -> rusqlite::Result<()> {

@@ -8,6 +8,8 @@ use crate::server::errors::{self, GatewayError};
 use crate::server::http::{ok_json, parse_body};
 use crate::server::{logging, ServerState};
 
+const PREVIEW_WINDOW: i64 = 500;
+
 fn view() -> Result<Value, GatewayError> {
     let snapshot = client_identification::current();
     let settings = snapshot.settings.as_ref().map_err(|error| GatewayError::new(error.clone()))?;
@@ -68,16 +70,7 @@ fn preview(state: &ServerState, payload: PreviewSettings) -> Result<Value, Gatew
     if !payload.rule_id.is_empty() && !payload.config.rules.iter().any(|rule| rule.id == payload.rule_id) {
         return Err(GatewayError::bad_request("待预览的识别规则不存在"));
     }
-    // 先限制扫描窗口，再解码证据；大日志库不因一次预览做全库扫描。
-    let db = state.db().ok_or_else(|| GatewayError::new("数据库不可用，无法预览识别规则"))?;
-    let records = db.with(|conn| {
-        let mut stmt = conn.prepare("SELECT id, ts, client, client_evidence FROM \
-            (SELECT row_id, id, ts, client, client_evidence FROM requests ORDER BY row_id DESC LIMIT 500) \
-            WHERE client_evidence <> '{}' ORDER BY row_id DESC")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-    }).ok_or_else(|| GatewayError::new("读取近期请求失败"))?
-        .map_err(|error| GatewayError::new(error.to_string()))?;
+    let records = recent_records(state)?;
     let chosen = payload.config.rules.iter().find(|rule| rule.id == payload.rule_id);
     let preview_one = |old: &str, evidence: ClientEvidence| {
         let matches = chosen.is_none_or(|rule| client::rule_matches(rule, &evidence));
@@ -92,8 +85,7 @@ fn preview(state: &ServerState, payload: PreviewSettings) -> Result<Value, Gatew
     let mut scanned = 0;
     let mut matched = 0;
     let mut applied = 0;
-    for (id, ts, old, text) in records {
-        let Some(evidence) = serde_json::from_str::<ClientEvidence>(&text).ok().filter(|item| !item.method.is_empty()) else { continue; };
+    for (id, ts, old, evidence) in records {
         scanned += 1;
         let (matches, effective, mut row) = preview_one(&old, evidence.normalized());
         if !matches { continue; }
@@ -106,7 +98,31 @@ fn preview(state: &ServerState, payload: PreviewSettings) -> Result<Value, Gatew
         }
     }
     let sample = payload.sample.map(|evidence| preview_one("", evidence.normalized()).2);
-    Ok(json!({ "scanned": scanned, "matched": matched, "applied": applied, "window": 500, "samples": samples, "sample": sample }))
+    Ok(json!({ "scanned": scanned, "matched": matched, "applied": applied, "window": PREVIEW_WINDOW, "samples": samples, "sample": sample }))
+}
+
+fn recent_records(state: &ServerState) -> Result<Vec<(String, i64, String, ClientEvidence)>, GatewayError> {
+    // Limit the request window before decoding and filtering evidence.
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = state.postgres() {
+        return crate::server::db::postgres::run_blocking(|| async {
+            store.request_stats().recent_client_evidence(PREVIEW_WINDOW).await
+        })
+        .map_err(GatewayError::new);
+    }
+    let db = state.db().ok_or_else(|| GatewayError::new("数据库不可用，无法预览识别规则"))?;
+    let records = db.with(|conn| {
+        let mut stmt = conn.prepare("SELECT id, ts, client, client_evidence FROM \
+            (SELECT row_id, id, ts, client, client_evidence FROM requests ORDER BY row_id DESC LIMIT ?1) \
+            WHERE client_evidence <> '{}' ORDER BY row_id DESC")?;
+        let rows = stmt.query_map([PREVIEW_WINDOW], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }).ok_or_else(|| GatewayError::new("读取近期请求失败"))?
+        .map_err(|error| GatewayError::new(error.to_string()))?;
+    Ok(records.into_iter().filter_map(|(id, ts, old, text)| {
+        let evidence = serde_json::from_str::<ClientEvidence>(&text).ok()?;
+        (!evidence.method.is_empty()).then_some((id, ts, old, evidence))
+    }).collect())
 }
 
 pub async fn preview_settings(State(state): State<ServerState>, body: Bytes) -> Response {
