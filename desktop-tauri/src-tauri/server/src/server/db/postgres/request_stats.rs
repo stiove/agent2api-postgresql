@@ -7,6 +7,7 @@ use crate::server::request_stats::{
     RequestQuery, RetentionBounds, RunningProgress, DEFAULT_LIMIT, MAX_LIMIT,
 };
 
+mod local_direct;
 mod queries;
 mod retention;
 pub use queries::{RequestClearPreview, RequestClearResult, RequestPage, RequestSummary};

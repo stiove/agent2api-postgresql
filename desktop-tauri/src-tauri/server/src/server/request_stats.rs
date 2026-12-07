@@ -101,6 +101,10 @@ mod writer;
 pub(crate) use writer::LimiterEvent;
 mod sql;
 mod local_direct;
+#[cfg(feature = "postgres-backend")]
+pub(crate) use local_direct::{
+    gateway_candidate_matches, gateway_dedup_bounds, normalize_file_state_path, GatewayCandidate,
+};
 pub use local_direct::{
     LocalDirectAgentStats, LocalDirectFileState, LocalDirectIngestItem, LocalDirectIngestReport,
     LocalDirectReasoningCandidate, LocalDirectRef,
@@ -939,7 +943,7 @@ impl RequestStats {
 
     /// 按 `rowId` 或 `id` (+ 可选 `ts`) 读取单条请求的完整详情（含选路快照 / 尝试明细 / 敏感词 / 识别证据）。
     pub fn request_detail(&self, row_id: Option<i64>, id: Option<&str>, ts: Option<i64>) -> Option<Value> {
-        let loaded = {
+        let sqlite_load = || {
             let guard = self.guard();
             self.with_conn(&guard, |conn| {
                 let row = match row_id.filter(|value| *value > 0) {
@@ -959,7 +963,22 @@ impl RequestStats {
                 };
                 Ok(Some((row_id, entry, local_ref)))
             })
-        }?;
+            .flatten()
+        };
+        #[cfg(feature = "postgres-backend")]
+        let loaded = if let Some(postgres) = &self.postgres {
+            crate::server::db::postgres::run_blocking(|| async {
+                postgres.request_stats().detail(row_id, id, ts).await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 读取请求详情失败: {error}"))
+            .ok()
+            .flatten()
+            .map(|(row, reference)| (row.row_id, row.entry, reference))
+        } else {
+            sqlite_load()
+        };
+        #[cfg(not(feature = "postgres-backend"))]
+        let loaded = sqlite_load();
         let (row_id, entry, local_ref) = loaded?;
         let pricing = crate::server::core::model_pricing::settings();
         let mut value = entry_json(&entry, &pricing);
@@ -1039,13 +1058,23 @@ impl RequestStats {
     pub fn prune(&self) {
         let bounds = self.retention_bounds();
         let guard = self.guard();
-        let ok = self.with_conn_mut(&guard, |conn| {
+        let sqlite_prune = || self.with_conn_mut(&guard, |conn| {
             let tx = conn.transaction()?;
             sql::delete_expired_requests(&tx, bounds.requests_ms)?;
             retention::trim_requests(&tx, bounds.request_count)?;
             daily::delete_daily_before(&tx, &bounds.daily_key)?;
             tx.commit()
         }).is_some();
+        #[cfg(feature = "postgres-backend")]
+        let ok = if let Some(postgres) = &self.postgres {
+            crate::server::db::postgres::run_blocking(|| async { postgres.request_stats().prune(&bounds).await })
+                .inspect_err(|error| eprintln!("[Stats] 清理过期请求失败: {error}"))
+                .is_ok()
+        } else {
+            sqlite_prune()
+        };
+        #[cfg(not(feature = "postgres-backend"))]
+        let ok = sqlite_prune();
         if ok {
             self.filters_cache.invalidate();
             self.origin_daily_cache.invalidate();

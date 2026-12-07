@@ -3,6 +3,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::{database, row_to_record, UsageRecord, RECORD_COLUMNS};
+#[cfg(feature = "postgres-backend")]
+use super::storage_revision;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 
 struct CachedRecords {
     revision: u64,
@@ -57,6 +61,36 @@ pub(super) fn snapshot() -> Arc<HashMap<String, UsageRecord>> {
     if db.usage_revision() == revision && crate::server::db::query_cache_generation() == database {
         if let Ok(mut state) = cache.state.write() {
             *state = Some(CachedRecords { revision, database, external, checked_at: Instant::now(), records: records.clone() });
+        }
+    }
+    records
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(super) fn postgres_snapshot(db: &PostgresStore) -> Arc<HashMap<String, UsageRecord>> {
+    let cache = cache();
+    let generation = crate::server::db::query_cache_generation();
+    if let Some(records) = fresh(cache, storage_revision(), generation) {
+        return records;
+    }
+    let _build = cache.build.lock().unwrap_or_else(|error| error.into_inner());
+    let revision = storage_revision();
+    if let Some(records) = fresh(cache, revision, generation) {
+        return records;
+    }
+    let Ok(records) = run_blocking(|| async { db.usage_records().load_all().await }) else {
+        return Arc::new(HashMap::new());
+    };
+    let records = Arc::new(records);
+    if storage_revision() == revision && crate::server::db::query_cache_generation() == generation {
+        if let Ok(mut state) = cache.state.write() {
+            *state = Some(CachedRecords {
+                revision,
+                database: generation,
+                external: 0,
+                checked_at: Instant::now(),
+                records: records.clone(),
+            });
         }
     }
     records

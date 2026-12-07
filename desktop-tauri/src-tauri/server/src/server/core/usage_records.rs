@@ -33,12 +33,16 @@
 //! 日志一律在闭包之外打。
 
 use std::collections::HashMap;
+#[cfg(feature = "postgres-backend")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 
 use crate::server::core::account_store::store_util::js_truthy;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::db::Db;
 use crate::server::logging;
 
@@ -47,9 +51,19 @@ mod cache;
 /// 旧 kv 快照键（全局「定时查询积分」时代的存放处）。
 /// 保留在 `db::schema::RESERVED_KV_KEYS` 里：迁移中断（导入失败不删键）时，
 /// 配置写入的「删除已不存在的键」不能把它误清 —— 那是唯一还能重试的来源。
-const LEGACY_SNAPSHOT_KEY: &str = "usageQuerySnapshot";
+pub(crate) const LEGACY_SNAPSHOT_KEY: &str = "usageQuerySnapshot";
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum Storage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORAGE: OnceLock<Storage> = OnceLock::new();
+#[cfg(feature = "postgres-backend")]
+static POSTGRES_REVISION: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "postgres-backend")]
+static POSTGRES_OBSERVATIONS: Mutex<()> = Mutex::new(());
 
 /// 余额事实：选路跳过判定读的**内存副本**（账号 id → 最近一次成功读数）。
 #[derive(Clone, Copy, Debug)]
@@ -65,7 +79,7 @@ fn facts_slot() -> &'static Mutex<HashMap<String, BalanceFact>> {
 }
 
 /// 一条余额查询记录（读侧形状；行不存在时各字段取缺省值）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct UsageRecord {
     /// 最近一次**成功**查询的归一化余额 JSON（余额列的渲染原料）。
     pub usage: Option<Value>,
@@ -84,6 +98,16 @@ pub struct UsageRecord {
     pub query_request_id: String,
 }
 
+impl UsageRecord {
+    pub(crate) fn fill_legacy_balance(&mut self) {
+        if self.remaining.is_none() && !self.unlimited {
+            if let Some(usage) = self.usage.as_ref() {
+                (self.remaining, self.unlimited) = extract_remaining(usage);
+            }
+        }
+    }
+}
+
 /// 一次查询的**结果**（成功带 usage，失败带 error；两者都不给 = 行为未定义，
 /// 调用方保证二选一）。
 pub struct UsageOutcome {
@@ -94,13 +118,34 @@ pub struct UsageOutcome {
 }
 
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = STORAGE.set(Storage::Sqlite(db));
     migrate_legacy_snapshot();
     reload_facts();
 }
 
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(db: PostgresStore) -> Result<(), String> {
+    STORAGE.set(Storage::Postgres(db))
+        .map_err(|_| "账号余额存储已初始化".to_string())?;
+    migrate_legacy_snapshot();
+    reload_facts();
+    Ok(())
+}
+
 fn database() -> Option<&'static Db> {
-    DB.get().and_then(Option::as_ref)
+    match STORAGE.get()? {
+        Storage::Sqlite(db) => db.as_ref(),
+        #[cfg(feature = "postgres-backend")]
+        Storage::Postgres(_) => None,
+    }
+}
+
+#[cfg(feature = "postgres-backend")]
+fn postgres() -> Option<&'static PostgresStore> {
+    match STORAGE.get()? {
+        Storage::Sqlite(_) => None,
+        Storage::Postgres(db) => Some(db),
+    }
 }
 
 // ─── 读 ──────────────────────────────────────────────────────
@@ -109,27 +154,20 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
     let usage_text: Option<String> = row.get("usage")?;
     let diagnostics_text: Option<String> = row.get("diagnostics")?;
     let usage = usage_text.and_then(|text| serde_json::from_str(&text).ok());
-    let mut remaining = row.get::<_, Option<f64>>("remaining")?;
-    let mut unlimited = row.get::<_, i64>("unlimited").unwrap_or(0) != 0;
-    if remaining.is_none() && !unlimited {
-        if let Some(usage) = usage.as_ref() {
-            let (derived, derived_unlimited) = extract_remaining(usage);
-            remaining = derived;
-            unlimited = derived_unlimited;
-        }
-    }
-    Ok(UsageRecord {
+    let mut record = UsageRecord {
         usage,
         error: row.get("error")?,
         diagnostics: diagnostics_text.and_then(|text| serde_json::from_str(&text).ok()),
         code: row.get("code")?,
-        remaining,
-        unlimited,
+        remaining: row.get("remaining")?,
+        unlimited: row.get::<_, i64>("unlimited").unwrap_or(0) != 0,
         last_success_at: row.get("last_success_at").unwrap_or(0),
         last_attempt_at: row.get("last_attempt_at").unwrap_or(0),
         query_config: row.get("query_config").unwrap_or_default(),
         query_request_id: row.get("query_request_id").unwrap_or_default(),
-    })
+    };
+    record.fill_legacy_balance();
+    Ok(record)
 }
 
 const RECORD_COLUMNS: &str =
@@ -137,19 +175,14 @@ const RECORD_COLUMNS: &str =
 
 /// 某账号的最近一条记录（没有 = 全缺省：从未查过）。
 pub fn load(account_id: &str) -> UsageRecord {
-    let fallback = UsageRecord {
-        usage: None,
-        error: None,
-        diagnostics: None,
-        code: None,
-        remaining: None,
-        unlimited: false,
-        last_success_at: 0,
-        last_attempt_at: 0,
-        query_config: String::new(),
-        query_request_id: String::new(),
-    };
-    let Some(db) = database() else { return fallback };
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.usage_records().load(account_id).await })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    }
+    let Some(db) = database() else { return UsageRecord::default() };
     db.with(|conn| {
         conn.query_row(
             &format!(
@@ -162,11 +195,16 @@ pub fn load(account_id: &str) -> UsageRecord {
         .unwrap_or_default()
     })
     .flatten()
-    .unwrap_or(fallback)
+    .unwrap_or_default()
 }
 
 /// 全部记录（快照接口的组装原料）。库不可用时给空表 —— 上层按「没查过」降级。
 pub fn load_all() -> HashMap<String, UsageRecord> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.usage_records().load_all().await })
+            .unwrap_or_default();
+    }
     let Some(db) = database() else { return HashMap::new() };
     db.with(|conn| {
         let Ok(mut statement) = conn.prepare(&format!(
@@ -185,14 +223,33 @@ pub fn load_all() -> HashMap<String, UsageRecord> {
 }
 
 pub(crate) fn cached_snapshot() -> Arc<HashMap<String, UsageRecord>> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return cache::postgres_snapshot(db);
+    }
     cache::snapshot()
 }
 
 /// 余额记录表的单调修订号（库写入或切库/恢复时都会变化），供余额快照做条件跳过。
 pub(crate) fn revision() -> u64 {
-    let usage_rev = database().map(|db| db.usage_revision()).unwrap_or(0);
+    let usage_rev = storage_revision();
     let db_gen = crate::server::db::query_cache_generation();
     usage_rev ^ db_gen.rotate_left(32)
+}
+
+fn storage_revision() -> u64 {
+    #[cfg(feature = "postgres-backend")]
+    if postgres().is_some() {
+        return POSTGRES_REVISION.load(Ordering::Acquire);
+    }
+    database().map(|db| db.usage_revision()).unwrap_or(0)
+}
+
+#[cfg(feature = "postgres-backend")]
+fn notify_postgres_change() {
+    POSTGRES_REVISION.fetch_add(1, Ordering::AcqRel);
+    crate::server::core::panel_events::notify(crate::server::core::panel_events::Change::Balances);
+    crate::server::core::cloud_sync::auto_sync::on_table_change("account_usage_records");
 }
 
 /// 投影给前端快照展示的精简余额对象：保留全部界面消费字段，剔除仅作调试留档的
@@ -235,6 +292,14 @@ pub fn balance_facts() -> HashMap<String, BalanceFact> {
 /// 只推进时间戳，不动上一次的结果 —— 查询还没回来，旧读数仍是最新事实。
 pub fn mark_attempt(account_id: &str) {
     let now = logging::now_ms();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        match run_blocking(|| async { db.usage_records().mark_attempt(account_id, now).await }) {
+            Ok(()) => notify_postgres_change(),
+            Err(_) => log_attempt_failure(account_id),
+        }
+        return;
+    }
     let Some(db) = database() else { return };
     let failed = db.with_mut(|conn| {
         conn.execute(
@@ -248,8 +313,12 @@ pub fn mark_attempt(account_id: &str) {
         .is_err()
     });
     if failed != Some(false) {
-        logging::verbose("[Usage]", &format!("账号 {account_id} 余额查询占位失败（库里没记上本次尝试）"));
+        log_attempt_failure(account_id);
     }
+}
+
+fn log_attempt_failure(account_id: &str) {
+    logging::verbose("[Usage]", &format!("账号 {account_id} 余额查询占位失败（库里没记上本次尝试）"));
 }
 
 /// 写入一次查询的结果（成功覆写数值，失败只写原因 —— 见模块头的取舍）。
@@ -257,6 +326,27 @@ pub fn mark_attempt(account_id: &str) {
 /// → 摘除（不能让一个过期的旧数字把账号永久挡在选路之外）。
 pub fn write_result(account_id: &str, outcome: &UsageOutcome, query_config: &str, request_id: &str) -> bool {
     let now = logging::now_ms();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        let success = {
+            // Publish in observation order, after the durable record commits.
+            let _order = POSTGRES_OBSERVATIONS.lock().unwrap_or_else(|error| error.into_inner());
+            let Ok((success, remaining)) = run_blocking(|| async {
+                db.usage_records().write_result(account_id, outcome, query_config, request_id, now).await
+            }) else {
+                return false;
+            };
+            if success {
+                note_success(account_id, outcome, query_config, remaining);
+            }
+            notify_postgres_change();
+            success
+        };
+        if success {
+            record_credit(account_id, outcome, now);
+        }
+        return true;
+    }
     let Some(db) = database() else { return false };
     // 闭包返回 `(是否成功, 成功时提出的数字)`：失败分支只写原因、保留旧数值
     // （SQL 里就不碰 usage / remaining / last_success 三列），事实表按它更新。
@@ -311,36 +401,50 @@ pub fn write_result(account_id: &str, outcome: &UsageOutcome, query_config: &str
         }
     })
     .flatten();
-    if matches!(written, Some((true, _))) {
-        if let Some(usage) = &outcome.usage {
-            crate::server::core::limiter::sources::note(account_id, usage, query_config);
-            crate::server::core::account_order::note_usage(account_id, usage, query_config);
-            // 积分快照（本地定制）：在 `with_mut` 闭包之外调用，内部自己取库锁，不重入。
-            crate::server::core::credit_snapshots::record(account_id, usage, now);
-            crate::server::core::daily_credit_burn::record(account_id, usage, now);
-        }
-    }
-    match written {
-        // 成功且判出了数字 → 刷新事实
-        Some((true, Some(remaining))) => {
-            if let Ok(mut facts) = facts_slot().lock() {
-                facts.insert(account_id.to_string(), BalanceFact { remaining: Some(remaining) });
-            }
-        }
-        // 成功但判不出 → 摘除旧事实（unlimited / 形状变化后不再被旧数字挡路）
-        Some((true, None)) => {
-            if let Ok(mut facts) = facts_slot().lock() {
-                facts.remove(account_id);
-            }
-        }
-        // 失败（或库不可用）→ 事实保持不动（上次成功的数字继续生效，见模块头）
-        _ => {}
+    if let Some((true, remaining)) = written {
+        note_success(account_id, outcome, query_config, remaining);
+        record_credit(account_id, outcome, now);
     }
     written.is_some()
 }
 
+fn note_success(
+    account_id: &str,
+    outcome: &UsageOutcome,
+    query_config: &str,
+    remaining: Option<f64>,
+) {
+    if let Some(usage) = &outcome.usage {
+        crate::server::core::limiter::sources::note(account_id, usage, query_config);
+        crate::server::core::account_order::note_usage(account_id, usage, query_config);
+    }
+    if let Ok(mut facts) = facts_slot().lock() {
+        if remaining.is_some() {
+            facts.insert(account_id.to_string(), BalanceFact { remaining });
+        } else {
+            facts.remove(account_id);
+        }
+    }
+}
+
+fn record_credit(account_id: &str, outcome: &UsageOutcome, now: i64) {
+    if let Some(usage) = &outcome.usage {
+        // 派生记录独立取数据库锁，不能在余额事务内调用。
+        crate::server::core::credit_snapshots::record(account_id, usage, now);
+        crate::server::core::daily_credit_burn::record(account_id, usage, now);
+    }
+}
+
 /// 清掉「账号已被删除」的孤儿行（心跳循环每轮顺手一次，一条 SQL）。
 pub fn prune_orphans() {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        if run_blocking(|| async { db.usage_records().prune_orphans().await }).is_ok_and(|removed| removed > 0) {
+            notify_postgres_change();
+        }
+        crate::server::core::daily_credit_burn::prune_orphans();
+        return;
+    }
     let Some(db) = database() else { return };
     db.with_mut(|conn| {
         conn.execute(
@@ -671,6 +775,15 @@ pub fn balance_blocked(account: &Value, facts: &HashMap<String, BalanceFact>) ->
 /// 原子性：读键、逐行导入、删键在一个事务里完成，中断则整体回滚、下次启动
 /// 重试。失败只记 verbose（旧键还在，数据没丢），不阻断启动。
 fn migrate_legacy_snapshot() {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        let imported = run_blocking(|| async { db.usage_records().migrate_legacy_snapshot().await });
+        if imported.as_ref().is_ok_and(|count| *count > 0) {
+            notify_postgres_change();
+        }
+        log_legacy_migration(Some(imported));
+        return;
+    }
     let Some(db) = database() else { return };
     let imported = db.with_mut(|conn| -> Result<usize, String> {
         let text: Option<String> = conn
@@ -749,6 +862,10 @@ fn migrate_legacy_snapshot() {
             .map_err(|error| error.to_string())?;
         Ok(imported)
     });
+    log_legacy_migration(imported);
+}
+
+fn log_legacy_migration(imported: Option<Result<usize, String>>) {
     match imported {
         Some(Ok(0)) => { /* 没有旧快照（全新安装或已迁移）：无事可做 */ }
         Some(Ok(count)) => {
@@ -781,6 +898,10 @@ pub(crate) fn reload_facts() {
         .collect();
     if let Ok(mut slot) = facts_slot().lock() {
         *slot = facts;
+    }
+    #[cfg(feature = "postgres-backend")]
+    if postgres().is_some() {
+        POSTGRES_REVISION.fetch_add(1, Ordering::AcqRel);
     }
     crate::server::core::daily_credit_burn::reload();
 }

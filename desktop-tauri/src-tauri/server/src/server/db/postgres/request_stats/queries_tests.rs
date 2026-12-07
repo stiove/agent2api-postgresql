@@ -91,7 +91,7 @@ async fn combined_page_counts_match_filters_and_preserve_full_cost() -> Result<(
 
 #[tokio::test]
 #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
-async fn clear_deduplicates_raw_by_id_keeps_daily_and_protects_local_direct() -> Result<(), String>
+async fn clear_deduplicates_raw_by_id_keeps_daily_and_removes_local_refs() -> Result<(), String>
 {
     let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
         .expect("start the disposable PostgreSQL fixture");
@@ -150,23 +150,33 @@ async fn clear_deduplicates_raw_by_id_keeps_daily_and_protects_local_direct() ->
 
     let mut local = example("fixture-query-local", model, ts, 200);
     local.origin = "local_direct".into();
-    let local_id = super::super::persist_request(&mut tx, None, &local, false).await?;
-    assert!(clear_in(&mut tx, &filter, false).await.is_err());
+    super::super::persist_request(&mut tx, None, &local, false).await?;
+    sqlx::query(
+        "INSERT INTO agent2api.local_direct_refs (request_id, agent_id, source_key, ts)
+         VALUES ($1, 'fixture'::bytea, 'fixture-source'::bytea, $2)",
+    )
+    .bind(local.id.as_bytes())
+    .bind(ts)
+    .execute(&mut *tx)
+    .await
+    .map_err(storage_error)?;
     assert_eq!(matching_counts(&mut tx, &filter).await?, (2, 0));
-    sqlx::query("DELETE FROM agent2api.requests WHERE row_id = $1")
-        .bind(local_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
 
     assert_eq!(
         clear_in(&mut tx, &filter, false).await?,
         RequestClearResult {
-            deleted: 1,
+            deleted: 2,
             raw: TrafficCounts::default(),
         }
     );
     assert_eq!(matching_counts(&mut tx, &filter).await?, (0, 0));
+    let reference_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent2api.local_direct_refs WHERE request_id = $1)")
+            .bind(local.id.as_bytes())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+    assert!(!reference_exists);
     let surviving_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM agent2api.requests WHERE id = $1")
             .bind(id.as_bytes())

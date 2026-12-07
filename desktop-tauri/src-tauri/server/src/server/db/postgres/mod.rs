@@ -18,6 +18,7 @@ mod request_stats;
 mod security;
 mod tasks;
 mod traffic;
+mod usage_records;
 
 #[cfg(test)]
 mod tests;
@@ -142,5 +143,9 @@ impl PostgresStore {
 
     pub fn traffic(&self) -> TrafficRepository<'_> {
         TrafficRepository::new(&self.pool)
+    }
+
+    pub(crate) fn usage_records(&self) -> usage_records::UsageRepository<'_> {
+        usage_records::UsageRepository::new(&self.pool)
     }
 }

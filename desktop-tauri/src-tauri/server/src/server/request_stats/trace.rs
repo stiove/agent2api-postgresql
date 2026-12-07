@@ -90,6 +90,16 @@ impl RequestStats {
     }
 
     pub fn routing_trace_request(&self, id: &str, ts: Option<i64>) -> Option<Value> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            let (row, _) = crate::server::db::postgres::run_blocking(|| async {
+                postgres.request_stats().detail(None, Some(id), ts).await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 读取请求追踪详情失败: {error}"))
+            .ok()
+            .flatten()?;
+            return Some(trace_json(&row.entry, row.row_id.to_string()));
+        }
         let loaded = {
             let guard = self.guard();
             self.with_conn(&guard, |conn| {

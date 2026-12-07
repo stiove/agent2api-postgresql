@@ -46,6 +46,18 @@ pub struct RequestClearResult {
 }
 
 impl RequestStatsRepository<'_> {
+    pub(crate) async fn storage_bytes(&self) -> Result<u64, String> {
+        let bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0)::bigint
+             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'agent2api' AND c.relkind = 'r'",
+        )
+        .fetch_one(self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(bytes.max(0) as u64)
+    }
+
     /// Read the page and its counts from the same PostgreSQL snapshot.
     pub async fn query_page(&self, filter: &RequestQuery) -> Result<RequestPage, String> {
         let mut tx = begin_request_read(self.pool).await?;
@@ -111,7 +123,7 @@ impl RequestStatsRepository<'_> {
     }
 }
 
-async fn begin_request_read(pool: &PgPool) -> Result<Transaction<'_, Postgres>, String> {
+pub(super) async fn begin_request_read(pool: &PgPool) -> Result<Transaction<'_, Postgres>, String> {
     let mut tx = pool.begin().await.map_err(storage_error)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -212,24 +224,6 @@ async fn clear_in(
     filter: &RequestQuery,
     raw_only: bool,
 ) -> Result<RequestClearResult, String> {
-    if !raw_only {
-        let mut query = QueryBuilder::<Postgres>::new(
-            "SELECT EXISTS(SELECT 1 FROM agent2api.requests WHERE origin = ",
-        );
-        query.push_bind(b"local_direct".as_slice());
-        apply_filters(&mut query, filter);
-        query.push(")");
-        let local_direct = query
-            .build_query_scalar::<bool>()
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(storage_error)?;
-        if local_direct {
-            return Err(
-                "Local-direct request details require reference cleanup support".to_owned(),
-            );
-        }
-    }
     let raw = raw_counts(conn, filter, true).await?;
     if raw_only {
         return Ok(RequestClearResult {
@@ -237,6 +231,17 @@ async fn clear_in(
             raw,
         });
     }
+    let mut references = QueryBuilder::<Postgres>::new("DELETE FROM agent2api.local_direct_refs");
+    if filter.has_filters() {
+        references.push(" WHERE request_id IN (SELECT id FROM agent2api.requests WHERE true");
+        apply_filters(&mut references, filter);
+        references.push(")");
+    }
+    references
+        .build()
+        .execute(&mut *conn)
+        .await
+        .map_err(storage_error)?;
     let mut query = QueryBuilder::<Postgres>::new("DELETE FROM agent2api.requests WHERE true");
     apply_filters(&mut query, filter);
     let deleted = query

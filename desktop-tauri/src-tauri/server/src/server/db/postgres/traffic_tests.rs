@@ -9,8 +9,9 @@ use crate::server::request_stats::{RequestStats, Retention};
 async fn traffic_preserves_payload_and_order_and_rejects_late_writes() -> Result<(), String> {
     let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
         .expect("start the disposable PostgreSQL fixture");
-    let store = run_blocking(|| PostgresStore::connect(&url))?;
-    let stats = RequestStats::with_postgres(store.clone(), || Retention {
+    let store = PostgresStore::connect(&url).await?;
+    let runtime_store = run_blocking(|| PostgresStore::connect(&url))?;
+    let stats = RequestStats::with_postgres(runtime_store, || Retention {
         request_log_enabled: true,
         ..Retention::default()
     });
