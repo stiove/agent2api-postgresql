@@ -807,6 +807,24 @@ impl RequestStats {
     ) -> Option<Value> {
         let range = report::normalize_range(range);
         let today = clock::today();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(db) = self.postgres.as_ref() {
+            let now = crate::server::logging::now_ms();
+            return crate::server::db::postgres::run_blocking(|| async {
+                db.credit_snapshots().report(range, now, |earliest| {
+                    if range == "all" {
+                        return Some((earliest.unwrap_or_else(|| today - chrono::Duration::days(29)), today));
+                    }
+                    let (start, end) = report::range_bounds(range, &std::collections::BTreeMap::new(), today, custom);
+                    Some((
+                        NaiveDate::parse_from_str(&start, "%Y-%m-%d").ok()?,
+                        NaiveDate::parse_from_str(&end, "%Y-%m-%d").ok()?,
+                    ))
+                }).await
+            })
+            .map_err(|error| logging::verbose("[Credits]", &format!("积分报表读取失败：{error}")))
+            .ok()?;
+        }
         // 两步必须分开：先在统计库的连接上把区间和账号名读出来、**退出闭包**，
         // 再让 `credit_snapshots` 用它自己的句柄读快照。两处拿到的是同一个 `Db`
         // 的克隆（同一把连接锁），而在持有连接的闭包里再调一次 `Db::with`

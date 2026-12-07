@@ -59,6 +59,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::logging;
 
 mod sql;
@@ -123,11 +125,21 @@ pub const REDACTED: &str = "[redacted]";
 /// `init` 的签名要接 `Option<Db>`（调用点手里就是它）—— 包在 `Option` 里
 /// 让「未初始化」与「初始化了但库不可用」共用同一条取值路径（都是 `None`），
 /// 各函数只需判一次。
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum Storage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static DB: OnceLock<Storage> = OnceLock::new();
 
 /// 进程级库句柄（未初始化或库不可用时为 `None`）
 fn db() -> Option<&'static Db> {
-    DB.get().and_then(|slot| slot.as_ref())
+    match DB.get()? {
+        Storage::Sqlite(db) => db.as_ref(),
+        #[cfg(feature = "postgres-backend")]
+        Storage::Postgres(_) => None,
+    }
 }
 
 /// 初始化存储（启动时调用一次；`OnceLock` 天然幂等 —— 重复调用只有第一次生效）。
@@ -150,7 +162,13 @@ fn db() -> Option<&'static Db> {
 pub fn init(db: Option<Db>) {
     // 重复调用只让第一次生效（`set` 失败即已初始化）。与改造前一致：
     // 那时是覆盖目录 + 重新载入，现在库自己就是真相，覆盖没有意义。
-    let _ = DB.set(db);
+    let _ = DB.set(Storage::Sqlite(db));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn init_postgres(store: PostgresStore) -> Result<(), String> {
+    DB.set(Storage::Postgres(store))
+        .map_err(|_| "Debug traffic storage is already initialized".to_owned())
 }
 
 /// 报文数据所在的文件（**就是库文件**；设置页概况用）。
@@ -174,6 +192,13 @@ pub fn file() -> Option<PathBuf> {
 
 /// 条数（设置页概况用；库不可用时 0）
 pub fn count() -> usize {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(Storage::Postgres(store)) = DB.get() {
+        return run_blocking(|| async { store.traffic().upstream_usage().await })
+            .ok()
+            .and_then(|(count, _)| usize::try_from(count).ok())
+            .unwrap_or_default();
+    }
     match db() {
         Some(db) => db
             .with(sql::count_and_bytes)
@@ -186,6 +211,13 @@ pub fn count() -> usize {
 
 /// 落一条完整报文；同 id 覆盖，失败只打日志，不影响转发。
 pub fn record(mut entry: TrafficEntry) {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(Storage::Postgres(store)) = DB.get() {
+        if let Err(error) = run_blocking(|| async { store.traffic().record_upstream(entry).await }) {
+            eprintln!("[Debug] 调试报文写入数据库失败: {error}");
+        }
+        return;
+    }
     entry.redact_for_storage();
     super::blocking::in_place(|| record_sync(entry));
 }
@@ -219,6 +251,10 @@ fn record_sync(entry: TrafficEntry) {
 /// 同 id 多行时取**最后写入的那一份**（`ORDER BY ts DESC, rowid DESC LIMIT 1`），
 /// 与改造前「内存里从尾部往前找第一个匹配」逐字一致。
 pub fn get(id: &str) -> Option<TrafficEntry> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(Storage::Postgres(store)) = DB.get() {
+        return run_blocking(|| async { store.traffic().upstream(id).await }).ok().flatten();
+    }
     db()?.with(|conn| sql::select_one(conn, id)).and_then(Result::ok).flatten()
 }
 

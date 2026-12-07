@@ -106,6 +106,8 @@ use rusqlite::params;
 use serde_json::json;
 
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::logging;
 
 /// 建表语句。幂等：已存在时什么都不做。
@@ -148,15 +150,32 @@ CREATE TABLE IF NOT EXISTS account_credit_meta (
     value TEXT NOT NULL
 );";
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum Storage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORAGE: OnceLock<Storage> = OnceLock::new();
 
 /// 注入数据库句柄（与 `usage_records::install` 同一模式、同一个库）。
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = STORAGE.set(Storage::Sqlite(db));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: PostgresStore) -> Result<(), String> {
+    STORAGE
+        .set(Storage::Postgres(store))
+        .map_err(|_| "积分快照存储已初始化".to_string())
 }
 
 fn database() -> Option<&'static Db> {
-    DB.get().and_then(Option::as_ref)
+    match STORAGE.get()? {
+        Storage::Sqlite(db) => db.as_ref(),
+        #[cfg(feature = "postgres-backend")]
+        Storage::Postgres(_) => None,
+    }
 }
 
 /// 记一次余额查询成功的快照：每个积分钱包一行。没有 `wallets[]`（或都缺已用量）
@@ -170,6 +189,22 @@ fn database() -> Option<&'static Db> {
 pub fn record(account_id: &str, usage: &Value, now_ms: i64) {
     let snapshots = extract_wallets(usage);
     if snapshots.is_empty() {
+        return;
+    }
+    #[cfg(feature = "postgres-backend")]
+    if let Some(Storage::Postgres(db)) = STORAGE.get() {
+        let outcome = run_blocking(|| async {
+            db.credit_snapshots().record(account_id, &snapshots, now_ms).await
+        });
+        match outcome {
+            Ok(true) if rollup_due(now_ms, &NEXT_ROLLUP_MS) => {
+                if let Err(error) = run_blocking(|| async { db.credit_snapshots().refresh_rollups(now_ms).await }) {
+                    logging::verbose("[Credits]", &format!("积分按天汇总失败：{error}"));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => logging::verbose("[Credits]", &format!("账号 {account_id} 积分快照写入失败：{error}")),
+        }
         return;
     }
     let Some(db) = database() else { return };
@@ -256,15 +291,17 @@ fn should_write(
     let Some(total) = snapshots.iter().find(|snapshot| snapshot.wallet_type == TOTAL_WALLET) else {
         return Ok(true);
     };
-    let Some((last_ts, last_used)) = last_total_sample(conn, account_id)? else {
-        return Ok(true);
-    };
-    let since_last = now_ms - last_ts;
-    Ok(if last_used == total.credit_used {
+    Ok(should_write_sample(last_total_sample(conn, account_id)?, total.credit_used, now_ms))
+}
+
+pub(crate) fn should_write_sample(last: Option<(i64, f64)>, used: f64, now_ms: i64) -> bool {
+    let Some((last_ts, last_used)) = last else { return true };
+    let since_last = now_ms.saturating_sub(last_ts);
+    if last_used == used {
         since_last >= HEARTBEAT_MS
     } else {
         since_last >= MIN_GAP_MS
-    })
+    }
 }
 
 const LAST_TOTAL_SQL: &str = "SELECT ts, credit_used FROM account_credit_snapshots \
@@ -320,18 +357,23 @@ const ROLLUP_INTERVAL_MS: i64 = 10 * 60 * 1000;
 
 /// 一轮最多汇总多少天。明细很久没人汇总时（面板长期没打开）分几轮追上，
 /// 单次持锁时间有上限；报表请求那一路也调它，所以第一次打开报表就能补齐。
-const ROLLUP_BATCH_DAYS: usize = 7;
+pub(crate) const ROLLUP_BATCH_DAYS: usize = 7;
 
 /// 落库路径上的汇总节拍：到了间隔才做一轮。`next` 由调用方传入（生产是
 /// [`NEXT_ROLLUP_MS`]），测试可以传自己的。
 fn rollup_if_due(conn: &rusqlite::Connection, now_ms: i64, next: &AtomicI64) {
-    if now_ms < next.load(Ordering::Relaxed) {
+    if !rollup_due(now_ms, next) {
         return;
     }
-    next.store(now_ms + ROLLUP_INTERVAL_MS, Ordering::Relaxed);
     if let Err(error) = refresh_daily_rollup(conn, now_ms) {
         logging::verbose("[Credits]", &format!("积分按天汇总失败：{error}"));
     }
+}
+
+fn rollup_due(now_ms: i64, next: &AtomicI64) -> bool {
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        (now_ms >= next).then(|| now_ms.saturating_add(ROLLUP_INTERVAL_MS))
+    }).is_ok()
 }
 
 // ─── 报表（读侧）──────────────────────────────────────────────
@@ -366,7 +408,7 @@ pub struct DayUsage {
 ///
 /// 跨天的第一条只作为新一天的基准；上一天的尾差（上一天最后一条 → 这一天
 /// 第一条）不算到任何一天 —— 它跨越零点，归属说不清。
-fn daily_usage(samples: &[(i64, f64)], day_of: impl Fn(i64) -> NaiveDate) -> BTreeMap<NaiveDate, DayUsage> {
+pub(crate) fn daily_usage(samples: &[(i64, f64)], day_of: impl Fn(i64) -> NaiveDate) -> BTreeMap<NaiveDate, DayUsage> {
     let mut out: BTreeMap<NaiveDate, DayUsage> = BTreeMap::new();
     let mut counts: BTreeMap<NaiveDate, usize> = BTreeMap::new();
     let mut previous: Option<(NaiveDate, f64)> = None;
@@ -397,7 +439,7 @@ fn daily_usage(samples: &[(i64, f64)], day_of: impl Fn(i64) -> NaiveDate) -> BTr
 /// 与 `request_stats::clock::day_of` 是同一口径（`chrono::Local`，即容器时区）；
 /// 那边是 `pub(super)`、这里拿不到，所以换算重写一份 —— 「一天怎么切」必须
 /// 跟请求报表一致，改其中一处时另一处要跟着改。
-fn day_of_local(ts: i64) -> NaiveDate {
+pub(crate) fn day_of_local(ts: i64) -> NaiveDate {
     Local
         .timestamp_millis_opt(ts)
         .single()
@@ -406,21 +448,21 @@ fn day_of_local(ts: i64) -> NaiveDate {
         .date_naive()
 }
 
-fn date_key(day: NaiveDate) -> String {
+pub(crate) fn date_key(day: NaiveDate) -> String {
     day.format("%Y-%m-%d").to_string()
 }
 
-fn parse_day(text: &str) -> Option<NaiveDate> {
+pub(crate) fn parse_day(text: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
 }
 
 /// 本地日期 → `[零点, 次日零点)` 的毫秒区间（左闭右开，与请求报表同口径）。
 /// 日期到头时（公元二十几万年）为 `None`。
-fn day_bounds(day: NaiveDate) -> Option<(i64, i64)> {
+pub(crate) fn day_bounds(day: NaiveDate) -> Option<(i64, i64)> {
     Some((day_start(day)?, day_start(day.succ_opt()?)?))
 }
 
-fn day_start(day: NaiveDate) -> Option<i64> {
+pub(crate) fn day_start(day: NaiveDate) -> Option<i64> {
     let midnight = day.and_hms_opt(0, 0, 0)?;
     // 夏令时切换日的本地零点可能不存在（春季跳时）或重复（秋季回拨）。
     // .earliest() 对不存在的本地时间返回 None，对重复时间取第一次——两种都正确。
@@ -661,7 +703,7 @@ fn refresh_daily_rollup(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::R
 }
 
 /// 某个账号连续几天的读数，日期升序。
-type AccountDays = BTreeMap<NaiveDate, DayUsage>;
+pub(crate) type AccountDays = BTreeMap<NaiveDate, DayUsage>;
 
 /// 读出区间内各账号每天的读数：过完的日子来自汇总表（先补齐汇总），`now_ms` 所在的
 /// 「今天」从明细现算。
@@ -733,7 +775,7 @@ fn usage_by_day(
 /// `label` 取自 `names`（请求报表聚合时留下的账号名快照），没有就用 id。
 /// `first_snapshot_at` 由调用方给：读库时是全库最早的一条（与区间无关，前端用它区分
 /// 「还没开始记」和「这段区间没有消耗」）。
-fn build_report(
+pub(crate) fn build_report(
     per_account: &BTreeMap<String, AccountDays>,
     names: &BTreeMap<String, String>,
     range: &str,

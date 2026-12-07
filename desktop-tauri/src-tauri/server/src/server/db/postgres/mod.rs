@@ -11,6 +11,7 @@ mod accounts;
 mod assistant;
 mod checkin_records;
 mod config;
+mod credit_snapshots;
 mod logs;
 mod maintenance_history;
 mod migrate;
@@ -141,6 +142,10 @@ impl PostgresStore {
 
     pub fn config(&self) -> ConfigRepository<'_> {
         ConfigRepository::new(&self.pool)
+    }
+
+    pub(crate) fn credit_snapshots(&self) -> credit_snapshots::CreditRepository<'_> {
+        credit_snapshots::CreditRepository::new(&self.pool)
     }
 
     pub fn accounts(&self) -> AccountRepository<'_> {

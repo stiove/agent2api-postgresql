@@ -11,6 +11,7 @@ async fn traffic_preserves_payload_and_order_and_rejects_late_writes() -> Result
         .expect("start the disposable PostgreSQL fixture");
     let store = PostgresStore::connect(&url).await?;
     let runtime_store = run_blocking(|| PostgresStore::connect(&url))?;
+    crate::server::core::debug_traffic::init_postgres(runtime_store.clone())?;
     let stats = RequestStats::with_postgres(runtime_store, || Retention {
         request_log_enabled: true,
         ..Retention::default()
@@ -63,8 +64,8 @@ async fn traffic_preserves_payload_and_order_and_rejects_late_writes() -> Result
         response_body: Some(String::new()),
         truncated: true,
     };
-    traffic.record_upstream(upstream.clone()).await?;
-    let entry = traffic.upstream(id).await?.expect("matching upstream body");
+    crate::server::core::debug_traffic::record(upstream.clone());
+    let entry = crate::server::core::debug_traffic::get(id).expect("matching upstream body");
     assert_eq!(entry.provider, "test\0provider");
     assert_eq!(entry.request_headers["authorization"], "[redacted]");
     assert_eq!(entry.request_body, upstream.request_body);
@@ -82,6 +83,7 @@ async fn traffic_preserves_payload_and_order_and_rejects_late_writes() -> Result
     assert!(orphan.response_headers.is_none());
     assert!(orphan.response_body.is_none());
     assert!(orphan.status.is_none());
+    assert_eq!(crate::server::core::debug_traffic::count(), 2);
     assert_eq!(traffic.counts().await?, TrafficCounts { requests: 2, upstream: 2, downstream: 1 });
 
     let mut tx = begin_request_transaction(pool).await?;
