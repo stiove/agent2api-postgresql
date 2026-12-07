@@ -159,6 +159,34 @@ python tools/postgres-migration/import_snapshot_v17.py /path/to/stopped-snapshot
 
 Reports include scope, status and verified counts only.
 
+## PostgreSQL archive and gateway files
+
+Stop the gateway before backup so the database and its filesystem assets describe the same state. Use Python 3.11 or newer and a PostgreSQL client that supports the server version. Set `PGHOST`, `PGPORT`, `PGUSER`, and `PGPASSFILE` for the dedicated database role. The command accepts a database name and keeps connection details out of its output.
+
+```sh
+python tools/postgres-migration/operator_backup.py create \
+  --database agent2api --data-dir /srv/agent2api/data \
+  --bundle /srv/private-backups/agent2api-2026-12-07
+python tools/postgres-migration/operator_backup.py verify \
+  --bundle /srv/private-backups/agent2api-2026-12-07
+```
+
+For the local Sonus fix, pass `--sonus-pack` with its registered package ID and `--sonus-version 0.1.2-local.1`. The tool checks the active registry entry, package manifest, and entry file. Use `--umid-dir native-helpers/qoder-umid/1.1.89` when the gateway uses that managed UMID component. The tool checks the presence and, on POSIX, the executable mode of the runtime helper. After restoring onto the same platform and architecture, use the gateway to verify the installed package, UMID status, and a complete Sonus stream.
+
+The bundle contains a custom-format PostgreSQL archive, a copy of the gateway data directory, and a manifest of sizes and SHA-256 digests. It omits the root `agent2api.db` file and its SQLite WAL, shared-memory and journal sidecars. It preserves keys present in the data directory. Keep environment-supplied keys, external mounts and deployment configuration separately. The bundle holds unencrypted copies of database rows and key files. Store it in protected storage, using an account with appropriate filesystem permissions.
+
+On POSIX the tool preserves file and directory modes and ownership. The account running it needs the corresponding ownership permissions. Use the same numeric UID and GID when restoring the container and retain permissions when moving a bundle between hosts. Windows verifies contents and relies on destination ACLs. For Linux containers, create and restore on Linux to preserve mode and ownership end to end. The tool rejects symbolic links and junctions inside the data tree. If a deployment uses these for an external mount, preserve the external files and their mount configuration.
+
+Restore a bundle from a trusted source into a fresh, empty database and a new, non-overlapping data directory. The database role should own the restore destination. The tool uses one `pg_restore` transaction and verifies the resulting schema.
+
+```sh
+python tools/postgres-migration/operator_backup.py restore \
+  --database agent2api_restored --data-dir /srv/agent2api/recovered-data \
+  --bundle /srv/private-backups/agent2api-2026-12-07
+```
+
+Keep the prior database and data volume available until a test startup with the restored pair succeeds. When a restore is interrupted, inspect the destination database before retrying. A newly committed schema can be verified separately. A partial or failed rehearsal can be repeated with a fresh destination database and data directory.
+
 The v4 test suite also dumps the imported PostgreSQL schema with `pg_dump -Fc` and restores it into an empty fixture database with `pg_restore --single-transaction`. It verifies the restored rows against the SQLite snapshot and compares all three account and log sequence states. Application files and keys are outside this database archive.
 
 Run the synthetic tests from the repository root:
