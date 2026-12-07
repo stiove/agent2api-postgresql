@@ -8,6 +8,7 @@ use crate::server::core::account_store::state::StoredAccount;
 mod batch;
 mod provider;
 mod queue;
+mod stream_limits;
 
 pub struct AccountRepository<'a> {
     pool: &'a PgPool,
@@ -41,6 +42,23 @@ impl<'a> AccountRepository<'a> {
         .fetch_all(self.pool)
         .await
         .map_err(storage_error)
+    }
+
+    pub(crate) async fn provider_state_revision(&self, provider: &str) -> Result<u64, String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT id, revision FROM agent2api.accounts WHERE provider = $1 ORDER BY id",
+        )
+        .bind(provider)
+        .fetch_all(self.pool)
+        .await
+        .map_err(storage_error)?;
+        // A committed deletion has to invalidate the snapshot too, even if
+        // the surviving accounts still have their previous versions.
+        let mut digest = DefaultHasher::new();
+        rows.hash(&mut digest);
+        Ok(digest.finish())
     }
 
     pub(crate) async fn raw_snapshot(&self) -> Result<(Vec<(i64, String)>, Option<String>), String> {
@@ -249,12 +267,20 @@ impl<'a> AccountRepository<'a> {
     }
 
     async fn begin_write(&self) -> Result<Transaction<'_, Postgres>, String> {
+        self.begin_write_with_lock_timeout("5s").await
+    }
+
+    async fn begin_write_with_lock_timeout(
+        &self,
+        lock_timeout: &str,
+    ) -> Result<Transaction<'_, Postgres>, String> {
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await
             .map_err(storage_error)?;
-        sqlx::query("SET LOCAL lock_timeout = '5s'")
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(lock_timeout)
             .execute(&mut *tx)
             .await
             .map_err(storage_error)?;

@@ -21,7 +21,7 @@ fn snapshots() -> &'static Mutex<HashMap<String, Arc<Snapshot>>> {
 }
 fn snapshot(provider: &str) -> Option<Arc<Snapshot>> {
     let store = plugin_accounts::shared()?;
-    let revision = store.plugin_state_revision();
+    let revision = store.plugin_state_revision(provider)?;
     if let Some(cached) = snapshots().lock().ok()?.get(provider)
         .filter(|cached| cached.revision == revision && cached.at.elapsed() < Duration::from_secs(1)).cloned() { return Some(cached); }
     let accounts = store.plugin_states_for_provider(provider, KEY).into_iter()

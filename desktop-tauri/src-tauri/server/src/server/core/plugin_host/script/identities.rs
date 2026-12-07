@@ -288,7 +288,11 @@ pub(crate) fn load_from_db(db: &Db) -> Option<SyncedIdentities> {
             .optional()
         })
         .and_then(Result::ok)??;
-    serde_json::from_str::<SyncedIdentities>(&raw)
+    parse_synced_text(&raw)
+}
+
+pub(super) fn parse_synced_text(raw: &str) -> Option<SyncedIdentities> {
+    serde_json::from_str::<SyncedIdentities>(raw)
         .ok()
         .map(sanitize_synced)
 }

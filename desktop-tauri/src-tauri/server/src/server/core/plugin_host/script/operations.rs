@@ -306,12 +306,36 @@ pub async fn reconcile_after_restore(db: &crate::server::db::Db) -> Result<bool,
     let Some(active_accounts) = super::identities::account_providers(db) else {
         return Ok(false);
     };
+    reconcile_restored_identities(&active_accounts, super::identities::load_from_db(db)).await
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) async fn reconcile_after_postgres_restore(
+    store: &crate::server::db::postgres::PostgresStore,
+) -> Result<bool, String> {
+    let _mutation = plugin_host::operations::mutation_guard().await;
+    let (providers, identities) =
+        crate::server::db::postgres::run_blocking(|| store.restored_script_identities())?;
+    let active_accounts = providers
+        .iter()
+        .map(|provider| provider.trim())
+        .filter(|provider| !provider.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let synced = identities.as_deref().and_then(super::identities::parse_synced_text);
+    reconcile_restored_identities(&active_accounts, synced).await
+}
+
+async fn reconcile_restored_identities(
+    active_accounts: &std::collections::HashSet<String>,
+    synced: Option<super::identities::SyncedIdentities>,
+) -> Result<bool, String> {
     let before = super::storage::read()?;
     let mut after = before.clone();
-    let mut outcome = match super::identities::load_from_db(db) {
-        Some(synced) => super::identities::apply_synced(&mut after, &synced, &active_accounts),
+    let mut outcome = match synced {
+        Some(synced) => super::identities::apply_synced(&mut after, &synced, active_accounts),
         None => super::identities::ReconcileOutcome {
-            changed: super::identities::prune_unused(&mut after, &active_accounts),
+            changed: super::identities::prune_unused(&mut after, active_accounts),
             needs_reload: false,
         },
     };

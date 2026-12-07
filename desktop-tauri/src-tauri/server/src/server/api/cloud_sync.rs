@@ -89,10 +89,18 @@ pub async fn get_remote(State(_state): State<ServerState>) -> Response {
 
 /// POST /api/cloud-sync/upload
 pub async fn post_upload(State(state): State<ServerState>) -> Response {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(postgres) = state.postgres() {
+        return upload_response(cloud_sync::upload_postgres(postgres).await);
+    }
     let Some(db) = state.db().cloned() else {
         return errors::management_error(500, "数据库不可用，无法上传同步数据");
     };
-    match cloud_sync::upload(&db).await {
+    upload_response(cloud_sync::upload(&db).await)
+}
+
+fn upload_response(result: Result<Value, String>) -> Response {
+    match result {
         Ok(data) => ok_json(data),
         Err(message) => {
             cloud_sync::record_failure(&message, "manual");
@@ -107,11 +115,19 @@ pub async fn post_upload(State(state): State<ServerState>) -> Response {
 
 /// POST /api/cloud-sync/download
 pub async fn post_download(State(state): State<ServerState>) -> Response {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(postgres) = state.postgres() {
+        return download_response(cloud_sync::download_postgres(postgres, &state.config_dir).await);
+    }
     let Some(db) = state.db().cloned() else {
         return errors::management_error(500, "数据库不可用，无法下载同步数据");
     };
     let config_dir = state.config_dir.clone();
-    match cloud_sync::download(&db, &config_dir).await {
+    download_response(cloud_sync::download(&db, &config_dir).await)
+}
+
+fn download_response(result: Result<Value, String>) -> Response {
+    match result {
         Ok(data) => ok_json(data),
         Err(message) => {
             // 「需要先导入密钥」不是失败：它是下载流程的中间步骤，不该写进

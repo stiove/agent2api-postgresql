@@ -75,7 +75,7 @@
 //! `AccountStoreError`（500）。
 
 pub(super) mod credential_version;
-pub(super) mod stream_limits;
+pub(crate) mod stream_limits;
 mod task_read;
 pub(crate) use task_read::{load_task_final, TaskReadError};
 

@@ -332,6 +332,17 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
 
     let wb_first = "user-pg-queue-first";
     let wb_second = "user-pg-queue-second";
+    let revision_before = gateway.plugin_state_revision("workbuddy").expect("provider state revision");
+    let stored = gateway.plugin_state_compare_exchange(
+        "workbuddy", wb_first, "host.catalog.v1", 0, 1, json!({"fixture": true}),
+    )?;
+    assert_eq!(stored, json!({"updated": true, "revision": 1}));
+    let stale = gateway.plugin_state_compare_exchange(
+        "workbuddy", wb_first, "host.catalog.v1", 0, 1, json!({"fixture": false}),
+    )?;
+    assert_eq!(stale, json!({"updated": false, "revision": 1}));
+    assert_eq!(gateway.plugin_state("workbuddy", wb_first, "host.catalog.v1")?["value"], json!({"fixture": true}));
+    assert_ne!(gateway.plugin_state_revision("workbuddy"), Some(revision_before));
     let checkin_at = crate::server::logging::now_ms();
     assert!(gateway.mark_checkin(wb_first, checkin_at));
     assert!(gateway.mark_streak_days(wb_first, 4));

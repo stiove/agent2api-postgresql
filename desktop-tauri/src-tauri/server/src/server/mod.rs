@@ -1064,6 +1064,10 @@ impl ServerState {
         if let Some(db) = self.db().cloned() {
             core::cloud_sync::auto_sync::spawn_worker(db);
         }
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            core::cloud_sync::auto_sync::spawn_postgres_worker(store.clone());
+        }
         // swap 保证重复调用（桌面壳重启后端时 start 可能被再次调用）只跑一轮。
         if self.startup_maintenance.swap(true, Ordering::SeqCst) {
             return;

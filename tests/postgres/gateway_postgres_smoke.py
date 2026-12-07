@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from urllib.parse import urlencode
 
 from gateway_sqlite_smoke import Gateway
 
@@ -16,6 +17,11 @@ from gateway_sqlite_smoke import Gateway
 ROLE = "agent2api_fixture"
 DATABASE = "agent2api_fixture"
 APP_PASSWORD = "fixture-app-only"
+MODEL = "fixture-local-model"
+UPSTREAM_KEY = "fixture-upstream-only"
+UPSTREAM_PORT = 18080
+ASSISTANT_SESSION = "fixture-assistant-session"
+ASSISTANT_FORK = "fixture-assistant-fork"
 BINARY_MOUNT = "/artifacts"
 CACHED_BINARY = f"{BINARY_MOUNT}/debug/agent2api-server"
 GATEWAY_BINARY = "/usr/local/bin/agent2api-server"
@@ -24,6 +30,62 @@ QUOTED_PATH = re.compile(r'"((?:[^"\\]|\\.)*)"')
 SQLITE_ARTIFACTS = {
     "agent2api.db", "agent2api.db-wal", "agent2api.db-shm", "agent2api.db-journal",
 }
+
+MOCK_UPSTREAM = r"""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import sys
+
+port, model, expected_key = sys.argv[1:]
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_arguments):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        request = json.loads(self.rfile.read(length))
+        if self.path != "/v1/chat/completions" or request.get("model") != model:
+            self.send_error(404)
+            return
+        if self.headers.get("Authorization") != "Bearer " + expected_key:
+            self.send_error(401)
+            return
+        response = {
+            "id": "chatcmpl-fixture", "object": "chat.completion", "created": 1710000000,
+            "model": model, "choices": [{
+                "index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "fixture reply"},
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+        }
+        if request.get("stream"):
+            envelope = {
+                "id": response["id"], "object": "chat.completion.chunk",
+                "created": response["created"], "model": model,
+            }
+            chunks = [
+                dict(envelope, choices=[{
+                    "index": 0, "finish_reason": None,
+                    "delta": {"role": "assistant", "content": "fixture reply"},
+                }]),
+                dict(envelope, choices=[{"index": 0, "finish_reason": "stop", "delta": {}}]),
+                dict(envelope, choices=[], usage=response["usage"]),
+            ]
+            payload = ("".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
+                       + "data: [DONE]\n\n").encode()
+            content_type = "text/event-stream"
+        else:
+            payload = json.dumps(response).encode()
+            content_type = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+ThreadingHTTPServer(("127.0.0.1", int(port)), Handler).serve_forever()
+"""
 
 
 def docker(*args, timeout=30):
@@ -89,6 +151,32 @@ def start_postgres(cleanup, image, suffix):
     if identity != f"{DATABASE}|{ROLE}|f":
         raise RuntimeError("PostgreSQL fixture database or application role mismatch")
     return container
+
+
+def start_upstream(cleanup, postgres, image):
+    container = docker(
+        "create", "--pull", "never", "--name", f"agent2api-pg-smoke-upstream-{uuid.uuid4().hex[:12]}",
+        "--network", f"container:{postgres}", "--entrypoint", "python", image,
+        "-B", "-c", MOCK_UPSTREAM, str(UPSTREAM_PORT), MODEL, UPSTREAM_KEY,
+    ).strip()
+    track_container(cleanup, container)
+    info = json.loads(docker("inspect", container))[0]
+    host = info["HostConfig"]
+    if host["NetworkMode"] != f"container:{postgres}" or host["PortBindings"] or info["Mounts"]:
+        raise RuntimeError("Mock upstream is outside the disposable namespace or has filesystem mounts")
+    docker("start", container)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            docker(
+                "exec", container, "python", "-c",
+                "import socket, sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1).close()",
+                str(UPSTREAM_PORT),
+            )
+            return
+        except RuntimeError:
+            time.sleep(0.25)
+    raise RuntimeError("Mock upstream did not start")
 
 
 class PostgresGateway(Gateway):
@@ -233,13 +321,183 @@ def gateway_logs(gateway):
     return result.stdout + result.stderr
 
 
-def smoke(gateway_image, postgres_image, binary_volume=None, *, trace_opens=False):
+def require_check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def postgres_value(container, statement):
+    return postgres_client(container, ROLE, statement, password=APP_PASSWORD)
+
+
+def query_path(path, **parameters):
+    return f"{path}?{urlencode(parameters)}"
+
+
+def fixture_account(gateway, headers):
+    created = gateway.require("/api/custom-providers", method="POST", body={
+        "name": "Local smoke provider", "protocol": "chat_completions",
+        "baseUrl": f"http://127.0.0.1:{UPSTREAM_PORT}/v1",
+        "apiKey": UPSTREAM_KEY, "proxy": {"source": "direct"},
+    }, headers=headers)
+    provider, account = created["provider"]["id"], created["account"]["id"]
+    gateway.require("/api/custom-providers/models", method="POST", body={
+        "providerId": provider, "models": [{"id": MODEL, "enabled": True}], "mappings": [],
+    }, headers=headers)
+    gateway.require(f"/api/accounts/{account}", method="PATCH", body={
+        "name": "Updated fixture account", "maxConcurrent": 2,
+    }, headers=headers)
+    verify_account(gateway, headers, account)
+    return account, provider
+
+
+def verify_account(gateway, headers, account):
+    entries = gateway.require("/api/accounts", headers=headers)["accounts"]
+    matches = [row for row in entries if row["id"] == account]
+    require_check(len(matches) == 1, "Fixture account missing from the account list")
+    require_check(matches[0]["name"] == "Updated fixture account" and matches[0]["maxConcurrent"] == 2,
+                  "Account update did not persist")
+    require_check("apiKey" not in matches[0], "Account list exposed the upstream API key")
+
+
+def fixture_requests(gateway, headers, provider, account):
+    key = secrets.token_urlsafe(24)
+    gateway.require("/api/keys", method="POST", body={
+        "name": "Local smoke key", "key": key, "allowedProviders": [provider], "allowedModels": [MODEL],
+    }, headers=headers)
+    gateway.require("/api/debug", method="PUT", body={"debugMode": True}, headers=headers)
+    try:
+        for index in range(2):
+            status, response = gateway.request("/v1/chat/completions", method="POST", body={
+                "model": MODEL, "stream": False,
+                "messages": [{"role": "user", "content": f"fixture request {index + 1}"}],
+            }, headers={"Authorization": f"Bearer {key}"})
+            require_check(status == 200, f"Local chat fixture returned HTTP {status}")
+            require_check(response["choices"][0]["message"]["content"] == "fixture reply",
+                          "Gateway did not return the local upstream response")
+    finally:
+        gateway.require("/api/debug", method="PUT", body={"debugMode": False}, headers=headers)
+
+    row = verify_history(gateway, headers, account, provider)
+    request_id = row["id"]
+    upstream = query_path("/api/debug/traffic", id=request_id)
+    downstream = query_path("/api/stats/requests/raw", id=request_id)
+    captured_upstream = gateway.require(upstream, headers=headers)
+    require_check(
+        captured_upstream["status"] == 200
+        and captured_upstream["requestHeaders"]["authorization"] == "[redacted]"
+        and "fixture reply" in captured_upstream["responseBody"],
+        "The upstream record lost its response data or disclosed an authorization header",
+    )
+    captured_downstream = gateway.require(downstream, headers=headers)
+    require_check(
+        "fixture request" in captured_downstream["requestBody"]
+        and "fixture reply" in captured_downstream["responseBody"],
+        "The downstream record did not contain the synthetic request and response",
+    )
+    removed = gateway.require(
+        query_path("/api/stats/requests", mode="raw", provider=provider),
+        method="DELETE", headers=headers,
+    )
+    require_check(removed["upstreamRaw"] == 2 and removed["downstreamRaw"] == 2,
+                  "Raw-only cleanup did not remove both sides of both requests")
+    for path in (upstream, downstream):
+        status, _ = gateway.request(path, headers=headers)
+        require_check(status == 404, "Raw data remained accessible after cleanup")
+    verify_history(gateway, headers, account, provider)
+
+
+def verify_history(gateway, headers, account, provider):
+    pages = [
+        gateway.require(query_path(
+            "/api/stats/requests", view="list", model=MODEL, provider=provider,
+            status="ok", limit=1, offset=offset,
+        ), headers=headers)
+        for offset in range(3)
+    ]
+    require_check(
+        all(page["matched"] == 2 and page["running"] == 0 for page in pages)
+        and [len(page["entries"]) for page in pages] == [1, 1, 0],
+        "Stored request history or pagination boundary is incorrect",
+    )
+    latest, earliest = pages[0]["entries"][0], pages[1]["entries"][0]
+    require_check(latest["rowId"] > earliest["rowId"], "Request pages returned duplicate or unordered rows")
+    detail = gateway.require(query_path("/api/stats/requests/detail", rowId=latest["rowId"]), headers=headers)
+    require_check(detail["id"] == latest["id"] and detail["accountId"] == account
+                  and detail["totalTokens"] == 8 and detail["status"] == 200,
+                  "Request detail did not preserve routing, status, or usage")
+    summary = gateway.require("/api/stats/summary?range=all", headers=headers)
+    require_check(
+        summary["overview"]["requests"] == 2 and summary["overview"]["tokens"] == 16,
+        "The daily request and token aggregates did not persist",
+    )
+    return latest
+
+
+def fixture_assistant(gateway, headers):
+    gateway.require("/api/assistant/sessions", method="POST", body={
+        "id": ASSISTANT_SESSION, "title": "Fixture chat", "model": MODEL,
+        "messages": [
+            {"id": "fixture-user", "role": "user", "content": "fixture prompt"},
+            {"id": "fixture-reply", "role": "assistant", "content": "fixture reply"},
+        ],
+    }, headers=headers)
+    gateway.require(f"/api/assistant/sessions/{ASSISTANT_SESSION}/fork", method="POST", body={
+        "id": ASSISTANT_FORK, "messageId": "fixture-reply",
+    }, headers=headers)
+    verify_assistant(gateway, headers)
+
+
+def verify_assistant(gateway, headers):
+    summaries = gateway.require("/api/assistant/sessions", headers=headers)["sessions"]
+    require_check({row["id"] for row in summaries} == {ASSISTANT_SESSION, ASSISTANT_FORK},
+                  "Assistant session list did not retain the original and fork")
+    for session in (ASSISTANT_SESSION, ASSISTANT_FORK):
+        detail = gateway.require(f"/api/assistant/sessions/{session}", headers=headers)["session"]
+        require_check(len(detail["messages"]) == 2 and detail["messages"][1]["content"] == "fixture reply",
+                      "Assistant session messages failed to persist")
+
+
+def fixture_maintenance(gateway, headers):
+    run = gateway.require("/api/maintenance/run/credentialMaintenance", method="POST", headers=headers)
+    run_id = run["id"]
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        detail = gateway.require(f"/api/maintenance/records/{run_id}", headers=headers)
+        if detail["status"] != "running":
+            require_check(detail["status"] in {"completed", "skipped"}, "Local credential maintenance failed")
+            verify_maintenance(gateway, headers, run_id)
+            return run_id
+        time.sleep(0.2)
+    raise RuntimeError("Local credential maintenance did not finish")
+
+
+def verify_maintenance(gateway, headers, run_id):
+    data = gateway.require("/api/maintenance?source=manual", headers=headers)
+    require_check(any(row["id"] == run_id and row["status"] != "running" for row in data["records"]["items"]),
+                  "Completed local maintenance was missing from history")
+
+
+def verify_database_state(postgres):
+    observed = postgres_value(postgres, """
+        SELECT (SELECT count(*) FROM agent2api.accounts),
+               (SELECT count(*) FROM agent2api.requests WHERE model = 'fixture-local-model'::bytea),
+               (SELECT count(*) FROM agent2api.assistant_sessions),
+               (SELECT count(*) FROM agent2api.maintenance_runs WHERE source = 'manual'::bytea),
+               (SELECT count(*) FROM agent2api.debug_traffic),
+               (SELECT count(*) FROM agent2api.request_raw)
+    """)
+    require_check(observed == "1|2|2|1|0|0", "PostgreSQL rows disagree with the gateway's isolated fixture")
+
+
+def smoke(gateway_image, postgres_image, binary_volume=None, *, trace_opens=False, upstream_image="python:3.12-alpine"):
     if binary_volume:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", binary_volume):
             raise RuntimeError("Expected the name of a local build-cache volume")
         docker("volume", "inspect", binary_volume)
     with ExitStack() as cleanup:
         postgres = start_postgres(cleanup, postgres_image, uuid.uuid4().hex[:12])
+        start_upstream(cleanup, postgres, upstream_image)
         gateway = registered_gateway(
             cleanup, gateway_image, postgres, binary_volume=binary_volume, trace_opens=trace_opens,
         )
@@ -259,6 +517,12 @@ def smoke(gateway_image, postgres_image, binary_volume=None, *, trace_opens=Fals
         )
         if json.loads(stored) != locale:
             raise RuntimeError("Configuration update did not persist to PostgreSQL")
+        account, provider = fixture_account(gateway, headers)
+        fixture_requests(gateway, headers, provider, account)
+        fixture_assistant(gateway, headers)
+        run_id = fixture_maintenance(gateway, headers)
+        verify_database_state(postgres)
+        gateway.assert_no_sqlite()
         gateway.verify_open_trace(1)
 
         docker("restart", "--time", "10", gateway.container)
@@ -266,7 +530,11 @@ def smoke(gateway_image, postgres_image, binary_volume=None, *, trace_opens=Fals
         if gateway.require("/api/config", headers=headers)["locale"] != locale:
             raise RuntimeError("Configuration change did not survive gateway restart")
         gateway.verify_storage(headers)
-        gateway.require("/api/maintenance", headers=headers)
+        verify_account(gateway, headers, account)
+        verify_history(gateway, headers, account, provider)
+        verify_assistant(gateway, headers)
+        verify_maintenance(gateway, headers, run_id)
+        verify_database_state(postgres)
         gateway.verify_open_trace(2)
 
         failed = registered_gateway(
@@ -286,6 +554,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="local PostgreSQL-enabled Agent2API Docker image tag or ID")
     parser.add_argument("--postgres-image", default="postgres:18-alpine", help="local fixture image")
+    parser.add_argument("--upstream-image", default="python:3.12-alpine", help="local mock upstream image with Python")
     parser.add_argument(
         "--binary-volume",
         help="use debug/agent2api-server from this local build-cache volume, mounted read-only",
@@ -296,13 +565,16 @@ def main():
     )
     args = parser.parse_args()
     try:
-        smoke(args.image, args.postgres_image, args.binary_volume, trace_opens=args.trace_opens)
+        smoke(
+            args.image, args.postgres_image, args.binary_volume,
+            trace_opens=args.trace_opens, upstream_image=args.upstream_image,
+        )
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"PostgreSQL gateway smoke failed: {error}", file=sys.stderr)
         for note in getattr(error, "__notes__", ()):
             print(note, file=sys.stderr)
         return 1
-    print("PostgreSQL gateway passed startup, panel, restart, and failure isolation checks.")
+    print("PostgreSQL gateway passed panel, accounts, forwarding, history, assistant, maintenance, and restart checks.")
     if args.trace_opens:
         print("Filesystem-open traces recorded no SQLite database or sidecar attempts.")
     return 0

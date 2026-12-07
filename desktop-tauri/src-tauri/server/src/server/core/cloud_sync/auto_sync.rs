@@ -103,6 +103,47 @@ pub(crate) fn on_table_change(table: &str) {
 /// 用户在设置页改开关后要立刻生效，不必重启。工作线程每轮都从
 /// `settings::load()` 读最新值（一次 kv 查询，频率是「有信号时」）。
 pub(crate) fn spawn_worker(db: Db) {
+    spawn(WorkerStorage::Sqlite(db));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn spawn_postgres_worker(store: crate::server::db::postgres::PostgresStore) {
+    spawn(WorkerStorage::Postgres(store));
+}
+
+enum WorkerStorage {
+    Sqlite(Db),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(crate::server::db::postgres::PostgresStore),
+}
+
+impl WorkerStorage {
+    async fn wait_for_change(&self, rx: &mut Receiver<()>) -> bool {
+        #[cfg(feature = "postgres-backend")]
+        if matches!(self, Self::Postgres(_)) {
+            // Some PostgreSQL writes originate outside the update hook.
+            // Check periodically and let the normal fingerprint skip uploads
+            // when the portable snapshot has not changed.
+            return match tokio::time::timeout(Duration::from_secs(60), rx.recv()).await {
+                Ok(change) => change.is_some(),
+                Err(_) => true,
+            };
+        }
+        rx.recv().await.is_some()
+    }
+
+    fn build_snapshot(&self) -> Result<snapshot::Snapshot, String> {
+        match self {
+            Self::Sqlite(db) => snapshot::build(db),
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => {
+                crate::server::db::postgres::run_blocking(|| store.build_cloud_snapshot())
+            }
+        }
+    }
+}
+
+fn spawn(storage: WorkerStorage) {
     if CHANGE_TX.get().is_some() {
         return;
     }
@@ -111,13 +152,13 @@ pub(crate) fn spawn_worker(db: Db) {
         return;
     }
     crate::spawn_task(async move {
-        run_worker(db, rx).await;
+        run_worker(storage, rx).await;
     });
     notify_change();
 }
 
-async fn run_worker(db: Db, mut rx: Receiver<()>) {
-    while rx.recv().await.is_some() {
+async fn run_worker(storage: WorkerStorage, mut rx: Receiver<()>) {
+    while storage.wait_for_change(&mut rx).await {
         let started = Instant::now();
         // 防抖：等到「安静 1 秒」或「总共 10 秒」，以先到者为准
         loop {
@@ -140,7 +181,7 @@ async fn run_worker(db: Db, mut rx: Receiver<()>) {
             if !wait_until_ready(&mut rx, retry.as_ref()).await {
                 break;
             }
-            match run_once(&db).await {
+            match run_once(&storage).await {
                 RunOutcome::Complete => break,
                 RunOutcome::Deferred => retry = None,
                 RunOutcome::Retry(delay) => retry = Some(delay),
@@ -199,7 +240,7 @@ enum RunOutcome {
     Retry(RetryDelay),
 }
 
-async fn run_once(db: &Db) -> RunOutcome {
+async fn run_once(storage: &WorkerStorage) -> RunOutcome {
     let _guard = super::sync_lock().lock().await;
     let settings = settings::load();
     if !settings.enabled || !settings.auto_sync {
@@ -208,7 +249,7 @@ async fn run_once(db: &Db) -> RunOutcome {
     if is_suppressed() || settings.auto_sync_due_at() > logging::now_ms() {
         return RunOutcome::Deferred;
     }
-    match upload_if_changed(db, &settings).await {
+    match upload_if_changed(storage, &settings).await {
         Ok(()) => RunOutcome::Complete,
         Err(error) => {
             // 退避在 SETTINGS_LOCK 内按「当前间隔」计算：上传期间用户可能把间隔
@@ -232,9 +273,12 @@ async fn run_once(db: &Db) -> RunOutcome {
     }
 }
 
-async fn upload_if_changed(db: &Db, settings: &settings::CloudSyncSettings) -> Result<(), String> {
+async fn upload_if_changed(
+    storage: &WorkerStorage,
+    settings: &settings::CloudSyncSettings,
+) -> Result<(), String> {
     settings.validate()?;
-    let snapshot = snapshot::build(db)?;
+    let snapshot = storage.build_snapshot()?;
     let key = crypto::backup_key(SecretScope::Accounts)?.map(Zeroizing::new);
     let content_hash = snapshot.content_hash(key.as_deref())?;
     let key_fingerprint = key.as_deref().map(|bytes| crypto::fingerprint_of(bytes));

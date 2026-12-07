@@ -1048,6 +1048,23 @@ pub(crate) fn try_reload_from_db() -> bool {
     published
 }
 
+/// Prevent a concurrent config update from publishing pre-restore state after
+/// the replacement. Publish a new authority only after reading storage.
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn with_postgres_replacement<T>(replace: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _update = plugin_task_grants::update_lock();
+    if !model_key_source::pre_replace() {
+        return Err("模型Key原授权无法安全撤销，未应用同步快照".to_owned());
+    }
+    plugin_task_grants::before_reload();
+    let result = replace();
+    let published = snapshot_from_db().is_some_and(|raw| publish_reload_locked(raw, true).1);
+    match result {
+        Ok(_) if !published => Err("云端数据已写入，配置和权限重载失败".to_owned()),
+        result => result,
+    }
+}
+
 fn snapshot_from_db() -> Option<Map<String, Value>> {
     let store = config_store()?;
     let ConfigSnapshot { raw, migrated } = store.read_snapshot().ok()?;
