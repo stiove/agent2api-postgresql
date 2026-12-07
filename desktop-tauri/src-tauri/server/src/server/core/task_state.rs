@@ -46,6 +46,7 @@
 //! —— `std::sync::Mutex` 不可重入，在闭包里打日志会当场死锁。本模块的日志
 //! 一律在闭包之外打（`now_ms` 只读时钟，不算 IO）。
 
+pub(crate) mod snapshot;
 mod storage;
 
 use std::collections::HashMap;
@@ -101,7 +102,11 @@ pub struct TaskState {
 
 impl TaskState {
     pub fn running(&self) -> bool {
-        !self.owner.is_empty() && self.lease_until > logging::now_ms()
+        self.running_at(logging::now_ms())
+    }
+
+    fn running_at(&self, now: i64) -> bool {
+        !self.owner.is_empty() && self.lease_until > now
     }
 
     pub fn due_at(&self) -> i64 {
@@ -158,6 +163,37 @@ impl TaskState {
         self.retry_at = (self.retry_at - shift).max(0);
         self.lease_until = (self.lease_until - shift).max(0);
     }
+
+    pub(crate) fn claim_at(
+        &mut self,
+        now: i64,
+        owner: &str,
+        interval_ms: i64,
+        manual: bool,
+        backoff: ManualBackoff,
+        min_gap_ms: i64,
+    ) -> bool {
+        self.adjust_clock(now);
+        let earliest = self.last_attempt_at.saturating_add(min_gap_ms);
+        let cooling = self.retry_at > now && !(manual && backoff == ManualBackoff::Bypass);
+        if self.running_at(now) || now < earliest || cooling || (!manual && now < self.next_run_at) {
+            return false;
+        }
+        self.last_attempt_at = now;
+        self.interval_ms = interval_ms;
+        self.next_run_at = now.saturating_add(interval_ms);
+        self.lease_until = now.saturating_add(LEASE_MS);
+        self.owner = owner.to_owned();
+        true
+    }
+}
+
+pub(crate) fn new_owner(now: i64) -> String {
+    format!(
+        "{}-{now}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub fn install(db: Option<Db>) {
@@ -290,30 +326,17 @@ pub fn claim(
     backoff: ManualBackoff,
     min_gap_ms: i64,
 ) -> Result<Claim, String> {
-    let now = logging::now_ms();
-    let owner = format!(
-        "{}-{now}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut acquired = false;
+    let mut claimed_owner = None;
     let state = change(key, |state| {
-        state.adjust_clock(now);
-        let earliest = state.last_attempt_at.saturating_add(min_gap_ms);
-        let cooling = state.retry_at > now && !(manual && backoff == ManualBackoff::Bypass);
-        if state.running() || now < earliest || cooling || (!manual && now < state.next_run_at) {
-            return;
+        let now = logging::now_ms();
+        let owner = new_owner(now);
+        if state.claim_at(now, &owner, interval_ms, manual, backoff, min_gap_ms) {
+            claimed_owner = Some(owner);
         }
-        acquired = true;
-        state.last_attempt_at = now;
-        state.interval_ms = interval_ms;
-        state.next_run_at = now.saturating_add(interval_ms);
-        state.lease_until = now.saturating_add(LEASE_MS);
-        state.owner = owner.clone();
     })?;
-    if !acquired {
+    let Some(owner) = claimed_owner else {
         return Ok(Claim::Deferred(state));
-    }
+    };
     let heartbeat_key = key.to_string();
     let heartbeat_owner = owner.clone();
     let heartbeat = crate::spawn_task(async move {

@@ -83,6 +83,8 @@ mod codearts_slot;
 mod durable;
 mod credential_epoch;
 pub mod migrate;
+#[cfg(feature = "postgres-backend")]
+pub mod postgres;
 mod revisions;
 pub mod schema;
 mod task_guard;

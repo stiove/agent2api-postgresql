@@ -233,14 +233,39 @@ pub(crate) fn warn_load_failure(context: &str, message: &str) {
 ///
 /// `save_state` 是「先比较、再写」，只有**真正要写**的行才会走到这里 —— 内容没变
 /// 的行不会 encode，也就不会因为密钥问题而失败（这条行为有意保持）。
-fn encode_data(record: &StoredAccount) -> rusqlite::Result<String> {
+fn encode_data_value(record: &StoredAccount) -> Result<String, String> {
     let json = record.to_value().to_string();
     crypto::seal(json.as_bytes(), SecretScope::Accounts).map_err(|error| {
-        rusqlite::Error::ToSqlConversionFailure(
-            format!("账号凭证加密失败（{error}）：为避免把凭证明文落库，本次保存已中止")
-                .into(),
-        )
+        format!("账号凭证加密失败（{error}）：为避免把凭证明文落库，本次保存已中止")
     })
+}
+
+fn encode_data(record: &StoredAccount) -> rusqlite::Result<String> {
+    encode_data_value(record).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
+/// Durable account fields shared by the SQLite and PostgreSQL stores.
+/// `data` contains the accounts-scoped encryption envelope.
+pub(crate) struct EncodedAccountRow {
+    pub(crate) id: String,
+    pub(crate) provider: String,
+    pub(crate) priority: i64,
+    pub(crate) enabled: bool,
+    pub(crate) added_at: i64,
+    pub(crate) data: String,
+}
+
+impl EncodedAccountRow {
+    pub(crate) fn from_record(record: &StoredAccount) -> Result<Self, String> {
+        Ok(Self {
+            id: record.id().to_owned(),
+            provider: record.provider(),
+            priority: record.priority(),
+            enabled: record.enabled(),
+            added_at: record.added_at(),
+            data: encode_data_value(record)?,
+        })
+    }
 }
 
 /// 按主键取一条（不存在返回 None）。单条读写路径的第一步。
@@ -523,17 +548,12 @@ pub(crate) fn update_in_place(conn: &Connection, record: &StoredAccount) -> rusq
 
 /// 只接受本事务已处理过版本的行；存在性来自同一次读取，零行不能再INSERT补救。
 fn update_row(conn: &Connection, record: &StoredAccount) -> rusqlite::Result<()> {
+    let row = EncodedAccountRow::from_record(record)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
     let changed = conn.execute(
         "UPDATE main.accounts SET provider = ?2, priority = ?3, enabled = ?4, added_at = ?5, data = ?6
          WHERE id = ?1",
-        params![
-            record.id(),
-            record.provider(),
-            record.priority(),
-            enabled_flag(record),
-            record.added_at(),
-            encode_data(record)?,
-        ],
+        params![row.id, row.provider, row.priority, row.enabled, row.added_at, row.data],
     )?;
     if changed != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
     Ok(())
@@ -546,28 +566,14 @@ pub(crate) fn delete(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
 
 /// 一行 INSERT（[`put`] / [`update_in_place`] 的公共落点）
 fn insert_row(conn: &Connection, record: &StoredAccount) -> rusqlite::Result<()> {
+    let row = EncodedAccountRow::from_record(record)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
     conn.execute(
         "INSERT INTO main.accounts (id, provider, priority, enabled, added_at, data)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            record.id(),
-            record.provider(),
-            record.priority(),
-            enabled_flag(record),
-            record.added_at(),
-            encode_data(record)?,
-        ],
+        params![row.id, row.provider, row.priority, row.enabled, row.added_at, row.data],
     )?;
     Ok(())
-}
-
-/// `enabled` 列取值：SQLite 没有布尔类型，按惯例存 0/1。
-///
-/// 取的是 `record.enabled()`（`enabled !== false` 的宽松语义）而不是 JSON 字段
-/// 的原样值 —— 于是 `enabled: "false"` 这种手工脏值在列里是 1（启用），
-/// 与访问器给上层看到的答案一致。
-fn enabled_flag(record: &StoredAccount) -> i64 {
-    if record.enabled() { 1 } else { 0 }
 }
 
 /// 把一整份 `AccountState` **按差异**写入（同一个事务内）。

@@ -41,6 +41,9 @@ path = "src/lib.rs"
 name = "agent2api-server"
 path = "src/bin/agent2api-server.rs"
 
+[features]
+postgres-backend = ["dep:sqlx"]
+
 # ── 依赖清单 ─────────────────────────────────────────────────
 # 从桌面 crate 的依赖里摘出网关本体真正用到的部分（逐条理由见桌面
 # Cargo.toml 对应条目的注释，此处不重复）。刻意**没有**的：tauri 及
@@ -169,6 +172,7 @@ num-bigint = "0.4"
 # backup：整库在线备份/恢复（设置页「整库备份/恢复」）；hooks：导入 SQL 时的
 # authorizer 沙箱（拒绝越界语句，见 db::backup 的模块头）
 rusqlite = { version = "0.40", features = ["bundled", "backup", "hooks"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"], optional = true }
 # 管理面板登录的密码哈希（AGENT2API_ADMIN_PASSWORD_HASH）：
 # bcrypt 与 htpasswd -nBC 的输出格式互通，生成命令无需额外工具
 bcrypt = "0.15"

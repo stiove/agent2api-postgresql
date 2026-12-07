@@ -1,0 +1,55 @@
+# Agent2API PostgreSQL migration tools
+
+`snapshot_audit.py` inventories a standalone SQLite backup of Agent2API v3.6.3 (SQLite schema 45). It prints schema metadata, row identity rules, foreign keys and reviewed sequence high-water marks. It never prints application rows, default expressions, credentials or raw request bodies. The structural hash compares the reviewed metadata only. It does not establish row parity or certify an input database as safe to import.
+
+```sh
+python tools/postgres-migration/snapshot_audit.py /path/to/stopped-snapshot.db --strict
+python tools/postgres-migration/snapshot_audit.py /path/to/stopped-snapshot.db --strict --count-rows
+```
+
+Use a standalone backup made from a stopped instance or via the [SQLite Backup API](https://www.sqlite.org/backup.html). SQLite 3.37 or newer is required. The auditor opens the snapshot read-only and refuses a file with a WAL, shared-memory or rollback-journal sidecar. It must be run against a stable copy. The row count option can scan large tables. Exit code 2 in strict mode means at least one review finding. Exit code 1 means the snapshot could not be audited.
+
+Current audit coverage includes account order via implicit `rowid`, public pagination identifiers, deleted-high-water values for automatic sequences, foreign-key parents and the tables lazily created for account credit tracking. Strict mode flags unsupported schema versions, absent required tables and unsupported table or trigger shapes.
+
+`import_kv.py` is the first import slice, limited to the Agent2API key-value table. It copies every KV row, including the reserved keys used by code beyond the configuration repository. It verifies exact key/value equality before commit. A retry against an identical target is a no-op. A different nonempty target is refused and left intact. Keep the PostgreSQL test target offline from the application while testing an import. The tool requires initialized PostgreSQL application schema v1, UTF-8 and a `psql` executable available on PATH. Set `PGHOST` and `PGUSER` explicitly. Use a [libpq password file](https://www.postgresql.org/docs/18/libpq-pgpass.html) or equivalent local setup for authentication. Pass a target database name, without credentials, to `--database`.
+
+```sh
+python tools/postgres-migration/import_kv.py /path/to/stopped-snapshot.db --check-source
+python tools/postgres-migration/import_kv.py /path/to/stopped-snapshot.db --database agent2api_migration_fixture
+```
+
+For initialized PostgreSQL schema v2, use `import_accounts_and_kv.py` to import both domains together.
+
+```sh
+python tools/postgres-migration/import_accounts_and_kv.py /path/to/stopped-snapshot.db --check-source
+python tools/postgres-migration/import_accounts_and_kv.py /path/to/stopped-snapshot.db --database agent2api_migration_fixture
+```
+
+The combined importer validates the source account projections and copies the encrypted `enc1:` data verbatim. It refuses malformed envelopes and legacy plaintext. Complete the upstream account encryption on a private copy before retrying. The importer never reads the account key. Retain the original `account.key` or equivalent key configuration separately and verify decryption at application acceptance. Source `rowid` becomes `storage_order`, and the importer restarts the PostgreSQL identity above the largest imported order within the same transaction. Run as the owner of the target schema and its identity sequence. An identical retry leaves the identity and revisions alone. A partially populated target or conflicting data is refused unless both domains already match the source.
+
+Initialized PostgreSQL schema v3 can import encrypted accounts, KV and event logs in the same transaction.
+
+```sh
+python tools/postgres-migration/import_accounts_kv_and_logs.py /path/to/stopped-snapshot.db --check-source
+python tools/postgres-migration/import_accounts_kv_and_logs.py /path/to/stopped-snapshot.db --database agent2api_migration_fixture
+```
+
+The importer preserves log IDs, signed millisecond timestamps, the routine flag, nullable log data and the exact UTF-8 message bytes, including zero bytes. It keeps the original `logsNextId` KV entry and sets the PostgreSQL next log ID to the greater of that watermark and the highest imported ID plus one, with a minimum of one. It applies the watermark even if the source logs table is empty after pruning. The importer rejects a malformed or unrepresentable counter. It streams log rows directly to PostgreSQL without a workstation staging file. A source validation failure, a conflicting target or a failed parity check prevents the transaction from committing. An identical replay leaves both identities intact.
+
+Initialized PostgreSQL schema v4 adds assistant sessions and image attachments to the same transaction.
+
+```sh
+python tools/postgres-migration/import_assistant_snapshot.py /path/to/stopped-snapshot.db --check-source
+python tools/postgres-migration/import_assistant_snapshot.py /path/to/stopped-snapshot.db --database agent2api_migration_fixture
+```
+
+This importer preserves the original message JSON text, title flag, nullable model and reasoning fields, timestamps, and attachment bytes. It encodes reviewed SQLite text fields as UTF-8 bytes for the v4 columns that allow embedded zero bytes. A raw zero byte in a field that must stay PostgreSQL TEXT is rejected. Sessions are inserted before their images under the target foreign key. Orphaned source images prevent import. Both tables participate in existing-target checks and exact comparison before the transaction commits.
+
+Reports include scope, status and verified counts only. These slices still leave other Agent2API tables for subsequent migrations.
+
+Run the synthetic tests from the repository root:
+
+```sh
+python -m unittest discover -s tools/postgres-migration
+python tests/postgres/with_postgres.py --container-only -- python -m unittest discover -s tools/postgres-migration
+```

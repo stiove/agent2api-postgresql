@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
+use crate::server::core::assistant_images::{generate_image_id, MAX_STORAGE_BYTES};
 use crate::server::db::Db;
 use crate::server::logging;
 
@@ -16,8 +17,11 @@ const MAX_MESSAGES_CHARS: usize = 8 * 1024 * 1024;
 
 pub fn install(db: Option<Db>) { let _ = DB.set(db); }
 fn database() -> Option<&'static Db> { DB.get().and_then(Option::as_ref) }
-fn truncate(text: &str, limit: usize) -> String { text.chars().take(limit).collect() }
 fn field<'a>(value: &'a Value, key: &str) -> &'a str { value.get(key).and_then(Value::as_str).unwrap_or("").trim() }
+
+pub(crate) fn truncate_title(text: &str) -> String {
+    text.chars().take(MAX_TITLE_CHARS).collect()
+}
 
 fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -64,16 +68,29 @@ pub fn get(id: &str) -> Option<Value> {
     ).optional().ok().flatten()).flatten()
 }
 
-pub fn save(payload: &Value) -> Result<Value, String> {
+pub(crate) struct SessionWrite<'a> {
+    pub id: &'a str,
+    pub title: String,
+    pub messages: String,
+    pub model: Option<&'a str>,
+    pub reasoning: Option<&'a str>,
+}
+
+pub(crate) fn prepare_save(payload: &Value) -> Result<SessionWrite<'_>, String> {
     let id = field(payload, "id");
     if id.is_empty() || id.chars().count() > MAX_ID_CHARS { return Err("缺少有效的会话 id".into()); }
     let messages = payload.get("messages").cloned().unwrap_or_else(|| json!([]));
     if !messages.is_array() { return Err("messages 必须是数组".into()); }
     let encoded = serde_json::to_string(&messages).map_err(|error| error.to_string())?;
     if encoded.chars().count() > MAX_MESSAGES_CHARS { return Err("这条会话的消息量过大，请开一条新会话".into()); }
-    let title = truncate(field(payload, "title"), MAX_TITLE_CHARS);
+    let title = truncate_title(field(payload, "title"));
     let model = (!field(payload, "model").is_empty()).then(|| field(payload, "model"));
     let reasoning = (!field(payload, "reasoning").is_empty()).then(|| field(payload, "reasoning"));
+    Ok(SessionWrite { id, title, messages: encoded, model, reasoning })
+}
+
+pub fn save(payload: &Value) -> Result<Value, String> {
+    let SessionWrite { id, title, messages, model, reasoning } = prepare_save(payload)?;
     let now = logging::now_ms();
     let db = database().ok_or("会话存储不可用")?;
     let written = db.with(|conn| conn.execute(
@@ -82,7 +99,7 @@ pub fn save(payload: &Value) -> Result<Value, String> {
          ON CONFLICT(id) DO UPDATE SET
            title = CASE WHEN assistant_sessions.title_generated = 1 THEN assistant_sessions.title ELSE excluded.title END,
            messages = excluded.messages, model = excluded.model, reasoning = excluded.reasoning, updated_at = excluded.updated_at",
-        params![id, title, encoded, model, reasoning, now],
+        params![id, title, messages, model, reasoning, now],
     ).is_ok());
     if written != Some(true) { return Err("会话写入失败".into()); }
     get_summary(id).ok_or_else(|| "会话写入后无法读取".into())
@@ -93,13 +110,40 @@ pub fn set_title(id: &str, expected_messages: &Value, title: &str) -> Result<Val
     let expected = serde_json::to_string(expected_messages).map_err(|error| error.to_string())?;
     db.with(|conn| conn.execute(
         "UPDATE assistant_sessions SET title = ?2, title_generated = 1 WHERE id = ?1 AND title_generated = 0 AND messages = ?3",
-        params![id, truncate(title, MAX_TITLE_CHARS), expected],
+        params![id, truncate_title(title), expected],
     )).ok_or("会话数据库不可用")?.map_err(|_| "保存标题失败")?;
     get_summary(id).ok_or_else(|| "会话不存在".into())
 }
 
+pub(crate) fn validate_fork_id(id: &str, new_id: &str) -> Result<(), String> {
+    if new_id.is_empty() || new_id.chars().count() > MAX_ID_CHARS || id == new_id {
+        return Err("分叉会话 id 无效".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_fork_messages(raw: &str, message_id: &str) -> Result<Value, String> {
+    let mut messages: Value = serde_json::from_str(raw).map_err(|_| "原会话消息无效")?;
+    let items = messages.as_array_mut().ok_or("原会话消息无效")?;
+    if !message_id.is_empty() {
+        let index = items.iter().position(|message| field(message, "id") == message_id).ok_or("分叉消息不存在")?;
+        if field(&items[index], "role") != "assistant" {
+            return Err("只能从模型消息分叉".into());
+        }
+        let calls = items[index].get("toolCalls").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut end = index + 1;
+        while end < items.len() && field(&items[end], "role") == "tool"
+            && calls.iter().any(|call| field(call, "id") == field(&items[end], "toolCallId"))
+        {
+            end += 1;
+        }
+        items.truncate(end);
+    }
+    Ok(messages)
+}
+
 pub fn fork(id: &str, new_id: &str, message_id: &str) -> Result<Value, String> {
-    if new_id.is_empty() || new_id.chars().count() > MAX_ID_CHARS || id == new_id { return Err("分叉会话 id 无效".into()); }
+    validate_fork_id(id, new_id)?;
     let db = database().ok_or("会话存储不可用")?;
     db.with_mut(|conn| -> Result<(), String> {
         let tx = conn.transaction().map_err(|_| "无法开始会话复制")?;
@@ -107,32 +151,20 @@ pub fn fork(id: &str, new_id: &str, message_id: &str) -> Result<Value, String> {
             "SELECT title, messages, model, reasoning FROM assistant_sessions WHERE id = ?1", params![id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).map_err(|_| "原会话不存在")?;
-        let mut messages: Value = serde_json::from_str(&raw).map_err(|_| "原会话消息无效")?;
-        let items = messages.as_array_mut().ok_or("原会话消息无效")?;
-        if !message_id.is_empty() {
-            let index = items.iter().position(|message| field(message, "id") == message_id).ok_or("分叉消息不存在")?;
-            if field(&items[index], "role") != "assistant" { return Err("只能从模型消息分叉".into()); }
-            let calls = items[index].get("toolCalls").and_then(Value::as_array).cloned().unwrap_or_default();
-            let mut end = index + 1;
-            while end < items.len() && field(&items[end], "role") == "tool"
-                && calls.iter().any(|call| field(call, "id") == field(&items[end], "toolCallId")) { end += 1; }
-            items.truncate(end);
-        }
+        let mut messages = prepare_fork_messages(&raw, message_id)?;
         let mut replacements = HashMap::new();
         collect_image_ids(&messages, &mut replacements);
         let used: i64 = tx.query_row("SELECT COALESCE(SUM(length(bytes)), 0) FROM assistant_images", [], |row| row.get(0)).map_err(|_| "无法读取图片用量")?;
         let mut bytes_added = 0i64;
         let now = logging::now_ms();
         tx.execute("INSERT INTO assistant_sessions (id, title, messages, model, reasoning, created_at, updated_at, title_generated) VALUES (?1, ?2, '[]', ?3, ?4, ?5, ?5, 1)",
-            params![new_id, truncate(&format!("{title} · 分叉"), MAX_TITLE_CHARS), model, reasoning, now]).map_err(|_| "新会话 id 已存在或无法创建")?;
+            params![new_id, truncate_title(&format!("{title} · 分叉")), model, reasoning, now]).map_err(|_| "新会话 id 已存在或无法创建")?;
         for (old, new) in &mut replacements {
             let (mime, bytes): (String, Vec<u8>) = tx.query_row("SELECT mime, bytes FROM assistant_images WHERE id = ?1 AND session_id = ?2", params![old, id],
                 |row| Ok((row.get(0)?, row.get(1)?))).map_err(|_| "原会话的图片已不存在，无法完整复制")?;
             bytes_added = bytes_added.saturating_add(bytes.len() as i64);
-            if used.saturating_add(bytes_added) > 512 * 1024 * 1024 { return Err("助手图片存储已满，无法复制会话".into()); }
-            let mut random = [0u8; 32];
-            getrandom::getrandom(&mut random).map_err(|_| "无法生成图片 id")?;
-            *new = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            if used.saturating_add(bytes_added) > MAX_STORAGE_BYTES { return Err("助手图片存储已满，无法复制会话".into()); }
+            *new = generate_image_id().ok_or("无法生成图片 id")?;
             tx.execute("INSERT INTO assistant_images (id, session_id, mime, bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![new.as_str(), new_id, mime, bytes, now]).map_err(|_| "图片复制失败")?;
         }
         replace_image_ids(&mut messages, &replacements);
@@ -142,7 +174,7 @@ pub fn fork(id: &str, new_id: &str, message_id: &str) -> Result<Value, String> {
     get(new_id).ok_or_else(|| "会话复制后无法读取".into())
 }
 
-fn collect_image_ids(value: &Value, ids: &mut HashMap<String, String>) {
+pub(crate) fn collect_image_ids(value: &Value, ids: &mut HashMap<String, String>) {
     match value {
         Value::Object(object) => {
             if let Some(id) = object.get("id").and_then(Value::as_str).filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())) {
@@ -155,7 +187,7 @@ fn collect_image_ids(value: &Value, ids: &mut HashMap<String, String>) {
     }
 }
 
-fn replace_image_ids(value: &mut Value, ids: &HashMap<String, String>) {
+pub(crate) fn replace_image_ids(value: &mut Value, ids: &HashMap<String, String>) {
     match value {
         Value::String(text) => for (old, new) in ids { *text = text.replace(old, new); },
         Value::Object(object) => for child in object.values_mut() { replace_image_ids(child, ids); },

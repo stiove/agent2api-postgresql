@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: agent2api_fixture
+      POSTGRES_PASSWORD: fixture-init-only
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    volumes:
+      - fixture-data:/var/lib/postgresql
+      - ./init.sql:/docker-entrypoint-initdb.d/10-fixture.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, agent2api_fixture]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  fixture-data:
