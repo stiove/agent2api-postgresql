@@ -58,6 +58,15 @@ The server executable runs a read-only SQLite decoder in a subprocess. The impor
 
 The importer compares all nine tables before committing. An identical retry is a no-op, and a conflicting target causes the transaction to roll back. The earlier entry points remain specific to initialized PostgreSQL schema versions v1 through v4. The v6 entry point covers the nine tables described above. The source auditor also inventories tables scheduled for subsequent migration slices.
 
+Initialized PostgreSQL schema v7 adds API key usage and account limiter events to the same import. It preserves the original row IDs, request deduplication IDs, and the SQLite sequence high-water marks left by deleted entries. The entire batch of eleven tables must pass comparison before commit. Use the v6 entry point for a v6 target.
+
+```sh
+python tools/postgres-migration/import_snapshot_v7.py /path/to/stopped-snapshot.db \
+  --stats-extractor /path/to/agent2api-server --check-source
+python tools/postgres-migration/import_snapshot_v7.py /path/to/stopped-snapshot.db \
+  --stats-extractor /path/to/agent2api-server --database agent2api_migration_fixture
+```
+
 Reports include scope, status and verified counts only.
 
 The v4 test suite also dumps the imported PostgreSQL schema with `pg_dump -Fc` and restores it into an empty fixture database with `pg_restore --single-transaction`. It verifies the restored rows against the SQLite snapshot and compares all three account and log sequence states. Application files and keys are outside this database archive.
@@ -69,10 +78,10 @@ python -m unittest discover -s tools/postgres-migration
 python tests/postgres/with_postgres.py --container-only -- python -m unittest discover -s tools/postgres-migration
 ```
 
-Set `AGENT2API_TEST_OFFLINE_STATS_BIN` to the matching native executable to include the v6 end-to-end restore test. For a Linux debug build in the Docker volume `a2api-pg-dev-target`, use this PowerShell command. The extractor container sees only the read-only build volume and the synthetic snapshot. The test restores the archive into a fresh database in the disposable PostgreSQL container and verifies all nine tables and six sequences.
+Set `AGENT2API_TEST_OFFLINE_STATS_BIN` to the matching native executable to include the v6 and v7 end-to-end restore tests. For a Linux debug build in the Docker volume `a2api-pg-dev-target`, use the PowerShell commands below. The extractor container sees only the read-only build volume and the synthetic snapshot. Each test restores the archive into a fresh database in the disposable PostgreSQL container. The v6 test verifies nine tables and six sequences. The v7 test verifies eleven tables and eight sequences.
 
 ```powershell
 $env:AGENT2API_TEST_OFFLINE_STATS_DOCKER_VOLUME = 'a2api-pg-dev-target'
-python -B tests/postgres/with_postgres.py --container-only -- python -B -m unittest discover -s tools/postgres-migration -p test_import_snapshot_v6_acceptance.py -v
+python -B tests/postgres/with_postgres.py --container-only -- python -B -m unittest discover -s tools/postgres-migration -p 'test_import_snapshot_v?_acceptance.py' -v
 Remove-Item Env:AGENT2API_TEST_OFFLINE_STATS_DOCKER_VOLUME
 ```

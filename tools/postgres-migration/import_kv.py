@@ -202,6 +202,8 @@ def run_psql(
             b"A2K08": "PostgreSQL request daily statistics differ from the source. The transaction was rolled back.",
             b"A2K09": "PostgreSQL upstream debug traffic differs from the source. The transaction was rolled back.",
             b"A2K10": "PostgreSQL downstream request bodies differ from the source. The transaction was rolled back.",
+            b"A2K11": "PostgreSQL API key usage events differ from the source. The transaction was rolled back.",
+            b"A2K12": "PostgreSQL account limiter events differ from the source. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
         }
         raise ImportFailure(reasons.get(state, "PostgreSQL did not confirm the import. Check the connection and target schema."))

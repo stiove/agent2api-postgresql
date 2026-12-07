@@ -108,6 +108,27 @@ def real_extractor(snapshot):
     ]
 
 
+def run_archive_command(command, data=None):
+    result = subprocess.run(command, input=data, capture_output=True, timeout=25)
+    if result.returncode != 0:
+        raise RuntimeError("Synthetic PostgreSQL archive command failed")
+    return result.stdout
+
+
+def restore_fresh_db(fixture, database):
+    admin = ["docker", "exec", fixture.container]
+    run_archive_command(admin + ["createdb", "-U", "postgres", "--owner=agent2api_fixture", database])
+    fixture.addCleanup(run_archive_command, admin + ["dropdb", "-U", "postgres", database])
+    client = fixture.psql[:fixture.psql.index("psql")]
+    connection = ["-h", "127.0.0.1", "-U", "agent2api_fixture"]
+    archive = run_archive_command(client + ["pg_dump", *connection, "-Fc", "-n", "agent2api", "agent2api_fixture"])
+    run_archive_command(
+        client + ["pg_restore", *connection, "-d", database, "--single-transaction", "--no-owner"],
+        archive,
+    )
+    return [*fixture.psql[:-1], database]
+
+
 @unittest.skipUnless(
     os.environ.get(EXTRACTOR_BIN) or os.environ.get(EXTRACTOR_VOLUME),
     "Set an explicit native binary path or Docker target volume for the real extractor",
@@ -157,33 +178,12 @@ class RealExtractorRestoreTests(PostgresFixture):
         )
         self.assertEqual(day["modelTokens"][0]["tokens"], 6000)
 
-        restored_psql = self.restore_fresh_db()
+        restored_psql = restore_fresh_db(self, "agent2api_v6_restore_fixture")
         restored = import_into_postgres(snapshot, extractor, restored_psql, os.environ.copy())
         self.assertEqual(restored, dict(imported, status="already_identical"))
         for sequence, expected in SEQUENCES.items():
             with self.subTest(sequence=sequence):
                 query = f"SELECT last_value, is_called FROM agent2api.{sequence}"
                 self.assertEqual(self.sql(query), [expected])
-                self.assertEqual(self.run_client(restored_psql + PSQL_OPTIONS + ["-c", query]).strip().decode(), expected)
+                self.assertEqual(run_archive_command(restored_psql + PSQL_OPTIONS + ["-c", query]).strip().decode(), expected)
         self.assertEqual(hashlib.sha256(snapshot.read_bytes()).digest(), snapshot_digest)
-
-    def run_client(self, command, data=None):
-        result = subprocess.run(command, input=data, capture_output=True, timeout=25)
-        self.assertEqual(result.returncode, 0, "Synthetic PostgreSQL archive command failed")
-        return result.stdout
-
-    def restore_fresh_db(self):
-        database = "agent2api_v6_restore_fixture"
-        admin = ["docker", "exec", self.container]
-        self.run_client(admin + ["createdb", "-U", "postgres", "--owner=agent2api_fixture", database])
-        self.addCleanup(self.run_client, admin + ["dropdb", "-U", "postgres", database])
-        client = self.psql[:self.psql.index("psql")]
-        connection = ["-h", "127.0.0.1", "-U", "agent2api_fixture"]
-        archive = self.run_client(
-            client + ["pg_dump", *connection, "-Fc", "-n", "agent2api", "agent2api_fixture"]
-        )
-        self.run_client(
-            client + ["pg_restore", *connection, "-d", database, "--single-transaction", "--no-owner"],
-            archive,
-        )
-        return [*self.psql[:-1], database]
