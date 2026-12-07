@@ -245,6 +245,8 @@ def run_psql(
             b"A2K28": "PostgreSQL task plugins differ from the source. The transaction was rolled back.",
             b"A2K29": "PostgreSQL task jobs differ from the source. The transaction was rolled back.",
             b"A2K30": "PostgreSQL task job runs differ from the source. The transaction was rolled back.",
+            b"A2K31": "PostgreSQL coding submissions differ from the source. The transaction was rolled back.",
+            b"A2K32": "PostgreSQL coding thread settings differ from the source. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
         }
         raise ImportFailure(reasons.get(state, "PostgreSQL did not confirm the import. Check the connection and target schema."))
