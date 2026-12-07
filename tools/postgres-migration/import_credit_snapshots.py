@@ -53,14 +53,14 @@ class CreditSnapshotCounts:
         return tuple(getattr(self, table) for table, _, _ in TABLES)
 
 
-def source_rows(db: sqlite3.Connection, table: str, columns: list[tuple]):
-    # SQLite creates these tables when the credit tracker first needs them.
-    exists = db.execute(
-        """SELECT 1 FROM main.sqlite_schema
-           WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')""", (table,),
-    ).fetchone()
-    if not exists:
-        return
+def source_rows(db: sqlite3.Connection, table: str, columns: list[tuple], *, optional: bool):
+    if optional:
+        exists = db.execute(
+            """SELECT 1 FROM main.sqlite_schema
+               WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')""", (table,),
+        ).fetchone()
+        if not exists:
+            return
     validate_shape(db, table, columns)
 
     fields = ", ".join(name for name, *_ in columns)
@@ -82,8 +82,9 @@ def source_rows(db: sqlite3.Connection, table: str, columns: list[tuple]):
         yield encoded
 
 
-def stage_credit_table(
+def stage_reviewed_table(
     db: sqlite3.Connection, table: str, columns: list[tuple], error_code: str, check_source: bool,
+    *, optional: bool = False,
 ) -> Generator[bytes, None, tuple[int, ImportExtension]]:
     field_list = ", ".join(name for name, *_ in columns)
     keys = [name for name, _, _, pk, _ in columns if pk]
@@ -97,7 +98,7 @@ COPY {stage} ({field_list}) FROM STDIN;
 """.encode("ascii")
 
     count = 0
-    for count, encoded in enumerate(source_rows(db, table, columns), 1):
+    for count, encoded in enumerate(source_rows(db, table, columns, optional=optional), 1):
         if not check_source:
             yield copy_row(*encoded)
 
@@ -123,7 +124,7 @@ COPY {stage} ({field_list}) FROM STDIN;
         WHERE target.{keys[0]} IS NULL OR source.{keys[0]} IS NULL
            {comparison}
     ) THEN
-        RAISE EXCEPTION USING ERRCODE = '{error_code}', MESSAGE = 'The target credit history differs from the source';
+        RAISE EXCEPTION USING ERRCODE = '{error_code}', MESSAGE = 'The target {table} differs from the source';
     END IF;
 """,
     )
@@ -134,7 +135,7 @@ def credit_snapshot_chunks(
 ) -> Generator[bytes, None, ImportExtension]:
     extensions = []
     for table, columns, error_code in TABLES:
-        count, extension = yield from stage_credit_table(db, table, columns, error_code, check_source)
+        count, extension = yield from stage_reviewed_table(db, table, columns, error_code, check_source, optional=True)
         setattr(counts, table, count)
         extensions.append(extension)
     return ImportExtension(

@@ -150,19 +150,20 @@ def validate_shape(
         raise ImportFailure(f"The source {table_name.upper()} table is not the reviewed v45 shape.")
 
 
-def next_autoincrement_row_id(db: sqlite3.Connection, table: str) -> int:
+def next_autoincrement_row_id(db: sqlite3.Connection, table: str, identity: str = "row_id") -> int:
     """Read the next row ID after checking the shape of a reviewed table."""
     ddl = db.execute(
         "SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?",
         (table,),
     ).fetchone()[0]
-    if not re.search(r"\brow_id\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", ddl, re.I):
+    if not re.search(rf"\b{re.escape(identity)}\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", ddl, re.I):
         raise ImportFailure(f"The source {table} does not use the reviewed AUTOINCREMENT identity.")
     sequence = db.execute("SELECT seq FROM main.sqlite_sequence WHERE name = ?", (table,)).fetchmany(2)
     if len(sequence) > 1 or (sequence and (type(sequence[0][0]) is not int or sequence[0][0] < 0)):
         raise ImportFailure(f"The source {table} has an invalid SQLite sequence high-water mark.")
     quoted_table = '"' + table.replace('"', '""') + '"'
-    highest = db.execute(f"SELECT max(row_id) FROM main.{quoted_table}").fetchone()[0]
+    quoted_identity = '"' + identity.replace('"', '""') + '"'
+    highest = db.execute(f"SELECT max({quoted_identity}) FROM main.{quoted_table}").fetchone()[0]
     watermark = max(0, highest if highest is not None else 0, sequence[0][0] if sequence else 0)
     if watermark >= MAX_SQLITE_ROWID:
         raise ImportFailure(f"The source {table} identity is exhausted.")
@@ -241,6 +242,9 @@ def run_psql(
             b"A2K25": "PostgreSQL credit rollup days differ from the source. The transaction was rolled back.",
             b"A2K26": "PostgreSQL credit snapshot metadata differs from the source. The transaction was rolled back.",
             b"A2K27": "PostgreSQL daily balance samples differ from the source. The transaction was rolled back.",
+            b"A2K28": "PostgreSQL task plugins differ from the source. The transaction was rolled back.",
+            b"A2K29": "PostgreSQL task jobs differ from the source. The transaction was rolled back.",
+            b"A2K30": "PostgreSQL task job runs differ from the source. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
         }
         raise ImportFailure(reasons.get(state, "PostgreSQL did not confirm the import. Check the connection and target schema."))

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from import_accounts_kv_and_logs import finalize
-from import_credit_snapshots import stage_credit_table
+from import_credit_snapshots import stage_reviewed_table
 from import_kv import read_v45_snapshot
 from import_model_recency_snapshot import CURSOR_SEED_CONDITION, CURSOR_TABLE
 from import_snapshot_v6 import import_transaction, run_cli
@@ -35,8 +35,8 @@ class SnapshotCounts(V13SnapshotCounts):
 
 def stage_snapshot_tables(db, snapshot, extractor, counts, check_source, schema_version):
     next_log_id, extensions = yield from stage_v13_tables(db, snapshot, extractor, counts, check_source, schema_version)
-    counts.daily_balance_samples, samples = yield from stage_credit_table(
-        db, BALANCE_TABLE, BALANCE_COLUMNS, "A2K27", check_source,
+    counts.daily_balance_samples, samples = yield from stage_reviewed_table(
+        db, BALANCE_TABLE, BALANCE_COLUMNS, "A2K27", check_source, optional=True,
     )
     return next_log_id, (*extensions, samples)
 
