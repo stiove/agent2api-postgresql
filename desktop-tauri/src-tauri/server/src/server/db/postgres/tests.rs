@@ -253,5 +253,50 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
     assert_eq!(reordered[0].record.id(), "user-pg-queue-second");
     assert_eq!(reordered[1].record.id(), "user-pg-queue-first");
     assert_eq!(reordered[1].record.priority(), next[0].record.priority());
+
+    let wb_first = "user-pg-queue-first";
+    let wb_second = "user-pg-queue-second";
+    let wb_intl = "user-pg-queue-intl";
+    let order = [wb_second, wb_first, wb_intl, imported.id(), second.id()].map(str::to_owned);
+    let reordered = gateway.reorder_accounts(&order).map_err(|error| error.to_string())?;
+    assert!(reordered["changed"].as_u64().unwrap() > 0);
+    assert_eq!(gateway.reorder_accounts(&order).unwrap()["changed"], 0);
+    for (priority, id) in order.iter().enumerate() {
+        assert_eq!(accounts.load(id).await?.unwrap().record.priority(), priority as i64);
+    }
+
+    // The physically later WorkBuddy row fails after the first row has been
+    // written. Both priority changes and their ciphertext updates roll back.
+    let before = accounts.raw_by_provider("workbuddy").await?;
+    sqlx::query(
+        "ALTER TABLE agent2api.accounts ADD CONSTRAINT fixture_queue_write
+         CHECK (id <> 'user-pg-queue-first' OR priority <> 0)",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(|_| "install fixture queue constraint")?;
+    let mut swapped = order.clone();
+    swapped.swap(0, 1);
+    let failed = gateway.reorder_accounts(&swapped);
+    sqlx::query("ALTER TABLE agent2api.accounts DROP CONSTRAINT fixture_queue_write")
+        .execute(&store.pool)
+        .await
+        .map_err(|_| "remove fixture queue constraint")?;
+    assert!(failed.is_err());
+    assert_eq!(accounts.raw_by_provider("workbuddy").await?, before);
+
+    let promoted = gateway.promote_to_front(imported.id()).map_err(|error| error.to_string())?;
+    assert_eq!(promoted["changed"], true);
+    assert_eq!(gateway.promote_to_front(imported.id()).unwrap()["changed"], false);
+    assert_eq!(accounts.load(imported.id()).await?.unwrap().record.priority(), 0);
+    let moved = gateway.move_account(imported.id(), "down").map_err(|error| error.to_string())?;
+    assert_eq!(moved["swappedWith"]["id"], wb_second);
+    assert_eq!(moved["newPriority"], 1);
+    let maintained = accounts.load(imported.id()).await?.unwrap().record;
+    assert_eq!(maintained.to_value()["_hostCredentialVersion"], version);
+    assert_eq!(maintained.access_token(), "synthetic-new-token");
+    let after = accounts.raw_by_provider("workbuddy").await?;
+    assert_eq!(after.iter().map(|row| row.0).collect::<Vec<_>>(),
+        before.iter().map(|row| row.0).collect::<Vec<_>>());
     Ok(())
 }

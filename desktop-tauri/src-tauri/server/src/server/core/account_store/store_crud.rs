@@ -41,7 +41,7 @@ use crate::server::core::account_store::priority::{
     QueueEntry, DEFAULT_PRIORITY,
 };
 use crate::server::core::account_store::sql;
-use crate::server::core::account_store::state::{mark_name_custom, StoredAccount};
+use crate::server::core::account_store::state::{mark_name_custom, AccountState, StoredAccount};
 use crate::server::core::account_store::store_view::Visibility;
 use crate::server::core::account_store::store::{AccountStore, AccountStoreError};
 use crate::server::core::account_store::store_util::{
@@ -531,128 +531,52 @@ impl AccountStore {
     /// 编号没变的账号一条 UPDATE 都不会发（例如 [0,1,2] 置顶末位时
     /// 2→0/0→1/1→2 三行都变，而 [0,5,9] 置顶末位时只有一行变）。
     pub fn promote_to_front(&self, id: &str) -> Result<Value, AccountStoreError> {
-        let _guard = self.guard();
-        let mut state = self.load(&_guard);
-        if !state.accounts.iter().any(|item| item.id() == id) {
-            return Err(AccountStoreError::not_found("账号不存在"));
+        let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let (state, priority, _) = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().edit_queue(|state| promote_queue(state, id)).await
+            })?;
+            return Ok(self.promote_result(&state, id, priority));
         }
+        let mut state = self.load(&guard);
+        let priority = promote_queue(&mut state, id)?;
+        if priority.is_some() {
+            self.save(&state, &guard)?;
+        }
+        Ok(self.promote_result(&state, id, priority))
+    }
 
-        // ── 「首选」在分组模式下的含义（2026-10 账号页分组化）──────────
-        // 组顺位是主键：别的家的组排在前头时，本家账号再怎么调号也当不上第一名。
-        // 所以置顶落成两步：**目标提到本组最前 + 本组整体提到最前** —— 这样它确实
-        // 是全局队列第一个被尝试的账号，界面上的「第 1 顺位」也与事实一致。
-        // 顺序从 `grouped_queue_order` 出发（而不是直接按优先级排），于是同家的
-        // 账号在队列里继续连续，这条不变量不会被一次「设为首选」打破。
-        let target_provider = state
-            .accounts
-            .iter()
-            .find(|item| item.id() == id)
-            .map(StoredAccount::provider)
-            .unwrap_or_default();
-        let providers: Vec<String> = state.accounts.iter().map(StoredAccount::provider).collect();
-        let entries: Vec<QueueEntry<'_>> = state
-            .accounts
-            .iter()
-            .enumerate()
-            .map(|(index, record)| QueueEntry {
-                id: record.id(),
-                provider: &providers[index],
-                priority: record.priority(),
-                added_at: record.added_at(),
-            })
-            .collect();
-        let current_order = grouped_queue_order(&entries);
-        let mut mine: Vec<String> = Vec::new();
-        let mut others: Vec<String> = Vec::new();
-        for item_id in current_order.iter() {
-            let same_provider = state
-                .accounts
-                .iter()
-                .find(|item| item.id() == item_id.as_str())
-                .map(|item| item.provider() == target_provider)
-                .unwrap_or(false);
-            if same_provider {
-                mine.push(item_id.clone());
-            } else {
-                others.push(item_id.clone());
-            }
-        }
-        mine.retain(|item_id| item_id != id);
-        mine.insert(0, id.to_string());
-        let next_order: Vec<String> = mine.into_iter().chain(others).collect();
-        let mut changes: Vec<String> = Vec::new();
-
-        if next_order != current_order {
-            // 按新顺序排记录再整队连续编号（组内第一 + 本组第一，见上）
-            let mut ordered: Vec<StoredAccount> = next_order
-                .iter()
-                .filter_map(|item_id| {
-                    state
-                        .accounts
-                        .iter()
-                        .find(|item| item.id() == item_id.as_str())
-                        .cloned()
-                })
-                .collect();
-            let mut numbering: Vec<(String, String, i64)> = ordered
-                .iter()
-                .map(|item| (item.id().to_string(), item.name(), item.priority()))
-                .collect();
-            let assignments = renumber_consecutively(&mut numbering);
-            // 同上：只回写变化的账号（内置默认值等于自身时不产生字段）
-            for assignment in &assignments {
-                if let Some(record) = ordered.iter_mut().find(|item| item.id() == assignment.id) {
-                    record.set_priority(assignment.to);
-                }
-            }
-            changes.push(format!(
-                "优先级 → {}（本组置顶 + 本组排到最前）",
-                ordered.first().map(StoredAccount::priority).unwrap_or(DEFAULT_PRIORITY)
-            ));
-            if let Some(record) = ordered.iter_mut().find(|item| item.id() == id) {
-                record.set_updated_at(logging::now_ms());
-            }
-            state.accounts = ordered;
-        }
-        if changes.is_empty() {
-            return Ok(json!({
+    fn promote_result(&self, state: &AccountState, id: &str, priority: Option<i64>) -> Value {
+        let current_id = Self::pick_current(&state.accounts).map(|record| record.id().to_string());
+        let Some(priority) = priority else {
+            return json!({
                 "id": id,
                 "changed": false,
                 "reason": "已在队列第一位",
-                "currentAccountId": Self::pick_current(&state.accounts)
-                    .map(|record| Value::String(record.id().to_string()))
-                    .unwrap_or(Value::Null),
-                "list": self.snapshot(&state, Visibility::UserFacing),
-            }));
-        }
-
+                "currentAccountId": current_id,
+                "list": self.snapshot(state, Visibility::UserFacing),
+            });
+        };
+        let description = format!("优先级 → {priority}（本组置顶 + 本组排到最前）");
         let display_name = state
             .accounts
             .iter()
             .find(|item| item.id() == id)
             .map(StoredAccount::name)
             .unwrap_or_default();
-        // 数组已按新顺序排好、号码也已写进记录（见上面那一支），交给保存层：
-        // `save_state` 只对 data 真的变了的行发 UPDATE，于是「不重写没变的账号」
-        // 这条收益在这里同样成立。物理行序（列表顺序）**不动** —— 界面与选路都
-        // 自己按优先级排，没有消费方观察数组顺序（推演见 `sql.rs` 模块头「顺序」一节）。
-        self.save(&state, &_guard)?;
-        let current_id = Self::pick_current(&state.accounts).map(|record| record.id().to_string());
         logging::log_with_level(
             "[Accounts]",
-            &format!("⬆️  账号已置顶: {display_name}（{}）", changes.join("，")),
+            &format!("⬆️  账号已置顶: {display_name}（{description}）"),
             "info",
         );
-        let mut result = json!({
+        json!({
             "id": id,
             "changed": true,
-            "changes": changes,
+            "changes": [description],
             "currentAccountId": current_id,
-        });
-        if let Some(object) = result.as_object_mut() {
-            object.insert("list".to_string(), self.snapshot(&state, Visibility::UserFacing));
-        }
-        Ok(result)
+            "list": self.snapshot(state, Visibility::UserFacing),
+        })
     }
 
     /// 修改账号的运营属性：备注名 / 优先级 / 启用状态 / 代理。
@@ -1224,87 +1148,167 @@ impl AccountStore {
     /// 相邻是**全局队列**里的相邻：四家账号混排在同一条队里，上一位 / 下一位
     /// 可能属于另一家，交换后两家的相对顺序随之改变 —— 这正是全局队列的语义。
     pub fn move_account(&self, id: &str, direction: &str) -> Result<Value, AccountStoreError> {
-        let _guard = self.guard();
-        // 相邻位要靠**全局优先级序**找出来：交换对象可能是另一家账号
-        // （全局一条队列），所以这里必须把全部账号读出来排一次 —— 语义要求，
-        // 与 `promote_to_front` 同理。但**写**只碰交换的那两行。
-        let mut state = self.load(&_guard);
-        if !state.accounts.iter().any(|item| item.id() == id) {
-            return Err(AccountStoreError::not_found("账号不存在"));
-        }
-        let mut ordered = state.accounts.clone();
-        ordered.sort_by_key(StoredAccount::order_key);
-        let index = ordered.iter().position(|item| item.id() == id).unwrap_or(0);
+        let guard = self.guard();
         let down = direction == "down";
-        let target = if down {
-            index as i64 + 1
-        } else {
-            index as i64 - 1
-        };
-        if target < 0 || target >= ordered.len() as i64 {
-            // Node 版的路由会给这个结果补上 list（`{ ...result, list }`），
-            // 所以这里也带上 —— 前端拿到的响应形状与成功分支一致
-            return Ok(json!({
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let (state, moved, _) = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().edit_queue(|state| move_in_queue(state, id, down)).await
+            })?;
+            return Ok(self.move_result(&state, moved, down));
+        }
+        let mut state = self.load(&guard);
+        let moved = move_in_queue(&mut state, id, down)?;
+        if let Some((mine, other)) = moved.as_ref() {
+            self.with_conn_mut(&guard, |conn| {
+                let tx = conn.transaction()?;
+                sql::update_in_place(&tx, mine)?;
+                sql::update_in_place(&tx, other)?;
+                tx.commit()
+            })?;
+        }
+        Ok(self.move_result(&state, moved, down))
+    }
+
+    fn move_result(
+        &self,
+        state: &AccountState,
+        moved: Option<(StoredAccount, StoredAccount)>,
+        down: bool,
+    ) -> Value {
+        let Some((mine, other)) = moved else {
+            return json!({
                 "moved": false,
                 "reason": if down { "已是最后一位" } else { "已是第一位" },
-                "list": self.snapshot(&state, Visibility::UserFacing),
-            }));
-        }
-
-        let target = target as usize;
-        let mine = ordered[index].priority();
-        let theirs = ordered[target].priority();
-        let mine_id = ordered[index].id().to_string();
-        let other_id = ordered[target].id().to_string();
-        let mine_name = ordered[index].name();
-        let theirs_name = ordered[target].name();
-        // 只交换这两个账号的优先级；物理顺序保持原样 —— Node 版同样只改这两个
-        // 对象的字段（state.accounts 的顺序不动），所以列表的行序不会因为一次
-        // 「上移/下移」被整体重排。
-        //
-        // 两次 UPDATE 放在**一个事务**里：交换是「两行同时改」的原子操作，
-        // 中途失败会留下两条记录优先级相同的中间态（破坏唯一性不变量）。
-        let now = logging::now_ms();
-        let mut mine_record = ordered[index].clone();
-        let mut other_record = ordered[target].clone();
-        mine_record.set_priority(theirs);
-        mine_record.set_updated_at(now);
-        other_record.set_priority(mine);
-        other_record.set_updated_at(now);
-        self.with_conn_mut(&_guard, |conn| {
-            let tx = conn.transaction()?;
-            sql::update_in_place(&tx, &mine_record)?;
-            sql::update_in_place(&tx, &other_record)?;
-            tx.commit()
-        })?;
-        // 快照用同一份内存状态（把那两行的新值写回去），不再多读一次库：
-        // 其余账号这一轮没有被动过，库里的值与手里这份一致。
-        for record in state.accounts.iter_mut() {
-            if record.id() == mine_id {
-                record.set_priority(theirs);
-                record.set_updated_at(now);
-            } else if record.id() == other_id {
-                record.set_priority(mine);
-                record.set_updated_at(now);
-            }
-        }
+                "list": self.snapshot(state, Visibility::UserFacing),
+            });
+        };
+        let new_mine = mine.priority();
+        let new_other = other.priority();
         logging::log_with_level(
             "[Accounts]",
-            &format!("↕️  优先级交换: {mine_name}(P{mine}) ⇄ {theirs_name}(P{theirs})"),
+            &format!("↕️  优先级交换: {}(P{new_other}) ⇄ {}(P{new_mine})", mine.name(), other.name()),
             "info",
         );
-        Ok(json!({
+        json!({
             "moved": true,
-            "id": id,
-            "newPriority": theirs,
+            "id": mine.id(),
+            "newPriority": new_mine,
             "swappedWith": {
-                "id": other_id,
-                "name": theirs_name,
-                "newPriority": mine,
+                "id": other.id(),
+                "name": other.name(),
+                "newPriority": new_other,
             },
-            "list": self.snapshot(&state, Visibility::UserFacing),
-        }))
+            "list": self.snapshot(state, Visibility::UserFacing),
+        })
     }
+}
+
+fn move_in_queue(
+    state: &mut AccountState,
+    id: &str,
+    down: bool,
+) -> Result<Option<(StoredAccount, StoredAccount)>, AccountStoreError> {
+    // Sort indexes so changing priorities leaves the physical row order intact.
+    let mut ordered: Vec<usize> = (0..state.accounts.len()).collect();
+    ordered.sort_by_key(|&index| state.accounts[index].order_key());
+    let index = ordered.iter().position(|&index| state.accounts[index].id() == id)
+        .ok_or_else(|| AccountStoreError::not_found("账号不存在"))?;
+    let target = if down { index.checked_add(1) } else { index.checked_sub(1) };
+    let Some(&target) = target.and_then(|index| ordered.get(index)) else {
+        return Ok(None);
+    };
+    let mine = ordered[index];
+    let mine_priority = state.accounts[mine].priority();
+    let other_priority = state.accounts[target].priority();
+    let now = logging::now_ms();
+    state.accounts[mine].set_priority(other_priority);
+    state.accounts[mine].set_updated_at(now);
+    state.accounts[target].set_priority(mine_priority);
+    state.accounts[target].set_updated_at(now);
+    Ok(Some((state.accounts[mine].clone(), state.accounts[target].clone())))
+}
+
+fn promote_queue(state: &mut AccountState, id: &str) -> Result<Option<i64>, AccountStoreError> {
+    if !state.accounts.iter().any(|item| item.id() == id) {
+        return Err(AccountStoreError::not_found("账号不存在"));
+    }
+
+    // ── 「首选」在分组模式下的含义（2026-10 账号页分组化）──────────
+    // 组顺位是主键：别的家的组排在前头时，本家账号再怎么调号也当不上第一名。
+    // 所以置顶落成两步：**目标提到本组最前 + 本组整体提到最前** —— 这样它确实
+    // 是全局队列第一个被尝试的账号，界面上的「第 1 顺位」也与事实一致。
+    // 顺序从 `grouped_queue_order` 出发（而不是直接按优先级排），于是同家的
+    // 账号在队列里继续连续，这条不变量不会被一次「设为首选」打破。
+    let target_provider = state
+        .accounts
+        .iter()
+        .find(|item| item.id() == id)
+        .map(StoredAccount::provider)
+        .unwrap_or_default();
+    let providers: Vec<String> = state.accounts.iter().map(StoredAccount::provider).collect();
+    let entries: Vec<QueueEntry<'_>> = state
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(index, record)| QueueEntry {
+            id: record.id(),
+            provider: &providers[index],
+            priority: record.priority(),
+            added_at: record.added_at(),
+        })
+        .collect();
+    let current_order = grouped_queue_order(&entries);
+    let mut mine: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for item_id in current_order.iter() {
+        let same_provider = state
+            .accounts
+            .iter()
+            .find(|item| item.id() == item_id.as_str())
+            .map(|item| item.provider() == target_provider)
+            .unwrap_or(false);
+        if same_provider {
+            mine.push(item_id.clone());
+        } else {
+            others.push(item_id.clone());
+        }
+    }
+    mine.retain(|item_id| item_id != id);
+    mine.insert(0, id.to_string());
+    let next_order: Vec<String> = mine.into_iter().chain(others).collect();
+
+    if next_order != current_order {
+        // 按新顺序排记录再整队连续编号（组内第一 + 本组第一，见上）
+        let mut ordered: Vec<StoredAccount> = next_order
+            .iter()
+            .filter_map(|item_id| {
+                state
+                    .accounts
+                    .iter()
+                    .find(|item| item.id() == item_id.as_str())
+                    .cloned()
+            })
+            .collect();
+        let mut numbering: Vec<(String, String, i64)> = ordered
+            .iter()
+            .map(|item| (item.id().to_string(), item.name(), item.priority()))
+            .collect();
+        let assignments = renumber_consecutively(&mut numbering);
+        // 同上：只回写变化的账号（内置默认值等于自身时不产生字段）
+        for assignment in &assignments {
+            if let Some(record) = ordered.iter_mut().find(|item| item.id() == assignment.id) {
+                record.set_priority(assignment.to);
+            }
+        }
+        if let Some(record) = ordered.iter_mut().find(|item| item.id() == id) {
+            record.set_updated_at(logging::now_ms());
+        }
+        let priority = ordered.first().map(StoredAccount::priority).unwrap_or(DEFAULT_PRIORITY);
+        state.accounts = ordered;
+        return Ok(Some(priority));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

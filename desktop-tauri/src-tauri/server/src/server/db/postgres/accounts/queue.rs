@@ -1,6 +1,9 @@
 use sqlx::PgConnection;
 
 use crate::server::core::account_store::priority::{grouped_queue_order, QueueEntry};
+use crate::server::core::account_store::state::AccountState;
+use crate::server::core::account_store::AccountStoreError;
+use crate::server::core::panel_events::{self, Change};
 
 use super::{
     decode_data, external_triggers, maintains_credential_version, prepare_postgres_write,
@@ -8,6 +11,63 @@ use super::{
 };
 
 impl AccountRepository<'_> {
+    /// Read, validate and persist one queue edit under the account writer lock.
+    /// Existing accounts stay in their original physical storage order.
+    pub(crate) async fn edit_queue<T>(
+        &self,
+        edit: impl FnOnce(&mut AccountState) -> Result<T, AccountStoreError>,
+    ) -> Result<(AccountState, T, usize), AccountStoreError> {
+        let mut tx = self.begin_write().await.map_err(queue_error)?;
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, provider, data FROM agent2api.accounts ORDER BY storage_order FOR UPDATE",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| queue_error(storage_error(error)))?;
+        let mut state = AccountState::default();
+        let mut originals = std::collections::HashMap::with_capacity(rows.len());
+        for (id, provider, data) in rows {
+            let record = match decode_data(&data) {
+                Ok(record) if record.id() == id => record,
+                Ok(_) => return Err(queue_error("账号记录 ID 与数据库不一致".to_string())),
+                Err(_) if !maintains_credential_version(&provider) => continue,
+                Err(error) => return Err(queue_error(error.describe().to_owned())),
+            };
+            originals.insert(
+                id,
+                (provider, data, record.priority(), record.get("updatedAt").cloned()),
+            );
+            state.accounts.push(record);
+        }
+        let result = edit(&mut state)?;
+        let candidates = state.accounts.iter().filter_map(|record| {
+            let original = originals.get(record.id())?;
+            let changed = record.priority() != original.2
+                || record.get("updatedAt") != original.3.as_ref();
+            changed.then_some((record, &original.0, &original.1))
+        }).collect::<Vec<_>>();
+        let changed = candidates.len();
+        if changed > 0 {
+            let epoch: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM agent2api.kv WHERE key = 'accountCredentialEpoch' FOR SHARE",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| queue_error(storage_error(error)))?;
+            let triggers = external_triggers(&mut tx).await.map_err(queue_error)?;
+            for (record, provider, data) in candidates {
+                write_existing(&mut tx, record, provider, data, epoch.as_deref(), triggers)
+                    .await.map_err(queue_error)?;
+            }
+        }
+        tx.commit().await.map_err(|error| queue_error(storage_error(error)))?;
+        if changed > 0 {
+            panel_events::notify(Change::Accounts);
+            crate::server::core::cloud_sync::auto_sync::on_table_change("accounts");
+        }
+        Ok((state, result, changed))
+    }
+
     pub(crate) async fn used_priorities(&self, exclude_id: &str) -> Result<Vec<i64>, String> {
         sqlx::query_scalar("SELECT priority FROM agent2api.accounts WHERE id <> $1")
             .bind(exclude_id)
@@ -126,28 +186,48 @@ async fn normalize_queue(
             Err(error) => return Err(error.describe().to_owned()),
         };
         record.set_priority(next);
-        let prepared = prepare_postgres_write(
-            &record,
-            Some((&data, &provider)),
-            epoch.map(str::to_owned),
-            triggers,
-            false,
-        )?;
-        let row = EncodedAccountRow::from_record(&prepared)?;
-        sqlx::query(
-            "UPDATE agent2api.accounts SET provider = $2, priority = $3, enabled = $4,
-                    added_at = $5, data = $6, revision = nextval('agent2api.account_revision')
-             WHERE id = $1",
-        )
-        .bind(row.id)
-        .bind(row.provider)
-        .bind(row.priority)
-        .bind(row.enabled)
-        .bind(row.added_at)
-        .bind(row.data)
-        .execute(&mut *conn)
-        .await
-        .map_err(storage_error)?;
+        write_existing(conn, &record, &provider, &data, epoch, triggers).await?;
     }
     Ok(())
+}
+
+async fn write_existing(
+    conn: &mut PgConnection,
+    record: &StoredAccount,
+    provider: &str,
+    data: &str,
+    epoch: Option<&str>,
+    triggers: bool,
+) -> Result<(), String> {
+    let prepared = prepare_postgres_write(
+        record,
+        Some((data, provider)),
+        epoch.map(str::to_owned),
+        triggers,
+        false,
+    )?;
+    let row = EncodedAccountRow::from_record(&prepared)?;
+    let affected = sqlx::query(
+        "UPDATE agent2api.accounts SET provider = $2, priority = $3, enabled = $4,
+                added_at = $5, data = $6, revision = nextval('agent2api.account_revision')
+         WHERE id = $1",
+    )
+    .bind(row.id)
+    .bind(row.provider)
+    .bind(row.priority)
+    .bind(row.enabled)
+    .bind(row.added_at)
+    .bind(row.data)
+    .execute(&mut *conn)
+    .await
+    .map_err(storage_error)?
+    .rows_affected();
+    if affected != 1 {
+        return Err("排序期间账号记录发生变化".to_string());
+    }
+    Ok(())
+}
+
+fn queue_error(message: String) -> AccountStoreError {
+    AccountStoreError::new(message, 500)
 }
