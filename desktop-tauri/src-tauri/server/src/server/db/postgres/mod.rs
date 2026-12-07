@@ -12,6 +12,7 @@ mod assistant;
 mod config;
 mod logs;
 mod migrate;
+mod request_ledgers;
 mod request_stats;
 mod security;
 mod tasks;
@@ -24,6 +25,7 @@ pub use accounts::{AccountRepository, StoredAccountVersion};
 pub use assistant::AssistantRepository;
 pub use config::ConfigRepository;
 pub use logs::{LogOrder, LogPage, LogRepository, LogRetention};
+pub(crate) use request_ledgers::{KeyLedgerEvent, LedgerOutcome, LimiterReadWindow, RequestLedgerRepository};
 pub(crate) use request_stats::encode_request_projection;
 pub use request_stats::{RecordOutcome, RequestRecord, RequestStatsRepository};
 pub use security::{PanelAdministrator, PanelTokenPair, RefreshOutcome, SecurityRepository};
@@ -60,6 +62,30 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
+    pub(crate) async fn reserved_value(&self, key: &str) -> Result<Option<String>, String> {
+        sqlx::query_scalar("SELECT value FROM agent2api.kv WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| "Could not read PostgreSQL settings".to_owned())
+    }
+
+    pub(crate) async fn set_reserved_value(&self, key: &str, value: &str) -> Result<(), String> {
+        if !super::schema::is_reserved(key) {
+            return Err("Setting key is not reserved".to_owned());
+        }
+        sqlx::query(
+            "INSERT INTO agent2api.kv (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| "Could not save PostgreSQL settings".to_owned())?;
+        Ok(())
+    }
+
     /// Connect and apply the application schema before handing out repositories.
     /// The public connection error omits the URL and driver details to protect credentials.
     pub async fn connect(database_url: &str) -> Result<Self, String> {
@@ -95,6 +121,10 @@ impl PostgresStore {
 
     pub fn request_stats(&self) -> RequestStatsRepository<'_> {
         RequestStatsRepository::new(&self.pool)
+    }
+
+    pub(crate) fn request_ledgers(&self) -> RequestLedgerRepository<'_> {
+        RequestLedgerRepository::new(&self.pool)
     }
 
     pub fn security(&self) -> SecurityRepository<'_> {

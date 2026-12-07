@@ -45,15 +45,18 @@ use crate::server::ServerState;
 
 fn entry_json(
     entry: &api_keys::ApiKeyEntry,
-    bounds: key_usage::PeriodBounds,
-    snapshots: &std::collections::HashMap<String, key_usage::KeyUsageSnapshot>,
+    usage: Option<&(key_usage::PeriodBounds, std::collections::HashMap<String, key_usage::KeyUsageSnapshot>)>,
     in_flight: &std::collections::HashMap<String, i64>,
 ) -> Value {
     let mut item = entry.public_json();
-    let usage = snapshots
-        .get(&entry.id)
-        .map(|snap| snap.to_json(entry.usage_limit.as_ref()))
-        .unwrap_or_else(|| key_usage::KeyUsageSnapshot::empty(bounds).to_json(entry.usage_limit.as_ref()));
+    let usage = usage.map_or(Value::Null, |(bounds, snapshots)| {
+        snapshots
+            .get(&entry.id)
+            .map(|snap| snap.to_json(entry.usage_limit.as_ref()))
+            .unwrap_or_else(|| {
+                key_usage::KeyUsageSnapshot::empty(*bounds).to_json(entry.usage_limit.as_ref())
+            })
+    });
     let active_in_flight = in_flight.get(&entry.id).copied().unwrap_or(0).max(0);
     if let Some(map) = item.as_object_mut() {
         map.insert("usage".to_string(), usage);
@@ -66,11 +69,11 @@ fn list_json(state: &ServerState) -> Value {
     let entries = api_keys::list();
     let usable_key_count = entries.iter().filter(|entry| entry.is_usable()).count()
         + usize::from(crate::server::config::parse::env_api_key_value().is_some());
-    let (bounds, snapshots) = key_usage::snapshots_all();
+    let usage = key_usage::snapshots_all().ok();
     let in_flight = key_usage::in_flight_all();
     let keys: Vec<Value> = entries
         .iter()
-        .map(|entry| entry_json(entry, bounds, &snapshots, &in_flight))
+        .map(|entry| entry_json(entry, usage.as_ref(), &in_flight))
         .collect();
     // 可用提供商多选的候选：**注册表 + 已建的自定义家**（加一家内置 provider 时
     // 这里自动多一项，前端零改动）。带上 count 让界面能显示「这家有几个账号」——
@@ -107,6 +110,7 @@ fn list_json(state: &ServerState) -> Value {
     providers.extend(crate::server::core::custom_providers::summary_json(&count_accounts));
     json!({
         "keys": keys,
+        "usageAvailable": usage.is_some(),
         "authRequired": true,
         "usableKeyCount": usable_key_count,
         "providers": providers,

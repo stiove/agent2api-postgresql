@@ -285,8 +285,10 @@ pub async fn panel_setup(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     body: Bytes,
 ) -> Response {
-    if access::admin_registered() {
-        return management_error(409, "管理员账号已存在，无需重复注册");
+    match access::admin_registration_state() {
+        Ok(true) => return management_error(409, "管理员账号已存在，无需重复注册"),
+        Ok(false) => {}
+        Err(_) => return management_error(503, "管理员存储暂不可用，请重试"),
     }
     let payload = parse_body(&body).unwrap_or(serde_json::Value::Null);
     if let Err(response) = check_captcha(&payload, state.local_panel).await {
@@ -316,7 +318,10 @@ pub async fn panel_setup(
                 "[Security]",
                 &format!("✅ 管理员「{username}」注册完成（{}）", addr.ip()),
             );
-            issue_response(access::IssuedSession::new_session(), tokens_in_body(&headers, &query))
+            match access::authorized_session() {
+                Ok(session) => issue_response(session, tokens_in_body(&headers, &query)),
+                Err(_) => management_error(503, "管理员已注册，请稍后重新登录"),
+            }
         }
         Ok(false) => management_error(409, "管理员账号已存在，无需重复注册"),
         Err(reason) => {
@@ -334,8 +339,10 @@ pub async fn panel_login(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     body: Bytes,
 ) -> Response {
-    if !access::admin_registered() {
-        return management_error(400, "尚未注册管理员账号：请先在登录页完成首次注册");
+    match access::admin_registration_state() {
+        Ok(true) => {}
+        Ok(false) => return management_error(400, "尚未注册管理员账号：请先在登录页完成首次注册"),
+        Err(_) => return management_error(503, "管理员存储暂不可用，请重试"),
     }
     let payload = parse_body(&body).unwrap_or(serde_json::Value::Null);
     let username = body_str(&payload, "username");
@@ -358,29 +365,32 @@ pub async fn panel_login(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
 
-    if !access::verify_login(&username, password) {
-        access::record_login_failure(addr.ip());
-        logging::log("[Security]", &format!("❌ 面板登录失败（{}）", addr.ip()));
-        let reason = if access::login_locked(addr.ip()) {
-            "账号或密码不正确（连续失败已触发 5 分钟临时锁定）"
-        } else {
-            "账号或密码不正确"
-        };
-        crate::server::core::notifications::notify_login_failure(
-            "账号密码",
-            &username,
-            &ip_text,
-            reason,
-        );
-        return management_error(401, "账号或密码不正确");
-    }
+    let session = match access::login_session(&username, password) {
+        Ok(Some(session)) => session,
+        Err(_) => return management_error(503, "会话存储暂不可用，请重试"),
+        Ok(None) => {
+            access::record_login_failure(addr.ip());
+            logging::log("[Security]", &format!("❌ 面板登录失败（{}）", addr.ip()));
+            let reason = if access::login_locked(addr.ip()) {
+                "账号或密码不正确（连续失败已触发 5 分钟临时锁定）"
+            } else {
+                "账号或密码不正确"
+            };
+            crate::server::core::notifications::notify_login_failure(
+                "账号密码",
+                &username,
+                &ip_text,
+                reason,
+            );
+            return management_error(401, "账号或密码不正确");
+        }
+    };
     access::clear_login_failures(addr.ip());
     crate::server::core::notifications::notify_login_success("账号密码", &username, &ip_text);
     // 判定依据跟着日志走：中转环境下「令牌到底走没走响应体」是排查
     // 「登录成功却被弹回登录页」的第一个分叉点 —— 标记头有没有穿过来、
     // 两枚探针各回来了几条，一眼定位是中转剥头还是拼 cookie。
     let body_mode = tokens_in_body(&headers, &query);
-    let session = access::IssuedSession::new_session();
     // 指纹是这条日志的全部意义：下一个请求的「面板会话无效」行会打印它**收到的**
     // access cookie 指纹，两行一比对就知道是"新 cookie 没存上"还是"存上了但
     // 服务端不认"——只看 cookie 名单分不出这两种（它们都显示"带 access cookie"）。
@@ -407,8 +417,10 @@ pub async fn panel_login(
 /// 挂 protected：调用方必须已登录 —— 这条端点的语义是「已登录的人改自己的密码」，
 /// 不承担「忘记密码时重置」的职责（那是删库重注册，见 docs 的重置说明）。
 pub async fn panel_change_password(headers: HeaderMap, body: Bytes) -> Response {
-    if !access::admin_registered() {
-        return management_error(400, "尚未注册管理员账号");
+    match access::admin_registration_state() {
+        Ok(true) => {}
+        Ok(false) => return management_error(400, "尚未注册管理员账号"),
+        Err(_) => return management_error(503, "管理员存储暂不可用，请重试"),
     }
     let payload = parse_body(&body).unwrap_or(serde_json::Value::Null);
     let old_password = body_str(&payload, "oldPassword");
@@ -465,15 +477,19 @@ pub async fn panel_refresh(
     headers: HeaderMap,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(session) = access::rotate_session(&headers) else {
-        return management_error(401, "登录已过期，请重新登录");
+    let session = match access::rotate_panel_session(&headers) {
+        Ok(Some(session)) => session,
+        Ok(None) => return management_error(401, "登录已过期，请重新登录"),
+        Err(_) => return management_error(503, "会话存储暂不可用，请重试"),
     };
     issue_response(session, tokens_in_body(&headers, &query))
 }
 
 /// `POST /api/panel/logout` —— 撤销当前会话链（会话 cookie 清除）。
 pub async fn panel_logout(headers: HeaderMap) -> Response {
-    access::revoke_session(&headers);
+    if access::revoke_panel_session(&headers).is_err() {
+        return management_error(503, "会话存储暂不可用，请重试");
+    }
     let mut response = ok_json(serde_json::json!({ "loggedIn": false }));
     let clear = access::clear_cookie();
     if let Ok(value) = axum::http::HeaderValue::from_str(&clear) {

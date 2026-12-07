@@ -378,7 +378,18 @@ pub async fn complete_callback(
                                     error: Some(msg),
                                 };
                             }
-                            let session = IssuedSession::new_session();
+                            let session = match access::authorized_session() {
+                                Ok(session) => session,
+                                Err(_) => {
+                                    let message = "会话存储暂不可用，请重试".to_string();
+                                    set_outcome(OauthFlowOutcome::Error(message.clone()));
+                                    return CallbackResult {
+                                        mode: entry.mode, popup: entry.popup, next: entry.next,
+                                        provider_label: "Google", session: None, ticket: None,
+                                        identity: Some(display), error: Some(message),
+                                    };
+                                }
+                            };
                             let ticket = issue_ticket(session.clone());
                             logging::log("[Security]", &format!("✅ Google 面板登录成功（{display} / {ip}）"));
                             notifications::notify_login_success("Google", &display, ip);
@@ -493,7 +504,18 @@ pub async fn complete_callback(
                                     error: Some(msg),
                                 };
                             }
-                            let session = IssuedSession::new_session();
+                            let session = match access::authorized_session() {
+                                Ok(session) => session,
+                                Err(_) => {
+                                    let message = "会话存储暂不可用，请重试".to_string();
+                                    set_outcome(OauthFlowOutcome::Error(message.clone()));
+                                    return CallbackResult {
+                                        mode: entry.mode, popup: entry.popup, next: entry.next,
+                                        provider_label: "GitHub", session: None, ticket: None,
+                                        identity: Some(display), error: Some(message),
+                                    };
+                                }
+                            };
                             let ticket = issue_ticket(session.clone());
                             logging::log("[Security]", &format!("✅ GitHub 面板登录成功（{display} / {ip}）"));
                             notifications::notify_login_success("GitHub", &display, ip);

@@ -5,6 +5,8 @@ use chrono::{Datelike, Duration, Local, TimeZone};
 use rusqlite::params;
 
 use crate::server::{db::Db, logging};
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, LimiterReadWindow, PostgresStore};
 
 use super::types::*;
 
@@ -188,17 +190,16 @@ pub fn window_for(condition: &Condition) -> Option<Window> {
     condition.window.clone().or_else(|| condition.source.as_ref()?.window.clone())
 }
 
-pub fn refresh(accounts: &[serde_json::Value]) { refresh_inner(accounts, true); }
+pub fn refresh(accounts: &[serde_json::Value]) -> bool { refresh_inner(accounts, true) }
 
 pub fn refresh_account(account: &serde_json::Value) {
     refresh_inner(std::slice::from_ref(account), false);
 }
 
-fn refresh_inner(accounts: &[serde_json::Value], replace: bool) {
-    let Some(db) = DB.get().and_then(Option::as_ref) else { return };
-    let now = logging::now_ms();
+type WindowQueries = HashMap<(String, String), Condition>;
+
+fn window_queries(accounts: &[serde_json::Value]) -> WindowQueries {
     let mut queries = HashMap::new();
-    let ids: Vec<&str> = accounts.iter().filter_map(|account| account.get("id").and_then(serde_json::Value::as_str)).collect();
     for account in accounts {
         let Some(id) = account.get("id").and_then(serde_json::Value::as_str) else { continue };
         for group in super::groups::effective_groups(account) {
@@ -209,11 +210,106 @@ fn refresh_inner(accounts: &[serde_json::Value], replace: bool) {
             }
         }
     }
-    let mut slot = match slot().lock() { Ok(slot) => slot, Err(_) => return };
+    queries
+}
+
+pub(crate) fn requires_local_facts(account: &serde_json::Value, now: i64) -> bool {
+    super::groups::effective_groups(account).into_iter().any(|group| {
+        group.enabled
+            && group.conditions.iter().any(|condition| {
+                matches!(condition.metric, Metric::Tokens | Metric::Requests)
+                    && window_for(condition).is_some_and(|window| {
+                        window.starts_at <= now && (window.ends_at == 0 || now < window.ends_at)
+                    })
+            })
+    })
+}
+
+/// Use a current PostgreSQL snapshot for admission. A finished request may
+/// have changed the ledger since the periodic refresh populated panel facts.
+pub(crate) fn admission_facts(
+    accounts: &[serde_json::Value],
+    now: i64,
+) -> Result<Facts, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = super::postgres::store() {
+        return postgres_facts(store, window_queries(accounts), now);
+    }
+    #[cfg(not(feature = "postgres-backend"))]
+    let _ = (accounts, now);
+    Ok(facts())
+}
+
+#[cfg(feature = "postgres-backend")]
+fn postgres_facts(store: &PostgresStore, queries: WindowQueries, now: i64) -> Result<Facts, String> {
+    let mut counts: Vec<_> = queries
+        .into_iter()
+        .filter_map(|(key, condition)| {
+            let window = window_for(&condition)?;
+            let (start, end) = window_bounds(&window, now);
+            let channel = condition.source.as_ref().map(|source| source.channel.clone()).unwrap_or_default();
+            let count = Count {
+                start,
+                end,
+                window,
+                channel,
+                models: models_for(&condition).to_vec(),
+                ..Count::default()
+            };
+            Some((key, count))
+        })
+        .collect();
+    if counts.is_empty() {
+        return Ok(Facts::new());
+    }
+    let windows: Vec<_> = counts.iter().map(|((account, _), count)| LimiterReadWindow {
+        account_id: account,
+        start: count.start,
+        end: count.end,
+        channel: &count.channel,
+    }).collect();
+    let loaded = run_blocking(|| async { store.request_ledgers().limiter_snapshot(&windows).await })?;
+    for ((_, count), events) in counts.iter_mut().zip(loaded.events) {
+        count.watermark = loaded.watermark;
+        for event in events {
+            if count.models.is_empty()
+                || count.models.iter().any(|wanted| wanted.eq_ignore_ascii_case(&event.model))
+            {
+                count.add(Event {
+                    ts: event.ts,
+                    model: event.model,
+                    tokens: event.tokens,
+                    requests: event.requests,
+                });
+            }
+        }
+    }
+    Ok(counts.into_iter().collect())
+}
+
+fn refresh_inner(accounts: &[serde_json::Value], replace: bool) -> bool {
+    let now = logging::now_ms();
+    let queries = window_queries(accounts);
+    let ids: Vec<&str> = accounts.iter().filter_map(|account| account.get("id").and_then(serde_json::Value::as_str)).collect();
+    let mut slot = match slot().lock() { Ok(slot) => slot, Err(_) => return false };
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = super::postgres::store() {
+        return match postgres_facts(store, queries, now) {
+            Ok(fresh) => {
+                replace_facts(&mut slot, replace, &ids, fresh);
+                true
+            }
+            Err(error) => {
+                eprintln!("[Usage] 更新 PostgreSQL 限流读数失败: {error}");
+                false
+            }
+        };
+    }
+    let Some(db) = DB.get().and_then(Option::as_ref) else { return true };
     if queries.is_empty() {
         if replace { slot.clear(); }
         else { slot.retain(|(id, _), _| !ids.contains(&id.as_str())); }
-        return;
+        return true;
     }
     let fresh = db.with(|conn| -> rusqlite::Result<Facts> {
         let watermark: i64 = conn.query_row("SELECT COALESCE(MAX(row_id), 0) FROM account_limiter_events", [], |row| row.get(0))?;
@@ -242,11 +338,17 @@ fn refresh_inner(accounts: &[serde_json::Value], replace: bool) {
         Ok(facts)
     }).and_then(Result::ok);
     if let Some(fresh) = fresh {
-        if replace { *slot = fresh; }
-        else {
-            slot.retain(|(id, _), _| !ids.contains(&id.as_str()));
-            slot.extend(fresh);
-        }
+        replace_facts(&mut slot, replace, &ids, fresh);
+    }
+    true
+}
+
+fn replace_facts(slot: &mut Facts, replace: bool, ids: &[&str], fresh: Facts) {
+    if replace {
+        *slot = fresh;
+    } else {
+        slot.retain(|(id, _), _| !ids.contains(&id.as_str()));
+        slot.extend(fresh);
     }
 }
 

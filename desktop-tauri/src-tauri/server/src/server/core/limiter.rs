@@ -4,6 +4,8 @@ pub mod counter;
 pub mod evaluate;
 pub mod groups;
 mod legacy;
+#[cfg(feature = "postgres-backend")]
+mod postgres;
 pub mod sources;
 pub mod types;
 
@@ -25,12 +27,19 @@ pub fn install(db: Option<Db>) {
     sources::reload();
 }
 
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: crate::server::db::postgres::PostgresStore) -> Result<(), String> {
+    postgres::install(store)?;
+    sources::reload();
+    Ok(())
+}
+
 pub fn note_request_tokens(account_id: &str, tokens: i64, now_ms: i64) {
     legacy::note_request_tokens(account_id, tokens, now_ms);
     crate::server::core::usage_query::note_account_activity(account_id, now_ms);
 }
 
-pub fn refresh(accounts: &[Value]) { counter::refresh(accounts); }
+pub fn refresh(accounts: &[Value]) -> bool { counter::refresh(accounts) }
 
 pub fn enforce_disable(store: &AccountStore, accounts: &[Value]) {
     let sources = sources::facts();

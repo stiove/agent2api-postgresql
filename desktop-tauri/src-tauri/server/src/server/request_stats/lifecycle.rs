@@ -53,7 +53,7 @@ impl RequestStats {
         }
         let bounds = self.retention_bounds();
         let guard = self.guard();
-        let finished = self.with_conn_mut(&guard, |conn| {
+        let sqlite_finish = || self.with_conn_mut(&guard, |conn| {
             let tx = conn.transaction()?;
             sql::update_running_progress(&tx, id, progress)?;
             let mut entries = {
@@ -81,6 +81,20 @@ impl RequestStats {
             tx.commit()?;
             Ok(entries)
         });
+        #[cfg(feature = "postgres-backend")]
+        let finished = if let Some(postgres) = &self.postgres {
+            crate::server::db::postgres::run_blocking(|| async {
+                postgres.request_stats().finalize_interrupted_with_retention(
+                    id, error, progress, finished_at, Some(&bounds.daily_key),
+                ).await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 收尾已中断请求失败: {error}"))
+            .ok()
+        } else {
+            sqlite_finish()
+        };
+        #[cfg(not(feature = "postgres-backend"))]
+        let finished = sqlite_finish();
         if let Some(entries) = finished {
             self.origin_daily_cache.note_recorded_many(&entries);
             crate::server::core::panel_events::notify_requests();

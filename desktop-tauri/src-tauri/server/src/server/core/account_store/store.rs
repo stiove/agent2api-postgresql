@@ -119,6 +119,8 @@ struct Inner {
     /// 与之相对，`Db::open` 失败**不阻断启动**（网关仍能跑转发、日志、模型）——
     /// 这是 `ServerState::bootstrap` 已有的决定，本层只是如实承接它的后果。
     db: Option<Db>,
+    #[cfg(feature = "postgres-backend")]
+    postgres: Option<crate::server::db::postgres::PostgresStore>,
     /// 库文件的**约定路径**（`{config_dir}/agent2api.db`）。
     ///
     /// 为什么单独存一份：`file()` / `file_string()` 的契约是「给出账号数据所在的
@@ -148,8 +150,35 @@ impl AccountStore {
             None => crate::server::config::config_dir().join(crate::server::db::FILE_NAME),
         };
         Self {
-            inner: Arc::new(Inner { db, file_path, lock: Mutex::new(()), cache: Default::default(), validation: Mutex::new(None) }),
+            inner: Arc::new(Inner {
+                db,
+                #[cfg(feature = "postgres-backend")]
+                postgres: None,
+                file_path,
+                lock: Mutex::new(()),
+                cache: Default::default(),
+                validation: Mutex::new(None),
+            }),
         }
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn with_postgres(postgres: crate::server::db::postgres::PostgresStore) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                db: None,
+                postgres: Some(postgres),
+                file_path: PathBuf::new(),
+                lock: Mutex::new(()),
+                cache: Default::default(),
+                validation: Mutex::new(None),
+            }),
+        }
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(super) fn postgres(&self) -> Option<&crate::server::db::postgres::PostgresStore> {
+        self.inner.postgres.as_ref()
     }
 
     // ── 改造中**删掉**的构造函数：`with_config_dir()` ──────────────
@@ -173,6 +202,10 @@ impl AccountStore {
     }
 
     pub fn file_string(&self) -> String {
+        #[cfg(feature = "postgres-backend")]
+        if self.postgres().is_some() {
+            return "PostgreSQL".to_string();
+        }
         self.inner.file_path.to_string_lossy().to_string()
     }
 
@@ -266,6 +299,10 @@ impl AccountStore {
     /// 这个分支（未登录、无可用账号）。反过来，**写入**路径一律返回
     /// `Result`，数据库不可用时明确报 500，绝不让写操作静默成功。
     pub(crate) fn load(&self, _guard: &MutexGuard<'_, ()>) -> AccountState {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return super::read_state::postgres_state(store);
+        }
         let Some(db) = self.inner.db.as_ref() else {
             return AccountState::default();
         };
@@ -334,6 +371,10 @@ impl AccountStore {
     /// 是**每个请求**都会调到的（`rotate` 按 id 取会话、适配器按 id 取记录），
     /// 于是「每次转发少解析 20 条记录的 JSON」是这条改造里收益最直接的一处。
     pub(crate) fn record_by_id(&self, _guard: &MutexGuard<'_, ()>, id: &str) -> Option<StoredAccount> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return super::read_state::postgres_record(store, id);
+        }
         let db = self.inner.db.as_ref()?;
         let result = db.with(|conn| super::read_rows::by_id(conn, id));
         match result {
@@ -363,6 +404,10 @@ impl AccountStore {
         _guard: &MutexGuard<'_, ()>,
         provider: &str,
     ) -> Vec<StoredAccount> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return super::read_state::postgres_provider(store, provider);
+        }
         let Some(db) = self.inner.db.as_ref() else {
             return Vec::new();
         };

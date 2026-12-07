@@ -216,7 +216,7 @@ use crate::server::db::Db;
 use crate::server::logging;
 
 use clock::{date_key, now_ms, today};
-use retention::RetentionBounds;
+pub(crate) use retention::RetentionBounds;
 pub use retention::Retention;
 // 拆到子模块的三样，这里引回：record / usage_summary 的折算入口、
 // remap 的库操作体、报表装配（均为 `pub(super)`，见 aggregate.rs 的模块头）
@@ -303,6 +303,8 @@ pub struct RequestStats {
     /// **少记一条不影响任何业务**（报表少一个数）。所以库不可用时按各方法各自的
     /// 合理空值回落（见每个方法的说明），不写第二个文件。
     db: Option<Db>,
+    #[cfg(feature = "postgres-backend")]
+    postgres: Option<crate::server::db::postgres::PostgresStore>,
     /// 库文件路径（`stats()` 的 `file` / `dailyFile` 与排障用）。
     ///
     /// 语义从「明细文件 / 聚合文件」变成「装着这两份数据的库文件」—— 与
@@ -379,8 +381,28 @@ impl RequestStats {
             Some(db) => db.file().to_path_buf(),
             None => crate::server::config::config_dir().join(crate::server::db::FILE_NAME),
         };
+        Self::new(db, file_path, get_retention)
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn with_postgres(
+        postgres: crate::server::db::postgres::PostgresStore,
+        get_retention: impl Fn() -> Retention + Send + Sync + 'static,
+    ) -> Self {
+        let mut stats = Self::new(None, PathBuf::new(), get_retention);
+        stats.postgres = Some(postgres);
+        stats
+    }
+
+    fn new(
+        db: Option<Db>,
+        file_path: PathBuf,
+        get_retention: impl Fn() -> Retention + Send + Sync + 'static,
+    ) -> Self {
         Self {
             db,
+            #[cfg(feature = "postgres-backend")]
+            postgres: None,
             file_path: RwLock::new(file_path),
             get_retention: Arc::new(get_retention),
             inner: Mutex::new(()),
@@ -567,6 +589,15 @@ impl RequestStats {
         if request.is_empty() && response.is_empty() {
             return;
         }
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            if let Err(error) = crate::server::db::postgres::run_blocking(|| async {
+                postgres.traffic().record_downstream(id, ts, request_body, response_body).await
+            }) {
+                eprintln!("[Stats] 保存调试请求正文失败: {error}");
+            }
+            return;
+        }
         // 完整正文的落库字节数。
         let size = (request.len() + response.len()) as i64;
         let guard = self.guard();
@@ -583,10 +614,22 @@ impl RequestStats {
         if id.is_empty() {
             return None;
         }
-        let loaded = {
+        let sqlite_load = || {
             let guard = self.guard();
-            self.with_conn(&guard, |conn| sql::select_raw(conn, id))
-        }?;
+            self.with_conn(&guard, |conn| sql::select_raw(conn, id)).flatten()
+        };
+        #[cfg(feature = "postgres-backend")]
+        let loaded = if let Some(postgres) = &self.postgres {
+            crate::server::db::postgres::run_blocking(|| async { postgres.traffic().downstream(id).await })
+                .inspect_err(|error| eprintln!("[Stats] 读取调试请求正文失败: {error}"))
+                .ok()
+                .flatten()
+                .map(|body| (body.id, body.request_body, body.response_body, body.truncated))
+        } else {
+            sqlite_load()
+        };
+        #[cfg(not(feature = "postgres-backend"))]
+        let loaded = sqlite_load();
         let Some((raw_id, request_body, response_body, truncated)) = loaded else {
             return None;
         };

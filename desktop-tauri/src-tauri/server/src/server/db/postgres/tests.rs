@@ -100,7 +100,7 @@ async fn verify_repository_config(url: &str) -> Result<(), String> {
 async fn account_updates_preserve_encryption_order_and_revision() -> Result<(), String> {
     let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
         .expect("start the disposable PostgreSQL fixture");
-    let store = PostgresStore::connect(&url).await?;
+    let store = super::run_blocking(|| PostgresStore::connect(&url))?;
     let accounts = store.accounts();
     let provider = "postgreSQL-test-provider";
     let original = json!({
@@ -153,5 +153,25 @@ async fn account_updates_preserve_encryption_order_and_revision() -> Result<(), 
     let reordered = accounts.list_by_provider(provider).await?;
     assert_eq!(reordered[0].record.id(), second.id());
     assert_eq!(reordered[1].record.id(), first.id());
+
+    // Keep the synchronous adapter's pool on the storage runtime. SQLx can
+    // open additional sockets on the caller's runtime when a pool is reused.
+    let runtime_store = super::run_blocking(|| PostgresStore::connect(&url))?;
+    let (rows, _) = super::run_blocking(|| async { runtime_store.accounts().raw_snapshot().await })?;
+    assert_eq!(rows.len(), 2);
+    let gateway = crate::server::core::account_store::AccountStore::with_postgres(runtime_store);
+    assert!(gateway.database().is_none());
+    assert_eq!(gateway.file_string(), "PostgreSQL");
+    let credentials = gateway.get_credentials_by_id(first.id()).expect("gateway credential read");
+    assert!(credentials.access_token == "fixture-secret");
+    let ids: Vec<_> = gateway
+        .routing_snapshot()
+        .public_accounts
+        .iter()
+        .filter_map(|account| account["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(ids, [second.id(), first.id()]);
+    assert!(!gateway.route_account(first.id()).expect("gateway routing account").to_string().contains("fixture-secret"));
+    assert_eq!(gateway.with_lock(|guard| gateway.load_locked(guard)).accounts.len(), 2);
     Ok(())
 }

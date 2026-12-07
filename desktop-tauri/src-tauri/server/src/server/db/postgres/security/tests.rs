@@ -8,13 +8,22 @@ fn pair(access: &str, refresh: &str) -> PanelTokenPair {
     PanelTokenPair::new(access, TTL, refresh, TTL)
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
-async fn admin_and_session_transitions_are_atomic() -> Result<(), String> {
-    let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
+fn admin_and_session_transitions_are_atomic() {
+    let name = "AGENT2API_TEST_POSTGRES_URL";
+    let url = std::env::var(name)
         .expect("start the disposable PostgreSQL fixture");
+    crate::test_support::isolated_with_env(
+        concat!(module_path!(), "::admin_and_session_transitions_are_atomic"),
+        &[(name, &url)],
+        || crate::test_support::runtime().block_on(check_panel_security(&url)).unwrap(),
+    );
+}
+
+async fn check_panel_security(url: &str) -> Result<(), String> {
     let (first, second) =
-        tokio::try_join!(PostgresStore::connect(&url), PostgresStore::connect(&url))?;
+        tokio::try_join!(PostgresStore::connect(url), PostgresStore::connect(url))?;
     let first = SecurityRepository::new(&first.pool);
     let second = SecurityRepository::new(&second.pool);
     let admin = PanelAdministrator {
@@ -133,5 +142,37 @@ async fn admin_and_session_transitions_are_atomic() -> Result<(), String> {
         .await?;
     assert!(!first.has_live_access(&["unrelated-a"], 98).await?);
     assert!(!first.has_live_refresh(&["unrelated-r"], 98).await?);
+
+    let runtime = crate::server::db::postgres::run_blocking(|| PostgresStore::connect(url))?;
+    let runtime_admin = PanelAdministrator {
+        username: admin.username,
+        hash: crate::server::access::hash_password("synthetic-password")?,
+    };
+    let previous = first.administrator().await?.expect("existing fixture administrator");
+    assert!(first.replace_password(&previous, &runtime_admin.hash, &[], 100).await?);
+    crate::server::access::attach_postgres(runtime.clone())?;
+    assert!(crate::server::access::panel_auth_enabled());
+    assert!(crate::server::access::login_session(&runtime_admin.username, "wrong-password")?.is_none());
+    let issued = crate::server::access::login_session(&runtime_admin.username, "synthetic-password")?
+        .expect("credential login with PostgreSQL");
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-panel-token", issued.access_token.parse().unwrap());
+    headers.insert("x-panel-refresh", issued.refresh_token.parse().unwrap());
+    assert!(crate::server::access::session_valid(&headers));
+    assert!(first.has_live_access(&[&issued.access_token], crate::server::logging::now_ms()).await?);
+    let refreshed = crate::server::access::rotate_panel_session(&headers)?
+        .expect("refresh from PostgreSQL");
+    headers.insert("x-panel-token", refreshed.access_token.parse().unwrap());
+    headers.insert("x-panel-refresh", refreshed.refresh_token.parse().unwrap());
+    assert!(crate::server::access::session_valid(&headers));
+    crate::server::access::revoke_panel_session(&headers)?;
+    assert!(!crate::server::access::session_valid(&headers));
+    assert!(crate::server::access::rotate_panel_session(&headers)?.is_none());
+    assert!(crate::server::access::postgres_challenge_secret().expect("PostgreSQL captcha backend")? == secret_a);
+
+    runtime.pool.close().await;
+    assert!(crate::server::access::panel_auth_enabled());
+    assert!(!crate::server::access::session_valid(&headers));
+    assert!(crate::server::access::login_session(&runtime_admin.username, "synthetic-password").is_err());
     Ok(())
 }

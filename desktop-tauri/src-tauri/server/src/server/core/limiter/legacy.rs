@@ -602,9 +602,29 @@ pub fn enabled_token_kinds(accounts: &[Value]) -> Vec<i64> {
 /// 算会把「刚重置」误判成「已用超」），而「逐条判断哪条过期」比整表重算
 /// 更容易漏。心跳循环每 10 秒跑一次，每次按 distinct 种类一条聚合 SQL，
 /// 走 schema v9 的 `(account_id, ts)` 索引 —— 常规库规模下是毫秒级小查询。
-pub fn refresh_token_facts(kinds: &[i64]) {
-    let Some(db) = database() else { return };
+pub fn refresh_token_facts(kinds: &[i64]) -> bool {
     let now = logging::now_ms();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = super::postgres::store() {
+        let windows = kinds.iter().map(|&kind| (kind, kind_window_start(kind, now))).collect();
+        let mut facts = match facts_slot().lock() {
+            Ok(facts) => facts,
+            Err(_) => return false,
+        };
+        return match crate::server::db::postgres::run_blocking(|| async {
+            store.request_ledgers().legacy_token_facts(windows).await
+        }) {
+            Ok(fresh) => {
+                *facts = fresh;
+                true
+            }
+            Err(error) => {
+                eprintln!("[Usage] 更新 PostgreSQL Token 用量失败: {error}");
+                false
+            }
+        };
+    }
+    let Some(db) = database() else { return true };
     let mut fresh: HashMap<(String, i64), TokenFact> = HashMap::new();
     for &kind in kinds {
         let start = kind_window_start(kind, now);
@@ -631,6 +651,7 @@ pub fn refresh_token_facts(kinds: &[i64]) {
     if let Ok(mut slot) = facts_slot().lock() {
         *slot = fresh;
     }
+    true
 }
 
 /// 增量记账：请求收尾把本次消耗当场加进当前窗口。
@@ -640,6 +661,12 @@ pub fn refresh_token_facts(kinds: &[i64]) {
 /// （固定周期跨过整点 / 自然日跨过 0 点），本次消耗就是新窗口的第一笔
 /// （从零开始记）。
 pub fn note_request_tokens(account_id: &str, tokens: i64, now_ms: i64) {
+    #[cfg(feature = "postgres-backend")]
+    if super::postgres::store().is_some() {
+        // Periodic PG refresh reads committed request detail. Applying a
+        // separate token increment here could count the same completed row twice.
+        return;
+    }
     if account_id.is_empty() || tokens <= 0 {
         return;
     }

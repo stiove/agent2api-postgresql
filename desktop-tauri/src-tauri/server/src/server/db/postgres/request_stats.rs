@@ -1,12 +1,14 @@
 use serde::{de::DeserializeOwned, Serialize};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 
+use super::request_ledgers::{insert_usage_ledgers, KeyLedgerEvent, LedgerOutcome};
 use crate::server::request_stats::{
-    fold_request_into_day, request_day_key, ApiKeyIdentity, DailyEntry, RequestEntry, RequestQuery,
-    RunningProgress, DEFAULT_LIMIT, MAX_LIMIT,
+    fold_request_into_day, request_day_key, ApiKeyIdentity, DailyEntry, LimiterEvent, RequestEntry,
+    RequestQuery, RetentionBounds, RunningProgress, DEFAULT_LIMIT, MAX_LIMIT,
 };
 
 mod queries;
+mod retention;
 pub use queries::{RequestClearPreview, RequestClearResult, RequestPage, RequestSummary};
 
 const REQUEST_LOCK_ID: i64 = i64::from_be_bytes(*b"a2ireqst");
@@ -35,27 +37,30 @@ impl<'a> RequestStatsRepository<'a> {
 
     /// Accept a normalized started entry and keep at most one active row per ID.
     pub async fn record_started(&self, entry: &RequestEntry) -> Result<Option<i64>, String> {
-        if entry.id.is_empty() || entry.status != 0 {
-            return Err("Expected a running request with a non-empty ID".to_owned());
-        }
         let mut tx = begin_request_transaction(self.pool).await?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM agent2api.requests WHERE id = $1 AND status = 0)",
-        )
-        .bind(entry.id.as_bytes())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(storage_error)?;
-        let row_id = if exists {
-            None
-        } else {
-            let mut started = entry.clone();
-            started.phase = "connecting".to_owned();
-            started.phase_started_at = Some(started.ts);
-            Some(persist_request(&mut tx, None, &started, false).await?)
-        };
+        let row_id = record_started_in(&mut tx, entry).await?;
         tx.commit().await.map_err(storage_error)?;
         Ok(row_id)
+    }
+
+    pub(crate) async fn start_and_maintain(
+        &self,
+        entry: &RequestEntry,
+        stale_before: i64,
+        now: i64,
+        bounds: Option<&RetentionBounds>,
+    ) -> Result<(Vec<RequestEntry>, bool), String> {
+        let mut tx = begin_request_transaction(self.pool).await?;
+        record_started_in(&mut tx, entry).await?;
+        let finished = finish_stale_in(&mut tx, stale_before, now).await?;
+        let trimmed = match bounds {
+            Some(bounds) => retention::prune_requests(
+                &mut tx, bounds.requests_ms, bounds.request_count,
+            ).await?,
+            None => false,
+        };
+        tx.commit().await.map_err(storage_error)?;
+        Ok((finished, trimmed))
     }
 
     pub async fn update_running(
@@ -84,42 +89,53 @@ impl<'a> RequestStatsRepository<'a> {
         entry: &RequestEntry,
         log_enabled: bool,
     ) -> Result<RecordOutcome, String> {
+        self.record_terminal_with_usage(entry, log_enabled, None, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Commit completion, daily statistics, and both quota ledgers together.
+    /// An earlier completion suppresses another daily increment but can still
+    /// receive usage from a delayed final response.
+    pub(crate) async fn record_terminal_with_usage(
+        &self,
+        entry: &RequestEntry,
+        log_enabled: bool,
+        limiter: Option<&LimiterEvent<'_>>,
+        key: Option<&KeyLedgerEvent<'_>>,
+    ) -> Result<(RecordOutcome, LedgerOutcome), String> {
+        self.record_terminal_with_retention(entry, log_enabled, limiter, key, None)
+            .await
+            .map(|(outcome, usage, _)| (outcome, usage))
+    }
+
+    pub(crate) async fn record_terminal_with_retention(
+        &self,
+        entry: &RequestEntry,
+        log_enabled: bool,
+        limiter: Option<&LimiterEvent<'_>>,
+        key: Option<&KeyLedgerEvent<'_>>,
+        retention: Option<(&RetentionBounds, bool)>,
+    ) -> Result<(RecordOutcome, LedgerOutcome, bool), String> {
         if entry.status == 0 {
             return Err("Expected a terminal request status".to_owned());
         }
         let mut tx = begin_request_transaction(self.pool).await?;
-        let mut terminal = entry.clone();
-        terminal.phase.clear();
-        terminal.phase_started_at = None;
-        let running = if entry.id.is_empty() {
-            Vec::new()
-        } else {
-            running_records(&mut tx, &entry.id).await?
-        };
-        let row_id = if let Some(first) = running.first() {
-            for record in &running {
-                write(&mut tx, record.row_id, &terminal).await?;
+        let outcome = record_terminal_in(&mut tx, entry, log_enabled).await?;
+        let mut trimmed = false;
+        if let (RecordOutcome::Recorded { row_id }, Some((bounds, maintain))) = (&outcome, retention) {
+            if row_id.is_some() && maintain {
+                trimmed = retention::prune_requests(
+                    &mut tx, bounds.requests_ms, bounds.request_count,
+                ).await?;
             }
-            Some(first.row_id)
-        } else if log_enabled {
-            let terminal_exists: bool = !entry.id.is_empty()
-                && sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM agent2api.requests WHERE id = $1 AND status <> 0)",
-                )
-                .bind(entry.id.as_bytes())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_error)?;
-            if terminal_exists {
-                return Ok(RecordOutcome::AlreadyRecorded);
+            if row_id.is_some() || !entry.is_test {
+                retention::prune_daily(&mut tx, &bounds.daily_key).await?;
             }
-            Some(persist_request(&mut tx, None, &terminal, false).await?)
-        } else {
-            None
-        };
-        add_to_daily(&mut tx, &terminal).await?;
+        }
+        let usage = insert_usage_ledgers(&mut tx, limiter, key).await?;
         tx.commit().await.map_err(storage_error)?;
-        Ok(RecordOutcome::Recorded { row_id })
+        Ok((outcome, usage, trimmed))
     }
 
     pub async fn finalize_interrupted(
@@ -129,42 +145,56 @@ impl<'a> RequestStatsRepository<'a> {
         progress: &RunningProgress,
         finished_at: i64,
     ) -> Result<bool, String> {
+        self.finalize_interrupted_with_retention(id, error, progress, finished_at, None)
+            .await
+            .map(|entries| !entries.is_empty())
+    }
+
+    pub(crate) async fn finalize_interrupted_with_retention(
+        &self,
+        id: &str,
+        error: &str,
+        progress: &RunningProgress,
+        finished_at: i64,
+        first_day: Option<&str>,
+    ) -> Result<Vec<RequestEntry>, String> {
         let id = id.trim();
         if id.is_empty() {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let mut tx = begin_request_transaction(self.pool).await?;
         let records = running_records(&mut tx, id).await?;
-        let updated = !records.is_empty();
+        let mut finished = Vec::with_capacity(records.len());
         for mut record in records {
             apply_progress(&mut record.entry, progress);
-            finish_interrupted(&mut tx, record, error, finished_at).await?;
+            finished.push(finish_interrupted(&mut tx, record, error, finished_at).await?);
+        }
+        if let Some(day) = first_day {
+            retention::prune_daily(&mut tx, day).await?;
         }
         tx.commit().await.map_err(storage_error)?;
-        Ok(updated)
+        Ok(finished)
     }
 
     pub async fn finish_stale(&self, cutoff: i64, now: i64) -> Result<usize, String> {
+        self.finish_stale_with_retention(cutoff, now, None)
+            .await
+            .map(|entries| entries.len())
+    }
+
+    pub(crate) async fn finish_stale_with_retention(
+        &self,
+        cutoff: i64,
+        now: i64,
+        first_day: Option<&str>,
+    ) -> Result<Vec<RequestEntry>, String> {
         let mut tx = begin_request_transaction(self.pool).await?;
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT row_id, entry::text FROM agent2api.requests
-             WHERE status = 0 AND ts < $1 ORDER BY row_id FOR UPDATE",
-        )
-        .bind(cutoff)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(storage_error)?;
-        let count = rows.len();
-        for row in rows {
-            let mut record = decode_record(row)?;
-            record.entry.attempts = 1;
-            record.entry.attempt_details.clear();
-            record.entry.sensitive_hits.clear();
-            record.entry.privacy_hits.clear();
-            finish_interrupted(&mut tx, record, STALE_ERROR, now).await?;
+        let finished = finish_stale_in(&mut tx, cutoff, now).await?;
+        if let Some(day) = first_day {
+            retention::prune_daily(&mut tx, day).await?;
         }
         tx.commit().await.map_err(storage_error)?;
-        Ok(count)
+        Ok(finished)
     }
 
     pub async fn load(&self, row_id: i64) -> Result<Option<RequestRecord>, String> {
@@ -193,6 +223,92 @@ impl<'a> RequestStatsRepository<'a> {
         .map(|value| decode(&value))
         .transpose()
     }
+}
+
+async fn record_started_in(
+    conn: &mut PgConnection,
+    entry: &RequestEntry,
+) -> Result<Option<i64>, String> {
+    if entry.id.is_empty() || entry.status != 0 {
+        return Err("Expected a running request with a non-empty ID".to_owned());
+    }
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent2api.requests WHERE id = $1 AND status = 0)",
+    )
+    .bind(entry.id.as_bytes())
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(storage_error)?;
+    if exists {
+        return Ok(None);
+    }
+    let mut started = entry.clone();
+    started.phase = "connecting".to_owned();
+    started.phase_started_at = Some(started.ts);
+    persist_request(conn, None, &started, false).await.map(Some)
+}
+
+async fn finish_stale_in(
+    conn: &mut PgConnection,
+    cutoff: i64,
+    now: i64,
+) -> Result<Vec<RequestEntry>, String> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT row_id, entry FROM agent2api.requests
+         WHERE status = 0 AND ts < $1 ORDER BY row_id FOR UPDATE",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(storage_error)?;
+    let mut finished = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut record = decode_record(row)?;
+        record.entry.attempts = 1;
+        record.entry.attempt_details.clear();
+        record.entry.sensitive_hits.clear();
+        record.entry.privacy_hits.clear();
+        finished.push(finish_interrupted(conn, record, STALE_ERROR, now).await?);
+    }
+    Ok(finished)
+}
+
+async fn record_terminal_in(
+    conn: &mut PgConnection,
+    entry: &RequestEntry,
+    log_enabled: bool,
+) -> Result<RecordOutcome, String> {
+    let mut terminal = entry.clone();
+    terminal.phase.clear();
+    terminal.phase_started_at = None;
+    let running = if entry.id.is_empty() {
+        Vec::new()
+    } else {
+        running_records(conn, &entry.id).await?
+    };
+    let row_id = if let Some(first) = running.first() {
+        for record in &running {
+            write(conn, record.row_id, &terminal).await?;
+        }
+        Some(first.row_id)
+    } else if log_enabled {
+        let terminal_exists: bool = !entry.id.is_empty()
+            && sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM agent2api.requests WHERE id = $1 AND status <> 0)",
+            )
+            .bind(entry.id.as_bytes())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(storage_error)?;
+        if terminal_exists {
+            return Ok(RecordOutcome::AlreadyRecorded);
+        }
+        Some(persist_request(conn, None, &terminal, false).await?)
+    } else {
+        None
+    };
+    add_to_daily(conn, &terminal).await?;
+    Ok(RecordOutcome::Recorded { row_id })
 }
 
 async fn list_requests(
@@ -360,7 +476,7 @@ async fn finish_interrupted(
     mut record: RequestRecord,
     error: &str,
     now: i64,
-) -> Result<(), String> {
+) -> Result<RequestEntry, String> {
     let entry = &mut record.entry;
     entry.status = 408;
     entry.error = Some(error.to_owned());
@@ -369,7 +485,7 @@ async fn finish_interrupted(
     entry.phase.clear();
     entry.phase_started_at = None;
     write(conn, record.row_id, entry).await?;
-    let mut usage = entry.clone();
+    let mut usage = record.entry;
     usage.prompt_tokens = 0;
     usage.completion_tokens = 0;
     usage.total_tokens = 0;
@@ -378,7 +494,8 @@ async fn finish_interrupted(
     usage.cache_creation_1h_tokens = 0;
     usage.credit = None;
     usage.cost_usd = None;
-    add_to_daily(conn, &usage).await
+    add_to_daily(conn, &usage).await?;
+    Ok(usage)
 }
 
 async fn add_to_daily(conn: &mut PgConnection, entry: &RequestEntry) -> Result<(), String> {

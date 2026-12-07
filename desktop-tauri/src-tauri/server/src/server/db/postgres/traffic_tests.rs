@@ -1,14 +1,19 @@
 use serde_json::json;
 
 use super::*;
-use crate::server::db::postgres::PostgresStore;
+use crate::server::db::postgres::{run_blocking, PostgresStore};
+use crate::server::request_stats::{RequestStats, Retention};
 
 #[tokio::test]
 #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
 async fn traffic_preserves_payload_and_order_and_rejects_late_writes() -> Result<(), String> {
     let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
         .expect("start the disposable PostgreSQL fixture");
-    let store = PostgresStore::connect(&url).await?;
+    let store = run_blocking(|| PostgresStore::connect(&url))?;
+    let stats = RequestStats::with_postgres(store.clone(), || Retention {
+        request_log_enabled: true,
+        ..Retention::default()
+    });
     let pool = &store.pool;
     let traffic = store.traffic();
     let id = "postgres-traffic-request\0id";
@@ -32,7 +37,13 @@ async fn traffic_preserves_payload_and_order_and_rejects_late_writes() -> Result
     tx.commit().await.map_err(storage_error)?;
 
     assert!(!traffic.record_downstream(id, 90, Some(""), None).await?);
-    assert!(traffic.record_downstream(id, 90, None, Some("\0原始回复")).await?);
+    stats.store_raw(id, 90, None, Some("\0原始回复"));
+    assert_eq!(stats.raw_body(id), Some(json!({
+        "id": id,
+        "requestBody": "",
+        "responseBody": "\0原始回复",
+        "truncated": false,
+    })));
     let raw = traffic.downstream(id).await?.expect("matching downstream body");
     assert_eq!(raw.id, id);
     assert_eq!(raw.request_body, "");
@@ -85,7 +96,8 @@ async fn traffic_preserves_payload_and_order_and_rejects_late_writes() -> Result
         .map_err(storage_error)?;
     tx.commit().await.map_err(storage_error)?;
     assert!(!traffic.record_downstream(id, 91, None, Some("late reply")).await?);
-    assert!(traffic.downstream(id).await?.is_none());
+    stats.store_raw(id, 91, None, Some("late reply"));
+    assert!(stats.raw_body(id).is_none());
 
     // Equal timestamps must use the preserved insertion order, not lexical ID.
     let mut tx = begin_request_transaction(pool).await?;

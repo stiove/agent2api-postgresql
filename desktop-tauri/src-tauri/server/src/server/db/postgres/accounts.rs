@@ -19,6 +19,42 @@ impl<'a> AccountRepository<'a> {
         Self { pool }
     }
 
+    pub(crate) async fn raw_by_id(&self, id: &str) -> Result<Option<(i64, String)>, String> {
+        sqlx::query_as("SELECT storage_order, data FROM agent2api.accounts WHERE id = $1")
+            .bind(id)
+            .fetch_optional(self.pool)
+            .await
+            .map_err(storage_error)
+    }
+
+    pub(crate) async fn raw_by_provider(&self, provider: &str) -> Result<Vec<(i64, String)>, String> {
+        sqlx::query_as(
+            "SELECT storage_order, data FROM agent2api.accounts WHERE provider = $1 ORDER BY storage_order",
+        )
+        .bind(provider)
+        .fetch_all(self.pool)
+        .await
+        .map_err(storage_error)
+    }
+
+    pub(crate) async fn raw_snapshot(&self) -> Result<(Vec<(i64, String)>, Option<String>), String> {
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        let rows = sqlx::query_as("SELECT storage_order, data FROM agent2api.accounts ORDER BY storage_order")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        let priority_scope = sqlx::query_scalar("SELECT value FROM agent2api.kv WHERE key = 'priorityScope'")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok((rows, priority_scope))
+    }
+
     pub async fn load(&self, id: &str) -> Result<Option<StoredAccountVersion>, String> {
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT data, revision FROM agent2api.accounts WHERE id = $1")

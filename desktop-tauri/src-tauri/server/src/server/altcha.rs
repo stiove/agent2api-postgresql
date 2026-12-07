@@ -87,16 +87,19 @@ fn random_range(min: u32, max: u32) -> u32 {
 
 /// HMAC 签名密钥：库里没有就现场生成并落库（幂等：库不可用时退化为
 /// 进程内随机 —— 桌面形态没有登录页，无所谓；headless 必有库）。
-fn secret() -> String {
+fn secret() -> Result<String, String> {
+    if let Some(secret) = access::postgres_challenge_secret() {
+        return secret;
+    }
     let existing = access::kv_get(KV_SECRET_KEY);
     if let Some(value) = existing {
-        return value;
+        return Ok(value);
     }
     let mut buf = [0u8; 32];
     getrandom::getrandom(&mut buf).expect("系统随机源不可用");
     let generated: String = buf.iter().map(|b| format!("{b:02x}")).collect();
     access::kv_put(KV_SECRET_KEY, &generated);
-    generated
+    Ok(generated)
 }
 
 /// 机器人校验是否启用（设置页开关，默认开）。`local_panel` 决定读哪一端
@@ -115,7 +118,7 @@ pub fn challenge(local_panel: bool) -> Option<Value> {
     let maxnumber = random_range(MAXNUMBER_MIN, MAXNUMBER_MAX);
     let number = random_range(0, maxnumber);
     let challenge_hex = sha256_hex(&format!("{salt}{number}"));
-    let signature = hmac_hex(&secret(), &challenge_hex);
+    let signature = hmac_hex(&secret().ok()?, &challenge_hex);
 
     {
         let mut table = match store().lock() {
@@ -170,9 +173,10 @@ pub fn verify(token: &str) -> Result<(), String> {
     let number = number.unwrap();
 
     // 签名先验（防伪造 challenge），再验答案本身
+    let secret = secret().map_err(|_| "机器人校验暂不可用，请稍后重试".to_string())?;
     if !constant_time_eq(
         signature.as_bytes(),
-        hmac_hex(&secret(), challenge_field).as_bytes(),
+        hmac_hex(&secret, challenge_field).as_bytes(),
     ) {
         return Err("机器人校验无效，请刷新页面重试".to_string());
     }
