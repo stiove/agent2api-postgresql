@@ -360,7 +360,7 @@ def verify_account(gateway, headers, account):
     require_check("apiKey" not in matches[0], "Account list exposed the upstream API key")
 
 
-IMPORTED_ACCOUNT = "fixture-imported-workbuddy"
+IMPORTED_ACCOUNT = "fixture-imported-account"
 
 
 def fixture_account_import(gateway, headers, postgres, account, provider):
@@ -370,8 +370,8 @@ def fixture_account_import(gateway, headers, postgres, account, provider):
         VALUES ('fixture-unreadable-account', 'workbuddy', 700, false, 'not-json')
     """)
     imported = {
-        "id": IMPORTED_ACCOUNT, "provider": "workbuddy", "uid": "fixture-imported-uid",
-        "accessToken": "fixture-imported-token", "name": "Imported fixture account",
+        "id": IMPORTED_ACCOUNT, "provider": provider,
+        "apiKey": "fixture-imported-key", "name": "Imported fixture account",
         "enabled": False, "priority": 0, "addedAt": 1,
     }
     report = gateway.require(path, method="POST", body={"version": 2, "accounts": [
@@ -394,7 +394,7 @@ def fixture_account_import(gateway, headers, postgres, account, provider):
                   "Account re-import did not retain the original local ID")
     status, _ = gateway.request(path, method="POST", body={"accounts": [
         dict(imported, name="This update must roll back"),
-        dict(imported, id="fixture-unreadable-account", uid="fixture-other-uid"),
+        dict(imported, id="fixture-unreadable-account", apiKey="fixture-other-key"),
     ]}, headers=headers)
     require_check(status == 500, "Conflicting import did not fail on the unreadable account")
 
@@ -403,14 +403,14 @@ def verify_account_import(gateway, headers, postgres):
     accounts = gateway.require("/api/accounts", headers=headers)["accounts"]
     matches = [row for row in accounts if row["id"] == IMPORTED_ACCOUNT]
     require_check(len(matches) == 1 and matches[0]["name"] == "Reimported fixture account"
-                  and matches[0]["enabled"] is False and "accessToken" not in matches[0],
+                  and matches[0]["enabled"] is False and "apiKey" not in matches[0],
                   "Imported account did not retain its fields in the panel")
     stored = postgres_value(postgres, """
         SELECT count(*) = 1 AND bool_and(
             NOT enabled AND added_at > 1 AND data LIKE 'enc1:%'
             AND priority = 701
         )
-        FROM agent2api.accounts WHERE id = 'fixture-imported-workbuddy'
+        FROM agent2api.accounts WHERE id = 'fixture-imported-account'
     """)
     require_check(stored == "t", "Imported account did not use local queue order and encrypted storage")
     unreadable = postgres_value(postgres, """
