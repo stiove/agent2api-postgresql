@@ -248,6 +248,39 @@ pub(crate) fn prepare_postgres_write(
     has_external_triggers: bool,
     replace: bool,
 ) -> Result<StoredAccount, String> {
+    let kind = if replace { WriteKind::Replace } else { WriteKind::Update };
+    prepare_postgres(incoming, original, epoch.as_deref(), has_external_triggers, kind)
+        .map(|prepared| prepared.record.into_owned())
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn prepare_postgres_import(
+    incoming: &StoredAccount,
+    original: Option<(&str, &str)>,
+    epoch: Option<&str>,
+    has_external_triggers: bool,
+) -> Result<Option<super::super::EncodedAccountRow>, String> {
+    let prepared = prepare_postgres(
+        incoming,
+        original,
+        epoch,
+        has_external_triggers,
+        WriteKind::Imported,
+    )?;
+    prepared
+        .changed()
+        .then(|| super::super::EncodedAccountRow::from_record(prepared.record()))
+        .transpose()
+}
+
+#[cfg(feature = "postgres-backend")]
+fn prepare_postgres<'a>(
+    incoming: &'a StoredAccount,
+    original: Option<(&str, &str)>,
+    epoch: Option<&str>,
+    has_external_triggers: bool,
+    kind: WriteKind,
+) -> Result<PreparedRow<'a>, String> {
     let current = original.map(|(data, provider)| {
         let record = super::super::decode_data(data).map_err(|error| error.describe().to_owned())?;
         let json_provider = record.get("provider").and_then(serde_json::Value::as_str);
@@ -258,20 +291,18 @@ pub(crate) fn prepare_postgres_write(
             && maintained_provider(provider);
         Ok::<_, String>(CurrentRow { record, version_source })
     }).transpose()?;
-    let kind = if replace { WriteKind::Replace } else { WriteKind::Update };
     prepare_current(
         current,
         incoming,
         kind,
         || if has_external_triggers { Err(Error::InvalidRecord) } else { Ok(()) },
         || {
-            if epoch.as_deref().is_some_and(|value| !storage::valid_id(value)) {
+            if epoch.is_some_and(|value| !storage::valid_id(value)) {
                 return Err(Error::InvalidRecord);
             }
-            Ok(epoch)
+            Ok(epoch.map(str::to_owned))
         },
     )
-    .map(|prepared| prepared.record.into_owned())
     .map_err(|error| format!("账号凭据版本维护失败，本次未确认保存（{error:?}）"))
 }
 

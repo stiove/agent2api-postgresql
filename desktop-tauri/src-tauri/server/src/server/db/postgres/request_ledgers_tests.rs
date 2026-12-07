@@ -169,7 +169,10 @@ fn key_quota_admission_and_reset_use_postgres_and_fail_closed() {
 async fn request_completion_and_quota_commit_together_and_recover_delayed_usage() -> Result<(), String> {
     let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
         .expect("start the disposable PostgreSQL fixture");
-    let store = run_blocking(|| PostgresStore::connect(&url))?;
+    let mut url = url::Url::parse(&url).map_err(|_| "invalid disposable PostgreSQL URL")?;
+    url.set_path("/agent2api_request_ddl_fixture");
+    let store = PostgresStore::connect(url.as_str()).await?;
+    let runtime_store = run_blocking(|| PostgresStore::connect(url.as_str()))?;
     let repository = store.request_stats();
     let ledgers = store.request_ledgers();
     let id = "fixture-terminal-ledger-delayed";
@@ -190,7 +193,7 @@ async fn request_completion_and_quota_commit_together_and_recover_delayed_usage(
     else {
         panic!("expected a persisted stale row");
     };
-    let stats = RequestStats::with_postgres(store.clone(), || Retention {
+    let stats = RequestStats::with_postgres(runtime_store, || Retention {
         request_log_enabled: true,
         ..Retention::default()
     });

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use super::{binding::{Binding, Caller}, operations::{Operation, State}, paths, storage::{self, Journal}, windows};
-use crate::server::db::Db;
+use crate::server::core::account_store::AccountStore;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -26,7 +26,7 @@ pub async fn pending(manager: &Caller) -> Result<Value, String> {
     })).collect::<Vec<_>>() }))
 }
 
-pub async fn prepare(manager: Caller, db: Db, id: String) -> Result<Value, String> {
+pub async fn prepare(manager: Caller, store: AccountStore, id: String) -> Result<Value, String> {
     let journal = crate::server::core::blocking::run(move || Journal::read(&id)).await
         .map_err(|_| "本机启动备份读取中断")??;
     let id = journal.id.clone();
@@ -48,7 +48,7 @@ pub async fn prepare(manager: Caller, db: Db, id: String) -> Result<Value, Strin
             return Err("当前插件的凭证范围与备份不同，未扩大恢复权限".into());
         }
     }
-    let setting = super::operations::settings::read(&db, &binding.provider, &binding.client.id)?;
+    let setting = super::operations::settings::read(&store, &binding.provider, &binding.client.id)?;
     if !manager.is_current() { return Err("本机管理会话已变化".into()); }
     binding.current()?;
     let running_executable = executable.clone();
@@ -56,7 +56,7 @@ pub async fn prepare(manager: Caller, db: Db, id: String) -> Result<Value, Strin
     let running = crate::server::core::blocking::run(move || windows::running(&running_executable, include_all_args)).await
         .map_err(|_| "本机恢复进程检查中断")??;
     let operation = Arc::new(Operation {
-        id: super::operations::random_id()?, manager, binding, db, executable: PathBuf::from(executable), targets: Arc::new(targets), setting, launch_args: Vec::new(),
+        id: super::operations::random_id()?, manager, binding, store, executable: PathBuf::from(executable), targets: Arc::new(targets), setting, launch_args: Vec::new(),
         mode: super::operations::LaunchMode::SwitchAndRestart, restart: running, hot_switch: false, initial_running: running, proxy: super::proxy::LaunchProxyState::disabled(), pending_backup: Some(id),
         cancel: CancellationToken::new(), deadline: Instant::now() + std::time::Duration::from_secs(180),
         state: std::sync::Mutex::new(State { phase: "awaiting_confirmation", message: String::new(), confirmed: false, worker: false,

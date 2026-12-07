@@ -35,6 +35,15 @@ impl AccountStore {
             return Err("插件台账读取缺少有效的账号归属或台账名称".into());
         }
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let account = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().load(id).await
+            })
+            .map_err(|_| "插件台账账号存储不可用或读取失败，未返回空台账".to_string())?
+            .ok_or_else(|| "插件台账所属账号不存在，未返回空台账".to_string())?;
+            return checked_ledger(&account.record, provider, id, kind);
+        }
         self.with_conn(&guard, |conn| {
             let record = match sql::load_by_id(conn, id) {
                 Ok(Some(record)) => record,
@@ -45,12 +54,16 @@ impl AccountStore {
                 }
                 Err(error) => return Err(error),
             };
-            // 数据中的id必须与查询主键一致；缺失provider不猜为默认提供商。
-            if record.id() != id || record.get("provider").and_then(Value::as_str) != Some(provider) {
-                return Ok(Err("插件台账所属账号或提供商已变化，未读取台账".into()));
-            }
-            Ok(Ok(ledger_value(&record, kind)))
+            Ok(checked_ledger(&record, provider, id, kind))
         })
         .map_err(|_| "插件台账账号存储不可用或读取失败，未返回空台账".to_string())?
     }
+}
+
+fn checked_ledger(record: &StoredAccount, provider: &str, id: &str, kind: &str) -> Result<Value, String> {
+    // 数据中的id必须与查询主键一致；缺失provider不猜为默认提供商。
+    if record.id() != id || record.get("provider").and_then(Value::as_str) != Some(provider) {
+        return Err("插件台账所属账号或提供商已变化，未读取台账".into());
+    }
+    Ok(ledger_value(record, kind))
 }

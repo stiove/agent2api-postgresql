@@ -9,8 +9,10 @@ use crate::server::request_stats::{NewRequestEntry, RequestStats, Retention};
 async fn routing_workspace_reads_recent_models_and_resumes_backfill() -> Result<(), String> {
     let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
         .expect("start the disposable PostgreSQL fixture");
-    let store = PostgresStore::connect(&url).await?;
-    let runtime_store = run_blocking(|| PostgresStore::connect(&url))?;
+    let mut url = url::Url::parse(&url).map_err(|_| "invalid disposable PostgreSQL URL")?;
+    url.set_path("/agent2api_recency_ddl_fixture");
+    let store = PostgresStore::connect(url.as_str()).await?;
+    let runtime_store = run_blocking(|| PostgresStore::connect(url.as_str()))?;
     let stats = RequestStats::with_postgres(runtime_store, Retention::default);
     let requests = store.request_stats();
     let before = 2_950_000_000_000;

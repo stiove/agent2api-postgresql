@@ -360,6 +360,65 @@ def verify_account(gateway, headers, account):
     require_check("apiKey" not in matches[0], "Account list exposed the upstream API key")
 
 
+IMPORTED_ACCOUNT = "fixture-imported-workbuddy"
+
+
+def fixture_account_import(gateway, headers, postgres, account, provider):
+    path = "/api/accounts/import"
+    postgres_value(postgres, """
+        INSERT INTO agent2api.accounts (id, provider, priority, enabled, data)
+        VALUES ('fixture-unreadable-account', 'workbuddy', 700, false, 'not-json')
+    """)
+    imported = {
+        "id": IMPORTED_ACCOUNT, "provider": "workbuddy", "uid": "fixture-imported-uid",
+        "accessToken": "fixture-imported-token", "name": "Imported fixture account",
+        "enabled": False, "priority": 0, "addedAt": 1,
+    }
+    report = gateway.require(path, method="POST", body={"version": 2, "accounts": [
+        {"id": account, "provider": provider, "apiKey": UPSTREAM_KEY},
+        imported,
+        {"id": "raccoon-desktop", "desktop": True},
+        "invalid record",
+    ]}, headers=headers)
+    require_check(
+        [report[key] for key in ("total", "added", "updated", "skipped", "failed")] == [4, 1, 1, 1, 1]
+        and report["importedIds"] == [account, IMPORTED_ACCOUNT],
+        "Account import did not report the expected merge results",
+    )
+    report = gateway.require(path, method="POST", body={
+        "success": True,
+        "data": {"accounts": [dict(imported, id="suggested-different-id", name="Reimported fixture account")]},
+    }, headers=headers)
+    require_check(report["added"] == 0 and report["updated"] == 1
+                  and report["importedIds"] == [IMPORTED_ACCOUNT],
+                  "Account re-import did not retain the original local ID")
+    status, _ = gateway.request(path, method="POST", body={"accounts": [
+        dict(imported, name="This update must roll back"),
+        dict(imported, id="fixture-unreadable-account", uid="fixture-other-uid"),
+    ]}, headers=headers)
+    require_check(status == 500, "Conflicting import did not fail on the unreadable account")
+
+
+def verify_account_import(gateway, headers, postgres):
+    accounts = gateway.require("/api/accounts", headers=headers)["accounts"]
+    matches = [row for row in accounts if row["id"] == IMPORTED_ACCOUNT]
+    require_check(len(matches) == 1 and matches[0]["name"] == "Reimported fixture account"
+                  and matches[0]["enabled"] is False and "accessToken" not in matches[0],
+                  "Imported account did not retain its fields in the panel")
+    stored = postgres_value(postgres, """
+        SELECT count(*) = 1 AND bool_and(
+            NOT enabled AND added_at > 1 AND data LIKE 'enc1:%'
+            AND priority = 701
+        )
+        FROM agent2api.accounts WHERE id = 'fixture-imported-workbuddy'
+    """)
+    require_check(stored == "t", "Imported account did not use local queue order and encrypted storage")
+    unreadable = postgres_value(postgres, """
+        SELECT data FROM agent2api.accounts WHERE id = 'fixture-unreadable-account'
+    """)
+    require_check(unreadable == "not-json", "Import changed an unreadable account")
+
+
 def fixture_requests(gateway, headers, provider, account):
     key = secrets.token_urlsafe(24)
     gateway.require("/api/keys", method="POST", body={
@@ -478,7 +537,7 @@ def verify_maintenance(gateway, headers, run_id):
                   "Completed local maintenance was missing from history")
 
 
-def verify_database_state(postgres):
+def verify_database_state(postgres, account_count=1):
     observed = postgres_value(postgres, """
         SELECT (SELECT count(*) FROM agent2api.accounts),
                (SELECT count(*) FROM agent2api.requests WHERE model = 'fixture-local-model'::bytea),
@@ -487,10 +546,13 @@ def verify_database_state(postgres):
                (SELECT count(*) FROM agent2api.debug_traffic),
                (SELECT count(*) FROM agent2api.request_raw)
     """)
-    require_check(observed == "1|2|2|1|0|0", "PostgreSQL rows disagree with the gateway's isolated fixture")
+    require_check(observed == f"{account_count}|2|2|1|0|0", "PostgreSQL rows disagree with the gateway's isolated fixture")
 
 
-def smoke(gateway_image, postgres_image, binary_volume=None, *, trace_opens=False, upstream_image="python:3.12-alpine"):
+def smoke(
+    gateway_image, postgres_image, binary_volume=None, *, trace_opens=False,
+    upstream_image="python:3.12-alpine", account_import=False,
+):
     if binary_volume:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", binary_volume):
             raise RuntimeError("Expected the name of a local build-cache volume")
@@ -518,10 +580,13 @@ def smoke(gateway_image, postgres_image, binary_volume=None, *, trace_opens=Fals
         if json.loads(stored) != locale:
             raise RuntimeError("Configuration update did not persist to PostgreSQL")
         account, provider = fixture_account(gateway, headers)
+        if account_import:
+            fixture_account_import(gateway, headers, postgres, account, provider)
+            verify_account_import(gateway, headers, postgres)
         fixture_requests(gateway, headers, provider, account)
         fixture_assistant(gateway, headers)
         run_id = fixture_maintenance(gateway, headers)
-        verify_database_state(postgres)
+        verify_database_state(postgres, account_count=3 if account_import else 1)
         gateway.assert_no_sqlite()
         gateway.verify_open_trace(1)
 
@@ -531,10 +596,12 @@ def smoke(gateway_image, postgres_image, binary_volume=None, *, trace_opens=Fals
             raise RuntimeError("Configuration change did not survive gateway restart")
         gateway.verify_storage(headers)
         verify_account(gateway, headers, account)
+        if account_import:
+            verify_account_import(gateway, headers, postgres)
         verify_history(gateway, headers, account, provider)
         verify_assistant(gateway, headers)
         verify_maintenance(gateway, headers, run_id)
-        verify_database_state(postgres)
+        verify_database_state(postgres, account_count=3 if account_import else 1)
         gateway.verify_open_trace(2)
 
         failed = registered_gateway(
@@ -563,11 +630,16 @@ def main():
         "--trace-opens", action="store_true",
         help="trace filesystem opens in the disposable gateway with /usr/bin/strace from the image",
     )
+    parser.add_argument(
+        "--account-import", action="store_true",
+        help="also test management account file import with an updated PostgreSQL-enabled binary",
+    )
     args = parser.parse_args()
     try:
         smoke(
             args.image, args.postgres_image, args.binary_volume,
             trace_opens=args.trace_opens, upstream_image=args.upstream_image,
+            account_import=args.account_import,
         )
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"PostgreSQL gateway smoke failed: {error}", file=sys.stderr)
@@ -575,6 +647,8 @@ def main():
             print(note, file=sys.stderr)
         return 1
     print("PostgreSQL gateway passed panel, accounts, forwarding, history, assistant, maintenance, and restart checks.")
+    if args.account_import:
+        print("PostgreSQL management account import passed merge, queue, encryption, and restart checks.")
     if args.trace_opens:
         print("Filesystem-open traces recorded no SQLite database or sidecar attempts.")
     return 0

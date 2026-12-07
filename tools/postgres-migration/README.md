@@ -187,6 +187,16 @@ python tools/postgres-migration/operator_backup.py restore \
 
 Keep the prior database and data volume available until a test startup with the restored pair succeeds. When a restore is interrupted, inspect the destination database before retrying. A newly committed schema can be verified separately. A partial or failed rehearsal can be repeated with a fresh destination database and data directory.
 
+## Encrypted panel archive restore
+
+The gateway's PostgreSQL panel export creates a password-protected `.a2ab` archive. Restore it while the recovery gateway is stopped, using a new dedicated database that has never been initialized by Agent2API. The connection role must own that database. Set `AGENT2API_DATABASE_URL` to the recovery database and `AGENT2API_PROXY_HOME` to the private recovery data directory containing the matching key files or configured key sources. Keep the archive password in a private UTF-8 file.
+
+```sh
+agent2api-server --restore-postgres-archive /srv/private-backups/gateway.a2ab /run/secrets/archive-password
+```
+
+The command checks the archive and key match, then initializes the schema and restores reviewed table data and sequence positions in one transaction. It rotates the account credential epoch and clears archived access and refresh sessions. After recovery, sign in again with the restored administrator credentials. The filesystem bundle above preserves the matching keys, plugin files and UMID component.
+
 The v4 test suite also dumps the imported PostgreSQL schema with `pg_dump -Fc` and restores it into an empty fixture database with `pg_restore --single-transaction`. It verifies the restored rows against the SQLite snapshot and compares all three account and log sequence states. Application files and keys are outside this database archive.
 
 Run the synthetic tests from the repository root:

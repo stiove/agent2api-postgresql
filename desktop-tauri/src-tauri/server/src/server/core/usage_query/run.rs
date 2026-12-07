@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::{config, diagnostics, jobs, query::query_usage_for, recovery};
-use crate::server::core::account_store::{sql, AccountStore};
+use crate::server::core::account_store::AccountStore;
 use crate::server::core::{limiter, usage_records};
 use crate::server::logging;
 
@@ -106,7 +106,7 @@ async fn wait_for_slot(store: &AccountStore, task: &Arc<jobs::Job>, provider: &s
 fn commit(store: &AccountStore, job: &Arc<jobs::Job>, mut row: Value) {
     let guard = store.guard();
     let config_guard = config::lock();
-    let Some(mut record) = store.record_by_id(&guard, &job.id) else {
+    let Ok(Some((mut record, revision))) = store.account_for_write(&guard, &job.id) else {
         jobs::invalidate_account(&job.id);
         return;
     };
@@ -153,7 +153,7 @@ fn commit(store: &AccountStore, job: &Arc<jobs::Job>, mut row: Value) {
                 }
             }
             if record_dirty {
-                let updated = store.with_conn(&guard, |conn| sql::update_in_place(conn, &record)).is_ok();
+                let updated = store.save_account_edit(&guard, &record, revision).is_ok();
                 if !updated {
                     disabled = false;
                     balance_reconcile = crate::server::core::account_store::policy_cooldowns::BalanceCooldownReconcile::Unchanged;

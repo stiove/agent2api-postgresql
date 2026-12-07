@@ -343,6 +343,18 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
     assert_eq!(stale, json!({"updated": false, "revision": 1}));
     assert_eq!(gateway.plugin_state("workbuddy", wb_first, "host.catalog.v1")?["value"], json!({"fixture": true}));
     assert_ne!(gateway.plugin_state_revision("workbuddy"), Some(revision_before));
+    let strict_key = "fixture.strict";
+    assert_eq!(gateway.plugin_state_strict("workbuddy", wb_first, strict_key)?["present"], false);
+    assert_eq!(
+        gateway.plugin_state_compare_exchange_strict("workbuddy", wb_first, strict_key, 0, 1, json!({"value": 9}))?,
+        json!({"updated": true, "revision": 1}),
+    );
+    assert_eq!(
+        gateway.plugin_state_compare_exchange_strict("workbuddy", wb_first, strict_key, 0, 1, Value::Null)?,
+        json!({"updated": false, "revision": 1}),
+    );
+    assert_eq!(gateway.plugin_state_strict("workbuddy", wb_first, strict_key)?["value"], json!({"value": 9}));
+    assert!(gateway.plugin_state_strict("workbuddy-intl", wb_first, strict_key).is_err());
     let checkin_at = crate::server::logging::now_ms();
     assert!(gateway.mark_checkin(wb_first, checkin_at));
     assert!(gateway.mark_streak_days(wb_first, 4));

@@ -118,6 +118,13 @@ pub async fn get_upgrade(State(state): State<ServerState>) -> Response {
 /// 防护；但同一时刻只受理一次（并发跑会白读大文件，且两次返回值会互相矛盾），
 /// 重入给 409。
 pub async fn run_upgrade(State(state): State<ServerState>) -> Response {
+    #[cfg(feature = "postgres-backend")]
+    if state.postgres().is_some() {
+        return errors::management_error(
+            409,
+            "PostgreSQL 迁移需离线执行，请使用 SQLite v45 快照和 tools/postgres-migration 的导入工具",
+        );
+    }
     let Some(db) = state.db().cloned() else {
         // 库不可用：没有可导入的目标。明确报错而不是「跑完 0 项」——
         // 后者会让用户以为升级成功了，实际什么都没发生（与 bootstrap 里

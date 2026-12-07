@@ -24,8 +24,9 @@ FIELDS = (
     ("had_retry", "bool"), ("had_sensitive", "bool"), ("had_privacy", "bool"),
 )
 REQUEST_COLUMNS = ", ".join(("row_id", *(name for name, _ in FIELDS)))
+TEXT_COLLATION = ' COLLATE "C"'
 REQUEST_COMPARISON = "\n                  ".join(
-    f"OR target.{name}{' COLLATE \"C\"' if kind == 'text' else ''} IS DISTINCT FROM source.{name}"
+    f"OR target.{name}{TEXT_COLLATION if kind == 'text' else ''} IS DISTINCT FROM source.{name}"
     for name, kind in FIELDS
 )
 REQUEST_STAGE = f"""\

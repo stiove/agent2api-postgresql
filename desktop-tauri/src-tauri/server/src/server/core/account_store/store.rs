@@ -17,8 +17,8 @@
 //! 这里只负责：句柄与锁、`AccountState` ↔ 表的两个端点、以及派生逻辑。
 //!
 //! ── 锁还在，但它保护的东西变了 ──────────────────────────────
-//! `guard()` 仍然是那把 `Mutex<()>`，`with_lock` / `load_locked` / `save_locked`
-//! 的签名也**必须**保持不变（`account_transfer` 直接用它们，见那边的模块头）。
+//! `guard()` 仍然是那把 `Mutex<()>`。账号传输通过 `with_lock` / `load_locked`
+//! 读取导出快照，通过 `merge_imported` 执行导入。
 //! 变化在于它保护的**不是文件**了：以前它串行化「整份文件读-改-写」，
 //! 现在它串行化「数据库上的一次读改写周期」。语义等价 —— 两边都是「同一时刻
 //! 只有一个账号域的写者」，而数据库自己的事务保证单次写入的原子性。
@@ -316,8 +316,7 @@ impl AccountStore {
 
     /// 写回全部账号（**按差异写**，见 `sql::save_state`）。
     ///
-    /// 这个入口只服务「本来就是整份集合的操作」，眼下三处调用：
-    ///   - `account_transfer::import_accounts`（导入合并，经 `save_locked`）；
+    /// 这个入口只服务「本来就是整份集合的操作」，眼下两处调用：
     ///   - `promote_to_front`（置顶要整队重新编号，见 `store_crud.rs`）；
     ///   - `migrate_startup`（启动迁移的整队与拆池改名，见 `store_admin.rs`）。
     /// **不属于它的**：单条增删改（各自只碰一行，走 `sql::put` /
@@ -347,14 +346,31 @@ impl AccountStore {
         self.load(guard)
     }
 
-    /// 供导入导出子模块复用：整份输入没有逐行来源见证，CodeArts版本保守失效。
-    /// 内部可信运营改动使用save；两条路径都在实际账号写入的同一事务内处理版本。
+    /// SQLite 导入快照的差异写入，凭据版本在实际写入的事务内保守失效。
     pub fn save_locked(
         &self,
         state: &AccountState,
         guard: &MutexGuard<'_, ()>,
     ) -> Result<(), AccountStoreError> {
         self.with_conn_mut(guard, |conn| sql::save_imported_state(conn, state))
+    }
+
+    /// 导入没有逐行来源见证，凭据版本在实际写入的事务内保守失效。
+    pub(crate) fn merge_imported<T: Send>(
+        &self,
+        merge: impl FnOnce(&mut AccountState, &[i64]) -> T + Send,
+    ) -> Result<T, AccountStoreError> {
+        let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().import_accounts(merge).await
+            });
+        }
+        let mut state = self.load_locked(&guard);
+        let result = merge(&mut state, &[]);
+        self.save_locked(&state, &guard)?;
+        Ok(result)
     }
 
     /// 供导入导出子模块复用：加锁后执行一个「读-改-写」周期

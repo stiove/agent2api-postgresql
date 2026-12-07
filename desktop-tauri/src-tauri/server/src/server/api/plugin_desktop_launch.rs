@@ -151,8 +151,7 @@ fn parse<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, String> {
 pub async fn prepare(State(state): State<ServerState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let source = match source(peer, &headers) { Ok(source) => source, Err(message) => return management_error(403, message) };
     let selection: PrepareSelection = match parse(&body) { Ok(selection) => selection, Err(error) => return response(Err(error)) };
-    let Some(db) = state.db().cloned() else { return response(Err("账号数据库不可用".into())); };
-    response(desktop_launch::prepare(source, state.store().clone(), db, selection).await)
+    response(desktop_launch::prepare(source, state.store().clone(), selection).await)
 }
 
 pub async fn confirm(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
@@ -193,22 +192,19 @@ pub async fn pending(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: Header
 pub async fn recovery_prepare(State(state): State<ServerState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let source = match source(peer, &headers) { Ok(source) => source, Err(message) => return management_error(403, message) };
     let input: Recovery = match parse(&body) { Ok(input) => input, Err(error) => return response(Err(error)) };
-    let Some(db) = state.db().cloned() else { return response(Err("账号数据库不可用".into())); };
-    response(desktop_launch::recovery::prepare(source, db, input.backup).await)
+    response(desktop_launch::recovery::prepare(source, state.store().clone(), input.backup).await)
 }
 
 pub async fn settings(State(state): State<ServerState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let source = match source(peer, &headers) { Ok(source) => source, Err(message) => return management_error(403, message) };
     let selection = match parse(&body) { Ok(selection) => selection, Err(error) => return response(Err(error)) };
-    let Some(db) = state.db().cloned() else { return response(Err("本机设置数据库不可用".into())); };
-    response(desktop_launch::settings(source, state.store().clone(), db, selection).await)
+    response(desktop_launch::settings(source, state.store().clone(), selection).await)
 }
 
 pub async fn configure(State(state): State<ServerState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let source = match source(peer, &headers) { Ok(source) => source, Err(message) => return management_error(403, message) };
     let input: Configure = match parse(&body) { Ok(input) => input, Err(error) => return response(Err(error)) };
-    let Some(db) = state.db().cloned() else { return response(Err("本机设置数据库不可用".into())); };
-    response(desktop_launch::configure(source, state.store().clone(), db, input.selection, input.path, input.args, &input.revision).await)
+    response(desktop_launch::configure(source, state.store().clone(), input.selection, input.path, input.args, &input.revision).await)
 }
 
 pub async fn remote_spec(headers: HeaderMap, body: Bytes) -> Response {

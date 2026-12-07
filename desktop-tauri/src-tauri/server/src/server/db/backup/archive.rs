@@ -17,8 +17,11 @@ pub const BACKUP_EXTENSION: &str = "a2ab";
 pub const MAX_BACKUP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAGIC: &[u8; 16] = b"Agent2API-BKUP\n\0";
 const FORMAT_VERSION: u32 = 1;
+const SQLITE_FORMAT: &str = "agent2api-complete-backup";
+#[cfg(feature = "postgres-backend")]
+pub(super) const POSTGRES_FORMAT: &str = "agent2api-postgres-complete-backup";
+pub(super) const MAX_SQL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_METADATA: usize = 64 * 1024;
-const MAX_SQL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MEMORY_KIB: u32 = 64 * 1024;
 const PASSES: u32 = 3;
 const LANES: u32 = 1;
@@ -52,6 +55,8 @@ pub(super) struct ImportedBackup {
     pub sql: std::fs::File,
     pub keys: Option<BackupKeys>,
     pub schema_version: Option<i64>,
+    #[cfg(feature = "postgres-backend")]
+    pub include_logs: bool,
 }
 
 pub(super) fn validate_password(password: &str, exporting: bool) -> Result<(), String> {
@@ -106,13 +111,49 @@ pub(super) fn export(
     let schema_version = snapshot
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|error| format!("读取备份版本失败: {error}"))?;
+    let mut payload = temp::anonymous_file(config_dir).map_err(write_error)?;
+    dump_sql_into(&snapshot, skip, &mut payload)?;
+    write_payload(
+        writer,
+        &mut payload,
+        password,
+        &keys,
+        ArchiveInfo {
+            format: SQLITE_FORMAT,
+            schema_version,
+            include_logs,
+            tables,
+        },
+    )
+}
+
+pub(super) struct ArchiveInfo<'a> {
+    pub format: &'a str,
+    pub schema_version: i64,
+    pub include_logs: bool,
+    pub tables: Vec<Value>,
+}
+
+pub(super) fn write_payload(
+    writer: &mut impl Write,
+    payload: &mut std::fs::File,
+    password: &str,
+    keys: &BackupKeys,
+    info: ArchiveInfo<'_>,
+) -> Result<Value, String> {
+    validate_password(password, true)?;
+    let payload_bytes = payload.seek(SeekFrom::End(0)).map_err(write_error)?;
+    if payload_bytes == 0 || payload_bytes > MAX_SQL_BYTES {
+        return Err("备份解压后超过 8GB 上限或内容为空，请检查备份范围".into());
+    }
+    payload.seek(SeekFrom::Start(0)).map_err(write_error)?;
     let manifest = Manifest {
-        format: "agent2api-complete-backup".into(),
+        format: info.format.into(),
         version: FORMAT_VERSION,
         app_version: env!("CARGO_PKG_VERSION").into(),
-        schema_version,
+        schema_version: info.schema_version,
         created_at: crate::server::logging::now_ms(),
-        include_logs,
+        include_logs: info.include_logs,
         keys: keys.artifacts(),
     };
     let mut salt = [0u8; 32];
@@ -147,17 +188,10 @@ pub(super) fn export(
         .write_all(&(manifest_bytes.len() as u32).to_be_bytes())
         .map_err(write_error)?;
     compressed.write_all(&manifest_bytes).map_err(write_error)?;
-    let mut sql_file = temp::anonymous_file(config_dir).map_err(write_error)?;
-    dump_sql_into(&snapshot, skip, &mut sql_file)?;
-    let sql_bytes = sql_file.stream_position().map_err(write_error)?;
-    if sql_bytes > MAX_SQL_BYTES {
-        return Err("备份 SQL 超过 8GB 上限，请改用精简导出".into());
-    }
-    sql_file.seek(SeekFrom::Start(0)).map_err(write_error)?;
     compressed
-        .write_all(&sql_bytes.to_be_bytes())
+        .write_all(&payload_bytes.to_be_bytes())
         .map_err(write_error)?;
-    io::copy(&mut sql_file, &mut compressed).map_err(write_error)?;
+    io::copy(payload, &mut compressed).map_err(write_error)?;
     compressed
         .finish()
         .map_err(write_error)?
@@ -165,10 +199,10 @@ pub(super) fn export(
         .map_err(write_error)?;
     Ok(json!({
         "bytes": counted.written,
-        "tables": tables,
+        "tables": info.tables,
         "encrypted": true,
         "includedKeys": keys.names(),
-        "format": "agent2api-complete-backup",
+        "format": info.format,
     }))
 }
 
@@ -176,6 +210,15 @@ pub(super) fn read(
     source: &Path,
     password: &str,
     config_dir: &Path,
+) -> Result<ImportedBackup, String> {
+    read_payload(source, password, config_dir, SQLITE_FORMAT)
+}
+
+pub(super) fn read_payload(
+    source: &Path,
+    password: &str,
+    config_dir: &Path,
+    format: &str,
 ) -> Result<ImportedBackup, String> {
     if password.len() > 1024 {
         return Err("备份密码不能超过 1024 字节".into());
@@ -190,10 +233,15 @@ pub(super) fn read(
     }
     let mut reader = BufReader::new(file);
     if !reader.fill_buf().map_err(read_error)?.starts_with(MAGIC) {
+        if format != SQLITE_FORMAT {
+            return Err("请选择 Agent2API PostgreSQL 加密备份".into());
+        }
         return Ok(ImportedBackup {
             sql: reader.into_inner(),
             keys: None,
             schema_version: None,
+            #[cfg(feature = "postgres-backend")]
+            include_logs: false,
         });
     }
     validate_password(password, false)?;
@@ -236,7 +284,7 @@ pub(super) fn read(
         .map_err(read_error)?;
     let manifest: Manifest =
         serde_json::from_slice(&manifest_bytes).map_err(|_| "备份清单格式损坏")?;
-    if manifest.format != "agent2api-complete-backup" || manifest.version != FORMAT_VERSION {
+    if manifest.format != format || manifest.version != FORMAT_VERSION {
         return Err("备份清单版本不受当前应用支持".into());
     }
     let mut sql_size = [0u8; 8];
@@ -266,6 +314,8 @@ pub(super) fn read(
         sql,
         keys: Some(keys),
         schema_version: Some(manifest.schema_version),
+        #[cfg(feature = "postgres-backend")]
+        include_logs: manifest.include_logs,
     })
 }
 

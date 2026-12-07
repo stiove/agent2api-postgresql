@@ -17,6 +17,7 @@ mod daily_credit_burn;
 mod logs;
 mod maintenance_history;
 mod migrate;
+pub(in crate::server::db) use migrate::initialize_restore;
 mod request_ledgers;
 mod request_stats;
 mod security;
@@ -72,6 +73,10 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
+    pub(super) fn backup_pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub(crate) async fn stored_schema_version(&self) -> Result<Option<i64>, String> {
         sqlx::query_scalar("SELECT MAX(version) FROM agent2api.schema_migrations")
             .fetch_one(&self.pool)

@@ -652,7 +652,7 @@ impl AccountStore {
             .ok_or_else(|| AccountStoreError::not_found("账号不存在"))
     }
 
-    pub(super) fn account_for_write(
+    pub(crate) fn account_for_write(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
         id: &str,
@@ -717,7 +717,7 @@ impl AccountStore {
         self.with_conn(guard, |conn| sql::priority_holder(conn, priority, id))
     }
 
-    pub(super) fn save_account_edit(
+    pub(crate) fn save_account_edit(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
         record: &StoredAccount,

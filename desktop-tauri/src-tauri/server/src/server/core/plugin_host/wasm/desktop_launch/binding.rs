@@ -206,7 +206,7 @@ impl Call {
     pub fn update(&self, expect: &Value, secret: &Value, public: &Value) -> Result<Value, String> {
         if !self.preparing() { return Err("本机启动资格检查不能修改账号".into()); }
         if self.cancel.is_cancelled() { return Err("本次启动已取消".into()); }
-        self.origin.as_ref().ok_or("当前调用没有原账号凭证来源")?.update(self.manager.as_ref(), expect, secret, public)
+        self.origin.as_ref().ok_or("当前调用没有原账号凭证来源")?.update(self.manager.as_ref(), &self.cancel, expect, secret, public)
     }
 
     pub fn preparing(&self) -> bool { self.resources.is_some() || self.remote_existing.is_some() }

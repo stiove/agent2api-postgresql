@@ -32,6 +32,52 @@ fn include_logs_default() -> bool {
     true
 }
 
+enum ExportBackend {
+    Sqlite(crate::server::db::Db),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(crate::server::db::postgres::PostgresStore),
+}
+
+impl ExportBackend {
+    fn from_state(state: &ServerState) -> Option<Self> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = state.postgres() {
+            return Some(Self::Postgres(store.clone()));
+        }
+        state.db().cloned().map(Self::Sqlite)
+    }
+
+    fn export_to_file(
+        &self,
+        target: &std::path::Path,
+        include_logs: bool,
+        password: &str,
+    ) -> Result<Value, String> {
+        match self {
+            Self::Sqlite(db) => backup::export_to_file(db, target, include_logs, password),
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => {
+                backup::export_postgres_to_file(store, target, include_logs, password)
+            }
+        }
+    }
+
+    fn export_to_writer(
+        &self,
+        writer: &mut std::fs::File,
+        include_logs: bool,
+        password: &str,
+    ) -> Result<Value, String> {
+        match self {
+            Self::Sqlite(db) => backup::export_to_writer(db, writer, include_logs, password),
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => {
+                backup::export_postgres_to_writer(store, writer, include_logs, password)
+            }
+        }
+    }
+}
+
 fn check_path(raw: &str, importing: bool) -> Result<std::path::PathBuf, Response> {
     let path = std::path::PathBuf::from(raw.trim());
     if !path.is_absolute() {
@@ -73,11 +119,11 @@ pub async fn export_backup(State(state): State<ServerState>, body: Bytes) -> Res
         Err(_) => return errors::management_error(400, "请设置备份密码后导出完整备份"),
     };
     let password = Zeroizing::new(options.password);
-    let Some(db) = state.db().cloned() else {
+    let Some(backend) = ExportBackend::from_state(&state) else {
         return errors::management_error(500, "数据库不可用，无法导出");
     };
     let result = tokio::task::spawn_blocking(move || {
-        backup::export_to_file(&db, &target, options.include_logs, &password)
+        backend.export_to_file(&target, options.include_logs, &password)
     })
     .await;
     task_response(result, "导出")
@@ -102,6 +148,13 @@ pub async fn import_backup(State(state): State<ServerState>, body: Bytes) -> Res
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_default(),
     );
+    #[cfg(feature = "postgres-backend")]
+    if state.postgres().is_some() {
+        return errors::management_error(
+            409,
+            "PostgreSQL 面板恢复尚未启用。离线恢复请使用 operator_backup.py 创建的备份包",
+        );
+    }
     let Some(db) = state.db().cloned() else {
         return errors::management_error(500, "数据库不可用，无法恢复");
     };
@@ -138,15 +191,14 @@ pub async fn download_backup(State(state): State<ServerState>, body: Bytes) -> R
         Ok(options) => options,
         Err(_) => return errors::management_error(400, "请设置备份密码后导出完整备份"),
     };
-    let Some(db) = state.db().cloned() else {
+    let Some(backend) = ExportBackend::from_state(&state) else {
         return errors::management_error(500, "数据库不可用，无法导出");
     };
     let drain_cutoff = state.drain_cutoff.clone();
     let password = Zeroizing::new(options.password);
     let result = tokio::task::spawn_blocking(move || {
         let mut file = backup::transfer_file(&state.config_dir)?;
-        let data =
-            backup::export_to_writer(&db, file.as_file_mut(), options.include_logs, &password)?;
+        let data = backend.export_to_writer(file.as_file_mut(), options.include_logs, &password)?;
         file.as_file()
             .sync_all()
             .map_err(|error| format!("同步备份传输文件失败: {error}"))?;
@@ -216,6 +268,13 @@ pub async fn upload_backup(
     State(state): State<ServerState>,
     request: axum::extract::Request,
 ) -> Response {
+    #[cfg(feature = "postgres-backend")]
+    if state.postgres().is_some() {
+        return errors::management_error(
+            409,
+            "PostgreSQL 面板恢复尚未启用。离线恢复请使用 operator_backup.py 创建的备份包",
+        );
+    }
     let Some(db) = state.db().cloned() else {
         return errors::management_error(500, "数据库不可用，无法恢复");
     };

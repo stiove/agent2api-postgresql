@@ -410,10 +410,8 @@ async fn switch_locked(
     if serde_json::to_value(&current).map_err(|error| error.to_string())? != serde_json::to_value(&before).map_err(|error| error.to_string())? {
         return Err("插件配置已被其他操作修改，请重新操作".into());
     }
-    if let Some(db) = store.database() {
-        if let Some(accounts) = super::identities::account_providers(db) {
-            super::identities::prune_unused(&mut after, &accounts);
-        }
+    if let Some(accounts) = super::identities::account_providers_for_store(&store) {
+        super::identities::prune_unused(&mut after, &accounts);
     }
     let mut ids = super::runtime::all_ids(&before);
     ids.extend(super::runtime::all_ids(&after));
@@ -485,9 +483,7 @@ async fn switch_locked(
         return Err(format!("{error}；原安装记录已保留"));
     }
     if sync_db {
-        if let Some(db) = store.database() {
-            super::identities::sync_to_db(&after, db);
-        }
+        super::identities::sync_for_store(&after, &store);
     }
     drop(guard);
     crate::server::core::providers::catalog::invalidate();

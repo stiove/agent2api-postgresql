@@ -144,6 +144,9 @@ enum GatewayEvent {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--restore-postgres-archive")) {
+        return run_restore_postgres_archive();
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--offline-stats-v45")) {
         return run_offline_stats();
     }
@@ -184,6 +187,62 @@ fn main() -> ExitCode {
     };
 
     run_foreground(launch)
+}
+
+#[cfg(not(feature = "postgres-backend"))]
+fn run_restore_postgres_archive() -> ExitCode {
+    eprintln!("PostgreSQL restore requires the postgres-backend build.");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "postgres-backend")]
+fn run_restore_postgres_archive() -> ExitCode {
+    use std::io::Read;
+    use zeroize::Zeroizing;
+
+    fn run() -> Result<serde_json::Value, String> {
+        let mut args = std::env::args_os().skip(2);
+        let archive = args.next().map(PathBuf::from);
+        let password_path = args.next().map(PathBuf::from);
+        let (Some(archive), Some(password_path), None) = (archive, password_path, args.next()) else {
+            return Err("Usage: agent2api-server --restore-postgres-archive <archive.a2ab> <password-file>".into());
+        };
+        let database_url = Zeroizing::new(
+            std::env::var("AGENT2API_DATABASE_URL")
+                .map_err(|_| "Set AGENT2API_DATABASE_URL to the empty restore database.")?,
+        );
+        if database_url.trim().is_empty() {
+            return Err("Set AGENT2API_DATABASE_URL to the empty restore database.".into());
+        }
+        if std::env::var_os("AGENT2API_PROXY_HOME").is_none_or(|value| value.is_empty()) {
+            return Err("Set AGENT2API_PROXY_HOME to the restored gateway data directory.".into());
+        }
+        let mut password = Zeroizing::new(String::new());
+        let file = std::fs::File::open(password_path)
+            .map_err(|_| "Could not open the archive password file.")?;
+        file.take(1027).read_to_string(&mut password)
+            .map_err(|_| "Could not read the archive password file as UTF-8.")?;
+        let password = if let Some(value) = password.strip_suffix("\r\n") {
+            value
+        } else {
+            password.strip_suffix('\n').unwrap_or(&password)
+        };
+        if password.is_empty() || password.len() > 1024 {
+            return Err("The archive password file has an invalid length.".into());
+        }
+        agent2api_server::server::db::backup::restore_postgres_cold(&database_url, &archive, password)
+    }
+
+    match run() {
+        Ok(result) => {
+            println!("{result}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(not(feature = "postgres-backend"))]

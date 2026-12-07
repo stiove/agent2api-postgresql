@@ -79,6 +79,35 @@ pub(crate) fn shared_db() -> Option<Db> {
     plugin_accounts::shared().and_then(|store| store.database().cloned())
 }
 
+pub(super) fn load_shared() -> Option<SyncedIdentities> {
+    let store = plugin_accounts::shared()?;
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = store.postgres() {
+        let raw = crate::server::db::postgres::run_blocking(|| db.reserved_value(KV_KEY)).ok()??;
+        return parse_synced_text(&raw);
+    }
+    load_from_db(store.database()?)
+}
+
+pub(super) fn account_providers_for_store(
+    store: &crate::server::core::account_store::AccountStore,
+) -> Option<HashSet<String>> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = store.postgres() {
+        let (providers, _) = crate::server::db::postgres::run_blocking(|| db.restored_script_identities()).ok()?;
+        return Some(provider_set(providers));
+    }
+    account_providers(store.database()?)
+}
+
+#[cfg(feature = "postgres-backend")]
+fn provider_set(providers: Vec<String>) -> HashSet<String> {
+    providers.into_iter()
+        .map(|provider| provider.trim().to_owned())
+        .filter(|provider| !provider.is_empty())
+        .collect()
+}
+
 /// 查询账号表中实际出现过的全部提供商 ID（含当前隐藏的账号）。
 ///
 /// 数据库不可用或查询失败时返回 `None`，调用方必须保守处理、不做清理。
@@ -404,6 +433,51 @@ pub(crate) fn sync_to_db(registry: &Registry, db: &Db) {
     }
 }
 
+pub(super) fn sync_for_store(registry: &Registry, store: &crate::server::core::account_store::AccountStore) {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = store.postgres() {
+        sync_to_postgres(registry, db, &BTreeMap::new());
+        return;
+    }
+    if let Some(db) = store.database() {
+        sync_to_db(registry, db);
+    }
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(super) fn sync_to_postgres(
+    registry: &Registry,
+    db: &crate::server::db::postgres::PostgresStore,
+    pending: &BTreeMap<String, IdentityRecord>,
+) {
+    let written = crate::server::db::postgres::run_blocking(|| async {
+        for _ in 0..8 {
+            let (providers, raw) = db.restored_script_identities().await?;
+            let existing = raw.as_deref().and_then(parse_synced_text);
+            let mut merged = existing.clone().unwrap_or_default();
+            for (pkg_id, record) in pending {
+                merged.packages.entry(pkg_id.clone()).or_insert_with(|| record.clone());
+            }
+            let active = provider_set(providers);
+            let keep_pending = if pending.is_empty() { Some(&active) } else { None };
+            let next = build_synced_snapshot(registry, Some(&merged), keep_pending);
+            if (existing.is_none() && next.packages.is_empty()) || existing.as_ref() == Some(&next) {
+                return Ok::<_, String>(false);
+            }
+            let text = serde_json::to_string(&next).map_err(|_| "脚本插件身份映射编码失败")?;
+            if db.compare_reserved_value(KV_KEY, raw.as_deref(), &text).await? {
+                return Ok(true);
+            }
+        }
+        Err("脚本插件身份映射已变更，请重试".to_string())
+    });
+    match written {
+        Ok(true) => cloud_sync::auto_sync::notify_change(),
+        Ok(false) => {}
+        Err(error) => crate::server::logging::verbose("[Plugins]", &error),
+    }
+}
+
 fn remap_package_providers(package: &mut Package, new_aliases: &BTreeMap<String, String>) {
     let old_aliases = package_aliases(package);
     let mut old_to_new = HashMap::new();
@@ -577,6 +651,25 @@ pub(crate) fn reconcile_on_startup(registry: &mut Registry, db: &Db) -> bool {
     }
 }
 
+pub(super) fn reconcile_store_on_startup(
+    registry: &mut Registry,
+    store: &crate::server::core::account_store::AccountStore,
+) -> bool {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = store.postgres() {
+        return crate::server::db::postgres::run_blocking(|| db.restored_script_identities())
+            .ok()
+            .is_some_and(|(providers, raw)| {
+                let active = provider_set(providers);
+                match raw.as_deref().and_then(parse_synced_text) {
+                    Some(synced) => apply_synced(registry, &synced, &active).changed,
+                    None => prune_unused(registry, &active),
+                }
+            });
+    }
+    store.database().is_some_and(|db| reconcile_on_startup(registry, db))
+}
+
 /// 检查 `alias` 是否是 `original` 在 `identity.mjs` 规则下的合法身份或冲突派生名。
 pub(crate) fn is_compatible_alias(original: &str, alias: &str, package_id: &str) -> bool {
     if !valid_original_id(original) || !valid_provider_id(alias) {
@@ -680,10 +773,7 @@ pub(crate) fn native_reserved_ids() -> HashSet<String> {
 
 /// `/api/plugins` 返回给前端的脚本身份映射（用于缺失插件精准匹配与冲突别名恢复）。
 pub(crate) fn snapshot_json() -> Value {
-    let Some(db) = shared_db() else {
-        return json!({});
-    };
-    let synced = load_from_db(&db).unwrap_or_default();
+    let synced = load_shared().unwrap_or_default();
     serde_json::to_value(synced.packages).unwrap_or_else(|_| json!({}))
 }
 

@@ -429,6 +429,105 @@ impl ProviderAccountUpsert<'_> {
     }
 }
 
+fn update_plugin_secret(
+    record: &mut StoredAccount,
+    expect: &Value,
+    secret: &Value,
+    public: Option<&Value>,
+) -> bool {
+    let current = secret_of(record);
+    if &current != expect {
+        return false;
+    }
+    record.set(SECRET_KEY, secret.clone());
+    if let Some(public) = public.filter(|value| value.is_object()) {
+        record.set(PUBLIC_KEY, public.clone());
+        if record.get("pluginIdentityContract").and_then(Value::as_u64) == Some(1)
+            || crate::server::core::providers::subscriptions::contains(&record.provider())
+            || crate::server::core::plugin_host::script::known_provider(&record.provider())
+            || record.is_desktop() && matches!(record.provider().as_str(),
+                "raccoon" | "kiro" | "autoclaw" | "autoclaw-intl" | "cline-free")
+                && public["needsRelogin"] == false {
+            for key in ["needsRelogin", "needsReloginReason"] {
+                if let Some(value) = public.get(key) { record.set(key, value.clone()); }
+            }
+        }
+    }
+    // 镜像（只对顶层已存在的键）：卸载插件后内置实现仍拿得到新令牌；
+    // 若新 secret 已主动清掉刷新令牌（如小浣熊迁为 IAM），同步清掉顶层旧镜像。
+    for key in MIRROR_KEYS {
+        let existed = record.get(key).is_some();
+        if !existed {
+            continue;
+        }
+        if let Some(value) = secret.get(key) {
+            record.set(key, value.clone());
+        } else if key == "refreshToken"
+            && secret.is_object()
+            && !["refreshToken", "refresh_token", "refresh"]
+                .iter()
+                .any(|alias| {
+                    secret
+                        .get(*alias)
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+        {
+            record.remove(key);
+        }
+    }
+    if let Some(mut public) = record.get(PUBLIC_KEY).and_then(Value::as_object).cloned() {
+        super::plugin_public::credential_fields(record, &mut public);
+        public.retain(|key, _| !super::plugin_public::is_private_field(key));
+        record.set(PUBLIC_KEY, Value::Object(public));
+    }
+    // 授权状态与当前凭据一并条件写入，不能让旧刷新失败覆盖重新登录的新凭据。
+    if record.provider() == "codearts" && record.get("pluginIdentityContract").and_then(Value::as_u64) != Some(1) {
+        if secret.get("needsRelogin").and_then(Value::as_bool) == Some(true) {
+            record.set("needsRelogin", Value::Bool(true));
+            record.set(
+                "needsReloginReason",
+                secret.get("needsReloginReason").cloned().unwrap_or(Value::Null),
+            );
+        } else {
+            record.remove("needsRelogin");
+            record.remove("needsReloginReason");
+        }
+    }
+    record.set_updated_at(logging::now_ms());
+    true
+}
+
+fn update_plugin_ledger(record: &mut StoredAccount, kind: &str, value: &Value) -> Result<bool, String> {
+    let key = format!("{LEDGER_PREFIX}{kind}");
+    if kind == super::checkin_state::LEDGER_KIND {
+        let previous_at = record.get(&key).and_then(|state| state.get("at")).and_then(Value::as_i64);
+        let next_at = value.get("at").and_then(Value::as_i64);
+        if previous_at.zip(next_at).is_some_and(|(previous, next)| next < previous) {
+            return Ok(false);
+        }
+        let checkin_at = record.checkin_at();
+        super::checkin_state::apply(record, value)?;
+        if record.get(&key) == Some(value) && record.checkin_at() == checkin_at {
+            return Ok(false);
+        }
+    }
+    record.set(&key, value.clone());
+    // 两种名称指向同一份结清记忆，写入和清除必须同步。
+    let alias = match kind {
+        "onboarding" => Some("onboardingSettled"),
+        "onboardingSettled" => Some("onboarding"),
+        _ => None,
+    };
+    if let Some(alias) = alias {
+        record.set(&format!("{LEDGER_PREFIX}{alias}"), value.clone());
+    }
+    if kind != super::checkin_state::LEDGER_KIND {
+        record.set_updated_at(logging::now_ms());
+    }
+    Ok(true)
+}
+
 impl AccountStore {
     /// 维护操作的凭据账号按优先级排序，停用开关只用于转发选路。
     pub(crate) fn maintenance_accounts_for_provider(&self, provider: &str) -> Vec<Value> {
@@ -628,72 +727,24 @@ impl AccountStore {
         public: Option<&Value>,
     ) -> Result<bool, String> {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(db) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                db.accounts().edit_plugin_account(id, |record| {
+                    Ok(update_plugin_secret(record, expect, secret, public))
+                }).await
+            })
+            .map_err(|error| format!("写账号失败: {error}"));
+        }
         self.with_conn_mut(&guard, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let Some(mut record) = crate::server::core::account_store::sql::load_by_id(&tx, id)?
             else {
                 return Ok(Err(format!("账号 {id} 不存在")));
             };
-            let current = secret_of(&record);
-            if &current != expect {
+            if !update_plugin_secret(&mut record, expect, secret, public) {
                 return Ok(Ok(false));
             }
-            record.set(SECRET_KEY, secret.clone());
-            if let Some(public) = public.filter(|value| value.is_object()) {
-                record.set(PUBLIC_KEY, public.clone());
-                if record.get("pluginIdentityContract").and_then(Value::as_u64) == Some(1)
-                    || crate::server::core::providers::subscriptions::contains(&record.provider())
-                    || crate::server::core::plugin_host::script::known_provider(&record.provider())
-                    || record.is_desktop() && matches!(record.provider().as_str(),
-                        "raccoon" | "kiro" | "autoclaw" | "autoclaw-intl" | "cline-free")
-                        && public["needsRelogin"] == false {
-                    for key in ["needsRelogin", "needsReloginReason"] {
-                        if let Some(value) = public.get(key) { record.set(key, value.clone()); }
-                    }
-                }
-            }
-            // 镜像（只对顶层已存在的键）：卸载插件后内置实现仍拿得到新令牌；
-            // 若新 secret 已主动清掉刷新令牌（如小浣熊迁为 IAM），同步清掉顶层旧镜像。
-            for key in MIRROR_KEYS {
-                let existed = record.get(key).is_some();
-                if !existed {
-                    continue;
-                }
-                if let Some(value) = secret.get(key) {
-                    record.set(key, value.clone());
-                } else if key == "refreshToken"
-                    && secret.is_object()
-                    && !["refreshToken", "refresh_token", "refresh"]
-                        .iter()
-                        .any(|alias| {
-                            secret
-                                .get(*alias)
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.trim().is_empty())
-                        })
-                {
-                    record.remove(key);
-                }
-            }
-            if let Some(mut public) = record.get(PUBLIC_KEY).and_then(Value::as_object).cloned() {
-                super::plugin_public::credential_fields(&record, &mut public);
-                public.retain(|key, _| !super::plugin_public::is_private_field(key));
-                record.set(PUBLIC_KEY, Value::Object(public));
-            }
-            // 授权状态与当前凭据一并条件写入，不能让旧刷新失败覆盖重新登录的新凭据。
-            if record.provider() == "codearts" && record.get("pluginIdentityContract").and_then(Value::as_u64) != Some(1) {
-                if secret.get("needsRelogin").and_then(Value::as_bool) == Some(true) {
-                    record.set("needsRelogin", Value::Bool(true));
-                    record.set(
-                        "needsReloginReason",
-                        secret.get("needsReloginReason").cloned().unwrap_or(Value::Null),
-                    );
-                } else {
-                    record.remove("needsRelogin");
-                    record.remove("needsReloginReason");
-                }
-            }
-            record.set_updated_at(logging::now_ms());
             crate::server::core::account_store::sql::update_in_place(&tx, &record)?;
             tx.commit()?;
             Ok(Ok(true))
@@ -713,34 +764,19 @@ impl AccountStore {
     /// 写插件台账。
     pub fn plugin_set_ledger(&self, id: &str, kind: &str, value: &Value) -> Result<(), String> {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(db) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                db.accounts().edit_plugin_account(id, |record| update_plugin_ledger(record, kind, value)).await
+            })
+            .map(|_| ())
+            .map_err(|error| format!("写台账失败: {error}"));
+        }
         let Some(mut record) = self.record_by_id(&guard, id) else {
             return Err(format!("账号 {id} 不存在"));
         };
-        let key = format!("{LEDGER_PREFIX}{kind}");
-        if kind == super::checkin_state::LEDGER_KIND {
-            let previous_at = record.get(&key).and_then(|state| state.get("at")).and_then(Value::as_i64);
-            let next_at = value.get("at").and_then(Value::as_i64);
-            if previous_at.zip(next_at).is_some_and(|(previous, next)| next < previous) {
-                return Ok(());
-            }
-            let checkin_at = record.checkin_at();
-            super::checkin_state::apply(&mut record, value)?;
-            if record.get(&key) == Some(value) && record.checkin_at() == checkin_at {
-                return Ok(());
-            }
-        }
-        record.set(&key, value.clone());
-        // 两种名称指向同一份结清记忆，写入和清除必须同步。
-        let alias = match kind {
-            "onboarding" => Some("onboardingSettled"),
-            "onboardingSettled" => Some("onboarding"),
-            _ => None,
-        };
-        if let Some(alias) = alias {
-            record.set(&format!("{LEDGER_PREFIX}{alias}"), value.clone());
-        }
-        if kind != super::checkin_state::LEDGER_KIND {
-            record.set_updated_at(logging::now_ms());
+        if !update_plugin_ledger(&mut record, kind, value)? {
+            return Ok(());
         }
         self.with_conn(&guard, |conn| {
             crate::server::core::account_store::sql::update_in_place(conn, &record)

@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    account_providers, build_synced_snapshot, is_builtin_or_suspended, load_from_db,
+    account_providers_for_store, build_synced_snapshot, is_builtin_or_suspended, load_from_db, load_shared,
     native_reserved_ids, package_aliases, parse_synced_value, prune_unused, shared_db,
     valid_provider_id, version_one, IdentityRecord, SyncedIdentities, KV_KEY,
 };
@@ -17,7 +17,7 @@ pub(crate) fn export_for_providers(providers: &HashSet<String>) -> Option<Value>
         return None;
     }
     let registry = super::super::storage::read().ok().unwrap_or_default();
-    let existing = shared_db().and_then(|db| load_from_db(&db));
+    let existing = load_shared();
     let all = build_synced_snapshot(&registry, existing.as_ref(), None);
     let mut selected = BTreeMap::new();
     for (pkg_id, record) in all.packages {
@@ -88,7 +88,8 @@ pub(crate) fn prepare_import(
     let incoming = parse_synced_value(raw)?;
     let mut registry = super::super::storage::read().unwrap_or_default();
     let db = shared_db();
-    let active_accounts = db.as_ref().and_then(account_providers);
+    let store = crate::server::core::account_store::plugin_accounts::shared();
+    let active_accounts = store.as_ref().and_then(account_providers_for_store);
     if let Some(accounts) = active_accounts.as_ref() {
         prune_unused(&mut registry, accounts);
     }
@@ -173,6 +174,13 @@ pub(crate) fn prepare_import(
 
     if registry_changed {
         let _ = super::super::storage::save(&registry);
+    }
+    #[cfg(feature = "postgres-backend")]
+    if let Some(pg) = store.as_ref().and_then(|store| store.postgres()) {
+        if !pending_meta.is_empty() {
+            super::sync_to_postgres(&registry, pg, &pending_meta);
+        }
+        return Ok(remap);
     }
     if let Some(db) = db {
         if !pending_meta.is_empty() {

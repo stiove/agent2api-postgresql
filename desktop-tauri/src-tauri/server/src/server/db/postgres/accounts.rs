@@ -6,9 +6,11 @@ use crate::server::core::account_store::sql::{
 use crate::server::core::account_store::state::StoredAccount;
 
 mod batch;
+mod desktop_launch;
 mod provider;
 mod queue;
 mod stream_limits;
+mod transfer;
 
 pub struct AccountRepository<'a> {
     pool: &'a PgPool,
