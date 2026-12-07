@@ -21,12 +21,16 @@ pub(super) fn existing(
     // 按实际凭证兼容旧 ID；写入前逐条严格加载，不把解密失败当作账号不存在。
     for id in ids {
         if let Some(record) = sql::load_by_id(conn, &id)? {
-            if record.fields().get("apiKey").and_then(Value::as_str) == Some(api_key) {
+            if matches_api_key(&record, api_key) {
                 return Ok(Some(record));
             }
         }
     }
     Ok(None)
+}
+
+pub(super) fn matches_api_key(record: &StoredAccount, api_key: &str) -> bool {
+    record.fields().get("apiKey").and_then(Value::as_str) == Some(api_key)
 }
 
 pub(super) fn new_id(provider_id: &str, api_key: &str) -> Result<String, String> {

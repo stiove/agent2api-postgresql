@@ -7,12 +7,17 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::server::{core::{blocking, key_scope::KeyScope, providers::images::ImageOperation,
-    tool_services::{self, image_config, image_jobs::{self, ImageFile, ImageJob}, McpRequestContext},
-    upstream::usage::RequestTelemetry}, db::Db, errors::GatewayError, logging, ServerState};
+    tool_services::{self, image_config, image_jobs::{self, ImageFile, ImageJob, ImageJobStore}, McpRequestContext},
+    upstream::usage::RequestTelemetry}, errors::GatewayError, logging, ServerState};
 use super::images::{self, ImageExecution};
 
-pub(super) fn database(state: &ServerState) -> Result<Db, GatewayError> {
-    state.db().cloned().ok_or_else(|| GatewayError::with_status(503, "图片任务数据库不可用，未发送生图请求"))
+pub(super) fn database(state: &ServerState) -> Result<ImageJobStore, GatewayError> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = state.postgres() {
+        return Ok(ImageJobStore::Postgres(db.clone()));
+    }
+    state.db().cloned().map(ImageJobStore::Sqlite)
+        .ok_or_else(|| GatewayError::with_status(503, "图片任务数据库不可用，未发送生图请求"))
 }
 
 pub(super) fn owner(headers: &HeaderMap) -> String {
@@ -92,8 +97,8 @@ pub(crate) async fn call(name: &str, args: &Value, ctx: &McpRequestContext) -> R
         let db_copy = db.clone();
         let owner = ctx.owner.clone();
         blocking::run(move || {
-            if !id.is_empty() { image_jobs::get(&db_copy, &id) } else {
-                image_jobs::find_request(&db_copy, &owner, &request_id)?.ok_or_else(|| GatewayError::with_status(404, "未找到该提交编号，未重新生图"))
+            if !id.is_empty() { db_copy.get(&id) } else {
+                db_copy.find_request(&owner, &request_id)?.ok_or_else(|| GatewayError::with_status(404, "未找到该提交编号，未重新生图"))
             }
         }).await??
     } else {
@@ -108,12 +113,12 @@ pub(crate) async fn call(name: &str, args: &Value, ctx: &McpRequestContext) -> R
         tokio::time::sleep(Duration::from_millis(500)).await;
         let db_copy = db.clone();
         let id = job.id.clone();
-        job = blocking::run(move || image_jobs::get(&db_copy, &id)).await??;
+        job = blocking::run(move || db_copy.get(&id)).await??;
     }
     super::tool_image_results::mcp_result(&db, &job, &ctx.base_url, preview).await
 }
 
-async fn submit(name: &str, args: &Value, ctx: &McpRequestContext, db: &Db) -> Result<ImageJob, GatewayError> {
+async fn submit(name: &str, args: &Value, ctx: &McpRequestContext, db: &ImageJobStore) -> Result<ImageJob, GatewayError> {
     let operation = match name {
         "generate_images" => ImageOperation::Generate,
         "edit_images" => ImageOperation::Edit,
@@ -130,7 +135,7 @@ async fn submit(name: &str, args: &Value, ctx: &McpRequestContext, db: &Db) -> R
     let db_copy = db.clone();
     let owner = ctx.owner.clone();
     let request_copy = request_id.clone();
-    if let Some(job) = blocking::run(move || image_jobs::find_request(&db_copy, &owner, &request_copy)).await?? {
+    if let Some(job) = blocking::run(move || db_copy.find_request(&owner, &request_copy)).await?? {
         authorize(&job, &ctx.owner, ctx.scope.as_ref())?;
         return same_request(job, &hash);
     }
@@ -152,7 +157,7 @@ async fn submit(name: &str, args: &Value, ctx: &McpRequestContext, db: &Db) -> R
             if let Some(id) = reference.strip_prefix("image:") {
                 let id = id.to_string();
                 let db_copy = db.clone();
-                let (job, file) = blocking::run(move || image_jobs::read_file(&db_copy, &id)).await??;
+                let (job, file) = blocking::run(move || db_copy.read_file(&id)).await??;
                 authorize(&job, &ctx.owner, ctx.scope.as_ref())?;
                 if file.bytes.len() > 10 * 1024 * 1024 { return Err(GatewayError::bad_request("参考图片超过 10 MiB，请先缩小图片")); }
                 images.push(json!({ "image_url": format!("data:{};base64,{}", file.mime, base64::engine::general_purpose::STANDARD.encode(file.bytes)) }));
@@ -188,7 +193,7 @@ async fn submit(name: &str, args: &Value, ctx: &McpRequestContext, db: &Db) -> R
     let key_source = ctx.key_source.clone();
     // 受理落库与启动独立于 HTTP 请求生命周期，断线不能只留下占位记录。
     let acceptance = tokio::spawn(async move {
-        let (job, created) = blocking::run(move || image_jobs::create(&db_copy, &config, image_jobs::NewJob {
+        let (job, created) = blocking::run(move || db_copy.create(&config, image_jobs::NewJob {
             owner: &owner, request_id: &request_id, request_hash: &hash_copy, operation: name_for(operation), target: &target, count, timeout,
         })).await??;
         let job = same_request(job, &hash)?;
@@ -217,7 +222,7 @@ fn name_for(operation: ImageOperation) -> &'static str {
     match operation { ImageOperation::Generate => "generate", ImageOperation::Edit => "edit" }
 }
 
-async fn run_job(state: ServerState, db: Db, id: String, mut payload: Value, input: ImageExecution, timeout: u64) {
+async fn run_job(state: ServerState, db: ImageJobStore, id: String, mut payload: Value, input: ImageExecution, timeout: u64) {
     let telemetry = Arc::new(RequestTelemetry::new_with_model_key(input.key_source.clone()));
     telemetry.ensure_id(&id);
     let deadline = Instant::now() + Duration::from_secs(timeout);
@@ -232,7 +237,7 @@ async fn run_job(state: ServerState, db: Db, id: String, mut payload: Value, inp
                 Ok(Err(error)) => error.message,
                 _ => "读取参考图超时，尚未发起生图请求".to_string(),
             };
-            let _ = blocking::run(move || image_jobs::fail(&db, &id, false, &message)).await;
+            let _ = blocking::run(move || db.fail(&id, false, &message)).await;
             return;
         }
     }
@@ -249,7 +254,7 @@ async fn run_job(state: ServerState, db: Db, id: String, mut payload: Value, inp
                 metadata["actual_account_name"] = json!(snapshot.account_name);
                 metadata["actual_model"] = json!(snapshot.upstream_model);
                 metadata["credit"] = json!(snapshot.credit);
-                image_jobs::finish(&db_copy, &id_copy, metadata, files)
+                db_copy.finish(&id_copy, metadata, files)
             }).await {
                 Ok(result) => result.map_err(|error| (true, format!("图片已生成，但结果保存失败：{}；请勿重新提交", error.message))),
                 Err(error) => Err((true, format!("图片已生成，但结果处理失败：{}；请勿重新提交", error.message))),
@@ -263,7 +268,7 @@ async fn run_job(state: ServerState, db: Db, id: String, mut payload: Value, inp
     if let Err((uncertain, message)) = outcome {
         let summary = message.clone();
         let id_copy = id.clone();
-        if let Err(error) = blocking::run(move || image_jobs::fail(&db, &id_copy, uncertain, &message)).await.and_then(|result| result) {
+        if let Err(error) = blocking::run(move || db.fail(&id_copy, uncertain, &message)).await.and_then(|result| result) {
             logging::log("[Tools]", &format!("图片任务 {id} 状态保存失败：{}", error.message));
         }
         logging::log("[Tools]", &format!("图片任务 {id}：{summary}"));
@@ -296,7 +301,7 @@ pub async fn download(State(state): State<ServerState>, Path(id): Path<String>, 
         validate_origin(&headers)?;
         let access = super::model_access::authenticate(&headers, "image-generation")?;
         let db = database(&state)?;
-        let (job, file) = blocking::run(move || image_jobs::read_file(&db, &id)).await??;
+        let (job, file) = blocking::run(move || db.read_file(&id)).await??;
         authorize(&job, &owner(&headers), access.scope.as_ref())?;
         Ok(super::tool_image_results::file_response(file))
     }

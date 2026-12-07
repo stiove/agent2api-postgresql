@@ -1,7 +1,8 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-use crate::server::{core::account_store::AccountStore, db::Db};
+use crate::server::core::account_store::AccountStore;
+use super::store::ProfileStorage;
 use super::{apply, catalog, clients, configurations, discover, model_config, native, paths, preview, store, validate, ClientDef, Profile};
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -61,7 +62,7 @@ fn validate_save(def: &ClientDef, path: &Path, profile: &Profile, live: Option<&
     Ok(())
 }
 
-pub fn save(def: &ClientDef, payload: &Value, db: Option<&Db>, port: u16) -> Result<(), String> {
+pub(crate) fn save(def: &ClientDef, payload: &Value, db: ProfileStorage<'_>, port: u16) -> Result<(), String> {
     let mut context = context(def, payload, port)?;
     let creating = text(payload, "profileId").is_empty();
     let old = if creating { None } else { Some(entry(def, &context, payload)?) };
@@ -81,7 +82,7 @@ pub fn save(def: &ClientDef, payload: &Value, db: Option<&Db>, port: u16) -> Res
     store::save_client(db, def.id, &context.profiles, &context.revision)
 }
 
-pub fn remove_saved(def: &ClientDef, payload: &Value, db: Option<&Db>, port: u16) -> Result<(), String> {
+pub(crate) fn remove_saved(def: &ClientDef, payload: &Value, db: ProfileStorage<'_>, port: u16) -> Result<(), String> {
     let mut context = context(def, payload, port)?;
     let selected = entry(def, &context, payload)?;
     if selected.live_id.is_some() { return Err("删除客户端中的配置前必须预览并确认".into()); }
@@ -224,7 +225,7 @@ pub fn create_preview(def: &ClientDef, payload: &Value, accounts: &AccountStore,
     preview::create_restore(def.id, &plan)
 }
 
-pub fn apply(def: &ClientDef, payload: &Value, accounts: &AccountStore, db: Option<&Db>, port: u16) -> Result<Value, String> {
+pub(crate) fn apply(def: &ClientDef, payload: &Value, accounts: &AccountStore, db: ProfileStorage<'_>, port: u16) -> Result<Value, String> {
     let mut context = context(def, payload, port)?;
     let action = text(payload, "operation");
     let (selected, plan) = if action == "config-save-use" {

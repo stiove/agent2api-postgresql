@@ -21,6 +21,7 @@ mod request_stats;
 mod security;
 mod task_plugins;
 mod tasks;
+mod tool_images;
 mod traffic;
 mod usage_records;
 
@@ -149,6 +150,51 @@ impl PostgresStore {
             .map_err(|_| "Could not save PostgreSQL settings".to_owned())
     }
 
+    pub(crate) async fn update_reserved_with<T>(
+        &self,
+        key: &str,
+        update: impl FnOnce(&str) -> Result<String, String>,
+        apply: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !super::schema::is_reserved(key) {
+            return Err("Setting key is not reserved".to_owned());
+        }
+        let failure = |_| "配置事务无法访问 PostgreSQL".to_owned();
+        let mut tx = self.pool.begin().await.map_err(failure)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .map_err(failure)?;
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(failure)?;
+        // Create a lockable row on the first write. An unsuccessful edit
+        // rolls the placeholder back with the rest of the transaction.
+        sqlx::query("INSERT INTO agent2api.kv (key, value) VALUES ($1, '{}') ON CONFLICT DO NOTHING")
+            .bind(key)
+            .execute(&mut *tx)
+            .await
+            .map_err(failure)?;
+        let prior: String = sqlx::query_scalar("SELECT value FROM agent2api.kv WHERE key = $1 FOR UPDATE")
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(failure)?;
+        let next = update(&prior)?;
+        sqlx::query("UPDATE agent2api.kv SET value = $2 WHERE key = $1")
+            .bind(key)
+            .bind(next)
+            .execute(&mut *tx)
+            .await
+            .map_err(failure)?;
+        let output = apply()?;
+        tx.commit().await.map_err(|_| {
+            "配置列表保存失败，如已写入客户端，请重新检测。原文件备份仍保留".to_owned()
+        })?;
+        Ok(output)
+    }
+
     /// Connect and apply the application schema before handing out repositories.
     /// The public connection error omits the URL and driver details to protect credentials.
     pub async fn connect(database_url: &str) -> Result<Self, String> {
@@ -216,6 +262,10 @@ impl PostgresStore {
 
     pub(crate) fn task_plugins(&self) -> task_plugins::TaskPluginsRepository<'_> {
         task_plugins::TaskPluginsRepository::new(&self.pool)
+    }
+
+    pub(crate) fn tool_images(&self) -> tool_images::ToolImagesRepository<'_> {
+        tool_images::ToolImagesRepository::new(&self.pool)
     }
 
     pub fn traffic(&self) -> TrafficRepository<'_> {

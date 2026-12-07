@@ -643,7 +643,7 @@ impl AccountStore {
         Ok((account, changes))
     }
 
-    fn load_for_edit(
+    pub(super) fn load_for_edit(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
         id: &str,
@@ -652,7 +652,7 @@ impl AccountStore {
             .ok_or_else(|| AccountStoreError::not_found("账号不存在"))
     }
 
-    fn account_for_write(
+    pub(super) fn account_for_write(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
         id: &str,
@@ -668,7 +668,7 @@ impl AccountStore {
         Ok(self.record_by_id(guard, id).map(|record| (record, None)))
     }
 
-    fn used_account_priorities(
+    pub(super) fn used_account_priorities(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
         id: &str,
@@ -683,7 +683,7 @@ impl AccountStore {
         self.with_conn(guard, |conn| sql::priorities_except(conn, id))
     }
 
-    fn save_account_replacement(
+    pub(super) fn save_account_replacement(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
         record: &StoredAccount,
@@ -717,7 +717,7 @@ impl AccountStore {
         self.with_conn(guard, |conn| sql::priority_holder(conn, priority, id))
     }
 
-    fn save_account_edit(
+    pub(super) fn save_account_edit(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
         record: &StoredAccount,

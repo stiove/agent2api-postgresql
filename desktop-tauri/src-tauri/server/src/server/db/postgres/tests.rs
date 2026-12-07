@@ -482,5 +482,47 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
         accounts.load(conflict_id).await?.unwrap().record.provider(),
         "synthetic-unrelated",
     );
+
+    let custom_provider = "custom-fixture";
+    let custom_id = "legacy-custom-fixture";
+    let custom_key = "synthetic-custom-api-key";
+    let legacy_custom = StoredAccount::from_value(json!({
+        "id": custom_id, "provider": custom_provider, "priority": 600,
+        "apiKey": custom_key, "name": "Existing custom account", "enabled": false,
+        "unknown": {"keep": true},
+    })).unwrap();
+    assert!(accounts.insert(&legacy_custom).await?.is_some());
+    let merged = gateway.add_custom_account(
+        custom_provider,
+        &json!({"apiKey": custom_key, "baseUrl": "https://fixture.invalid/v1/"}),
+        None,
+    ).map_err(|error| error.to_string())?;
+    assert!(!merged.created);
+    assert_eq!(merged.account["id"], custom_id);
+    assert!(merged.account.get("apiKey").is_none());
+    let stored = accounts.load(custom_id).await?.unwrap().record.to_value();
+    assert_eq!(stored["priority"], 600);
+    assert_eq!(stored["enabled"], false);
+    assert_eq!(stored["unknown"]["keep"], true);
+    assert_eq!(stored["baseUrl"], "https://fixture.invalid/v1");
+    let cleared = gateway.clear_custom_base_url_overrides(custom_provider, "https://fixture.invalid/v1/")
+        .map_err(|error| error.to_string())?;
+    assert_eq!(cleared, ["Existing custom account"]);
+    gateway.update_custom_base_url(custom_id, &json!("https://replacement.invalid"))
+        .map_err(|error| error.to_string())?;
+    gateway.update_custom_credentials(custom_id, &json!({"noAuth": true}))
+        .map_err(|error| error.to_string())?;
+    let stored = accounts.load(custom_id).await?.unwrap().record.to_value();
+    assert_eq!(stored["baseUrl"], "https://replacement.invalid");
+    assert_eq!(stored["noAuth"], true);
+    assert_eq!(stored["apiKey"], "");
+    let first = gateway.add_custom_account(custom_provider, &json!({"noAuth": true}), None)
+        .map_err(|error| error.to_string())?;
+    let second = gateway.add_custom_account(custom_provider, &json!({"noAuth": true}), None)
+        .map_err(|error| error.to_string())?;
+    assert!(first.created && second.created);
+    assert_ne!(first.account["id"], second.account["id"]);
+    assert_eq!(gateway.remove_custom_accounts(custom_provider).map_err(|error| error.to_string())?, 3);
+    assert!(accounts.list_by_provider(custom_provider).await?.is_empty());
     Ok(())
 }

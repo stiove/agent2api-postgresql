@@ -101,7 +101,7 @@ pub fn apply_plan(def: &ClientDef, path: &Path, plan: &clients::Plan, token: &st
 }
 
 pub fn apply_plan_with<T>(def: &ClientDef, path: &Path, plan: &clients::Plan, token: &str,
-    persist: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<T, String>,
+    persist: impl FnOnce(&mut (dyn FnMut() -> Result<(), String> + Send)) -> Result<T, String>,
 ) -> Result<T, String> {
     let _guard = mutation_lock().lock().map_err(|_| "客户端配置写入锁不可用")?;
     preview::verify(plan, def.id, token)?;
