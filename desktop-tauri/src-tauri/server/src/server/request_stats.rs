@@ -113,6 +113,12 @@ pub use local_direct::{
 mod tests;
 
 pub use source::{ApiKeyIdentity, RequestSource};
+#[cfg(feature = "postgres-backend")]
+pub(crate) use {
+    cache_report::SummaryRow,
+    record::{bound_model_accum, ModelAccum},
+    source_report::{client_label, key_label},
+};
 pub fn request_date_bounds(start: NaiveDate, end: NaiveDate) -> Option<(i64, i64)> {
     let next = end.succ_opt()?;
     Some((clock::local_midnight_ms(start), clock::local_midnight_ms(next)))
@@ -681,7 +687,7 @@ impl RequestStats {
         let now = clock::now_ms();
         let origin_filter = aggregate::normalize_origin_filter(origin);
         let windows: Vec<i64> = CACHE_WINDOWS.iter().map(|(_, ms)| *ms).collect();
-        let loaded = {
+        let load_sqlite = || {
             let guard = self.guard();
             self.with_conn(&guard, |conn| {
                 let has_local_direct = local_direct::has_local_direct_requests(conn);
@@ -707,6 +713,21 @@ impl RequestStats {
                 Ok((daily, cache_totals, entries, has_local_direct))
             })
         };
+        #[cfg(feature = "postgres-backend")]
+        let loaded = if let Some(db) = &self.postgres {
+            crate::server::db::postgres::run_blocking(|| async {
+                db.request_stats()
+                    .usage_snapshot(now, now - SUMMARY_WINDOW_MS, &windows, origin_filter)
+                    .await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 读取用量报表失败: {error}"))
+            .ok()
+            .map(|data| (Arc::new(data.daily), data.cache_totals, data.trend, data.has_local_direct))
+        } else {
+            load_sqlite()
+        };
+        #[cfg(not(feature = "postgres-backend"))]
+        let loaded = load_sqlite();
         let (daily, cache_totals, entries, has_local_direct) = loaded.unwrap_or_default();
         let mut summary = summarize(daily.as_ref(), &cache_totals, &entries, range, now, custom);
         if let Some(rows) = summary.get_mut("accounts").and_then(Value::as_array_mut) {
@@ -719,11 +740,21 @@ impl RequestStats {
                 })
                 .collect();
             if !missing.is_empty() {
-                let resolved = {
+                let load_sqlite = || {
                     let guard = self.guard();
                     self.with_conn(&guard, |conn| daily::resolve_account_providers(conn, &missing))
-                }
-                .unwrap_or_default();
+                };
+                #[cfg(feature = "postgres-backend")]
+                let resolved = if let Some(db) = &self.postgres {
+                    crate::server::db::postgres::run_blocking(|| async {
+                        db.request_stats().account_providers(&missing).await
+                    }).ok()
+                } else {
+                    load_sqlite()
+                };
+                #[cfg(not(feature = "postgres-backend"))]
+                let resolved = load_sqlite();
+                let resolved = resolved.unwrap_or_default();
                 for row in rows {
                     let Some(id) = row.get("id").and_then(Value::as_str).map(str::trim) else {
                         continue;
@@ -743,6 +774,14 @@ impl RequestStats {
             let start_day = NaiveDate::parse_from_str(start, "%Y-%m-%d").ok()?;
             let end_day = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
             let (from_ms, to_ms) = request_date_bounds(start_day, end_day)?;
+            #[cfg(feature = "postgres-backend")]
+            if let Some(db) = &self.postgres {
+                return crate::server::db::postgres::run_blocking(|| async {
+                    db.request_stats().client_models(from_ms, to_ms, client_id, origin_filter).await
+                })
+                .inspect_err(|error| eprintln!("[Stats] 读取客户端模型统计失败: {error}"))
+                .ok();
+            }
             let guard = self.guard();
             self.with_conn(&guard, |conn| {
                 source_report::select_client_models(conn, from_ms, to_ms, client_id, origin_filter)
@@ -847,6 +886,17 @@ impl RequestStats {
 
     pub fn today_request_count(&self) -> Value {
         let date = date_key(today());
+        #[cfg(feature = "postgres-backend")]
+        if let Some(db) = &self.postgres {
+            let requests = crate::server::db::postgres::run_blocking(|| async {
+                db.request_stats().daily(&date).await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 读取今日请求数失败: {error}"))
+            .ok()
+            .flatten()
+            .map_or(0, |day| day.requests);
+            return json!({ "range": "today", "startDate": date, "endDate": date, "overview": { "requests": requests } });
+        }
         let guard = self.guard();
         let requests = self.with_conn(&guard, |conn| daily::request_count(conn, &date)).unwrap_or(0);
         json!({ "range": "today", "startDate": date, "endDate": date, "overview": { "requests": requests } })
@@ -871,6 +921,42 @@ impl RequestStats {
     /// 读取**失败**（HTTP 错误）走的是另一条路（`render('读取请求日志失败…')`
     /// 与徽标退成「—」），而这里返回的是「成功但为空」——两者的区别在前端是有意的。
     pub fn query_requests(&self, filter: &RequestQuery) -> Value {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(db) = &self.postgres {
+            let page = crate::server::db::postgres::run_blocking(|| async {
+                db.request_stats().query_page(filter).await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 读取请求列表失败: {error}"))
+            .ok();
+            let (rows, total, matched, running, summary) = match page {
+                Some(page) => {
+                    let pricing = crate::server::core::model_pricing::settings();
+                    let rows = page.entries.into_iter().map(|row| {
+                        if filter.list_only {
+                            list_entry_json(&record::RequestListRow::from_entry(row.row_id, row.entry), &pricing)
+                        } else {
+                            entry_json(&row.entry, &pricing)
+                        }
+                    }).collect();
+                    let summary = page.summary.map(|summary| sql::FilteredSummary {
+                        total: summary.total as usize,
+                        completed: summary.completed as usize,
+                        ok: summary.ok as usize,
+                        failed: summary.failed as usize,
+                        running: summary.running as usize,
+                        stream: summary.stream as usize,
+                        non_stream: summary.non_stream as usize,
+                        retried: summary.retried as usize,
+                        sensitive: summary.sensitive as usize,
+                        privacy: summary.privacy as usize,
+                        cost_usd: summary.cost_usd,
+                    });
+                    (rows, page.total as usize, page.matched as usize, page.running as usize, summary)
+                }
+                None => (Vec::new(), 0, 0, 0, None),
+            };
+            return self.request_page_json(rows, total, matched, running, summary);
+        }
         // limit 夹在 [1, MAX_LIMIT]：前端传 0 或十万都不该让接口躺平
         let limit = filter.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let plan = sql::FilterPlan::of(filter);
@@ -927,11 +1013,23 @@ impl RequestStats {
         };
         let (total, matched, running, summary, page_rows) = loaded.unwrap_or((0, 0, 0, None, PageRows::Full(Vec::new())));
         let pricing = crate::server::core::model_pricing::settings();
-        let fx_snap = crate::server::core::model_pricing::fx::current_rate_soon();
         let rows: Vec<Value> = match page_rows {
             PageRows::List(entries) => entries.iter().map(|row| list_entry_json(row, &pricing)).collect(),
             PageRows::Full(entries) => entries.iter().map(|entry| entry_json(entry, &pricing)).collect(),
         };
+        self.request_page_json(rows, total, matched, running, summary)
+    }
+
+    fn request_page_json(
+        &self,
+        rows: Vec<Value>,
+        total: usize,
+        matched: usize,
+        running: usize,
+        summary: Option<sql::FilteredSummary>,
+    ) -> Value {
+        let pricing = crate::server::core::model_pricing::settings();
+        let fx_snap = crate::server::core::model_pricing::fx::current_rate_soon();
         let mut response = json!({
             "entries": rows,
             "total": total,
@@ -1022,6 +1120,19 @@ impl RequestStats {
 
     /// 筛选下拉的候选清单：明细里出现过的模型名与 provider（各按出现次数降序）。
     pub fn filter_options(&self) -> Value {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(db) = &self.postgres {
+            let (models, providers, clients, api_keys) =
+                crate::server::db::postgres::run_blocking(|| async {
+                    db.request_stats().filter_options(MAX_FILTER_OPTIONS).await
+                })
+                .inspect_err(|error| eprintln!("[Stats] 读取请求筛选项失败: {error}"))
+                .unwrap_or_default();
+            let providers: Vec<_> = providers.into_iter()
+                .map(|id| json!({ "id": id, "label": provider_label(&id) }))
+                .collect();
+            return json!({ "models": models, "providers": providers, "clients": clients, "apiKeys": api_keys });
+        }
         let database = crate::server::db::query_cache_generation();
         let requests = self.db.as_ref().map_or(0, Db::request_revision);
         if let Some(cached) = self.filters_cache.read_fast(database, requests) {
@@ -1112,6 +1223,26 @@ impl RequestStats {
     /// 而 `storage_api` 会同时给出 `available: false`，界面据此显示「—」
     /// 而不是一排看着正常的 0（0 与「真的没有数据」在数字上无法区分）。
     pub fn stats(&self) -> Value {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(db) = &self.postgres {
+            let (total, daily_days, first_ts, last_ts, downstream_raw, upstream_raw) =
+                crate::server::db::postgres::run_blocking(|| async {
+                    db.request_stats().history_counts().await
+                })
+                .inspect_err(|error| eprintln!("[Stats] 读取请求存储统计失败: {error}"))
+                .unwrap_or_default();
+            return json!({
+                "total": total,
+                "dailyDays": daily_days,
+                "downstreamRaw": downstream_raw,
+                "upstreamRaw": upstream_raw,
+                "file": "PostgreSQL",
+                "dailyFile": "PostgreSQL",
+                "firstTs": first_ts,
+                "lastTs": last_ts,
+                "today": date_key(today()),
+            });
+        }
         let loaded = {
             let guard = self.guard();
             self.with_conn(&guard, |conn| {

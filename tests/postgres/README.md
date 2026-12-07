@@ -20,7 +20,7 @@ To run the PostgreSQL repository tests from a machine with the Rust toolchain an
 python tests/postgres/with_postgres.py -- cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked -p agent2api-server --lib --features postgres-backend server::db::postgres -- --include-ignored
 ```
 
-The repository tests cover storage operations. Gateway integration tests can use the same runner once the service backend is ready.
+The repository tests cover backend storage operations. The process-level smoke checks below exercise the headless gateway.
 
 Use `--container-only` to keep PostgreSQL inside the disposable container network namespace. The child command receives `AGENT2API_TEST_POSTGRES_CONTAINER` and `AGENT2API_TEST_POSTGRES_CONTAINER_URL`. Pass the container ID to `docker run --network container:<id>` and use the container URL inside the test container. The harness omits the host URL in this mode.
 
@@ -37,3 +37,29 @@ python tests/postgres/gateway_sqlite_smoke.py aimodcc/agent2api:3.6.3
 ```
 
 The check starts a fresh container with SQLite selected, a private network namespace, and a new data directory in the container's writable layer. It verifies that config requests require authentication, signs in with a fixture administrator, updates the locale, and confirms the change survives a restart. It checks the SQLite file and verifies debug mode is off before and after the restart. The container's disposable filesystem and anonymous volumes are removed at the end.
+
+## PostgreSQL gateway
+
+Build a local PostgreSQL-enabled image and pass its tag to the smoke check.
+
+```sh
+docker build --build-arg AGENT2API_POSTGRES=1 -t agent2api-postgres-test .
+python tests/postgres/gateway_postgres_smoke.py agent2api-postgres-test
+```
+
+The fixture starts a dedicated PostgreSQL container and uses only its private network namespace. The gateway selects PostgreSQL with `AGENT2API_DB_BACKEND=postgresql` and the fixture's `AGENT2API_DATABASE_URL`. The check verifies authentication, config writes directly in PostgreSQL, an existing session and the config after restart, maintenance history, and a sanitized rejection of incorrect database credentials. It inspects the gateway's disposable filesystem for the SQLite database and its sidecars.
+
+For a locally compiled Linux gateway in a Docker build-cache volume, pass the local stock runtime image and `--binary-volume <volume>`. The fixture executes `debug/agent2api-server` from that read-only volume and retains an independent writable data directory.
+
+To verify SQLite file-open attempts, add `--trace-opens` and use a local test image that includes `/usr/bin/strace`. This PowerShell command adds it to the stock runtime image.
+
+```powershell
+@'
+FROM aimodcc/agent2api:3.6.3
+RUN apt-get update && apt-get install -y --no-install-recommends strace && rm -rf /var/lib/apt/lists/*
+'@ | docker build --pull=false -t agent2api-postgres-smoke-strace:fixture -
+
+python -B tests/postgres/gateway_postgres_smoke.py agent2api-postgres-smoke-strace:fixture --binary-volume a2api-pg-dev-target --trace-opens
+```
+
+The test requires a trace probe for each launch and checks `open`, `openat`, `openat2` and `creat` on startup, restart, and failed PostgreSQL authentication.

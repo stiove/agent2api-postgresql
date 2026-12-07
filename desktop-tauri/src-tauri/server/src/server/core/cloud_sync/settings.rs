@@ -23,6 +23,8 @@ use serde_json::{json, Value};
 
 use crate::server::core::crypto::{self, SecretScope};
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 
 use super::manifest;
 
@@ -394,16 +396,24 @@ impl CloudSyncSettings {
 
 // ─── 进程级库句柄 ─────────────────────────────────────────────
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum Storage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static DB: OnceLock<Storage> = OnceLock::new();
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 /// 装库句柄（`bootstrap` 里调用一次，与其它 kv 状态模块同形）
 pub(crate) fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = DB.set(Storage::Sqlite(db));
 }
 
-fn database() -> Option<&'static Db> {
-    DB.get().and_then(Option::as_ref)
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: PostgresStore) -> Result<(), String> {
+    DB.set(Storage::Postgres(store))
+        .map_err(|_| "云同步设置存储已经初始化".to_owned())
 }
 
 // ─── 读写 ─────────────────────────────────────────────────────
@@ -411,53 +421,71 @@ fn database() -> Option<&'static Db> {
 /// 读整份设置。键不存在 / 解析失败 / 库不可用一律回落默认值 ——
 /// 与 `settings::load` 的容错取向一致（读不出来 = 还没配过）。
 pub(crate) fn load() -> CloudSyncSettings {
-    let Some(db) = database() else {
-        return CloudSyncSettings::default();
+    load_state().map(|(settings, _)| settings).unwrap_or_default()
+}
+
+pub(super) fn load_checked() -> Result<CloudSyncSettings, String> {
+    load_state().map(|(settings, _)| settings)
+}
+
+fn load_state() -> Result<(CloudSyncSettings, Option<String>), String> {
+    let text = match DB.get() {
+        Some(Storage::Sqlite(Some(db))) => db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    rusqlite::params![KV_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+            })
+            .flatten(),
+        #[cfg(feature = "postgres-backend")]
+        Some(Storage::Postgres(store)) => run_blocking(|| store.reserved_value(KV_KEY))?,
+        _ => None,
     };
-    let text = db
-        .with(|conn| {
-            conn.query_row(
-                "SELECT value FROM kv WHERE key = ?1",
-                rusqlite::params![KV_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-        })
-        .flatten();
-    let Some(text) = text else {
-        return CloudSyncSettings::default();
-    };
-    let mut settings: CloudSyncSettings = serde_json::from_str(&text).unwrap_or_default();
+    let mut settings: CloudSyncSettings = text
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
     // 老版本 / 手改数据里的空路径要收口，否则远端路径会算成 `/v1/default`
     settings.normalize();
-    settings
+    Ok((settings, text))
 }
 
 /// 整份写回（增删改都走它）。返回落库结果，调用方在锁外记日志。
-pub(crate) fn save(settings: &CloudSyncSettings) -> Result<(), String> {
-    let db = database().ok_or_else(|| "数据库不可用，云同步设置未保存".to_string())?;
+fn save(settings: &CloudSyncSettings, _previous: Option<&str>) -> Result<(), String> {
     let text = serde_json::to_string(settings)
         .map_err(|error| format!("云同步设置序列化失败: {error}"))?;
-    db.with(|conn| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![KV_KEY, text],
-        )
-        .map(|_| ())
-        .map_err(|error| format!("保存云同步设置失败: {error}"))
-    })
-    .ok_or_else(|| "数据库不可用，云同步设置未保存".to_string())?
+    match DB.get() {
+        Some(Storage::Sqlite(Some(db))) => db
+            .with(|conn| {
+                conn.execute(
+                    "INSERT INTO kv (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![KV_KEY, text],
+                )
+                .map(|_| ())
+                .map_err(|error| format!("保存云同步设置失败: {error}"))
+            })
+            .ok_or_else(|| "数据库不可用，云同步设置未保存".to_owned())?,
+        #[cfg(feature = "postgres-backend")]
+        Some(Storage::Postgres(store)) => {
+            let saved = run_blocking(|| store.compare_reserved_value(KV_KEY, _previous, &text))?;
+            saved.then_some(()).ok_or_else(|| "云同步设置已变更，请重试".to_owned())
+        }
+        _ => Err("数据库不可用，云同步设置未保存".to_owned()),
+    }
 }
 
 /// 只更新状态字段（成功后 / 失败后调用）。读-改-写整份。
 pub(crate) fn update_status(patch: impl FnOnce(&mut SyncStatus)) {
-    let result = {
+    let result = (|| {
         let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut settings = load();
+        let (mut settings, previous) = load_state()?;
         patch(&mut settings.status);
-        save(&settings)
-    };
+        save(&settings, previous.as_deref())
+    })();
     if let Err(error) = result {
         crate::server::logging::log("[CloudSync]", &format!("⚠️ 同步状态写入失败: {error}"));
     }
@@ -468,12 +496,12 @@ pub(crate) fn update_status_for(
     patch: impl FnOnce(&mut SyncStatus),
 ) -> Result<(), String> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut settings = load();
+    let (mut settings, previous) = load_state()?;
     if settings.target_id() != target.target_id() {
         return Ok(());
     }
     patch(&mut settings.status);
-    save(&settings)
+    save(&settings, previous.as_deref())
 }
 
 /// 一次自动上传失败的结果：**无论是否写库成功**都带出本次算好的退避。
@@ -509,8 +537,20 @@ pub(crate) fn record_auto_failure(
     error: &str,
 ) -> AutoFailureRecord {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut settings = load();
     let now = crate::server::logging::now_ms();
+    let (mut settings, previous) = match load_state() {
+        Ok(state) => state,
+        Err(error) => {
+            let failures = target.status.consecutive_failures.saturating_add(1);
+            let backoff = backoff_for(target.auto_sync_interval_minutes, failures);
+            return AutoFailureRecord {
+                attempt_at: now,
+                retry_at: now.saturating_add(backoff),
+                last_sync_at: target.status.last_sync_at,
+                save_error: Some(error),
+            };
+        }
+    };
     if settings.target_id() != target.target_id() {
         // 目标已经变了，这次失败不属于当前通道：不写状态，也不制造退避
         return AutoFailureRecord {
@@ -529,7 +569,7 @@ pub(crate) fn record_auto_failure(
     settings.status.last_error = Some(error.to_string());
     settings.status.last_error_source = Some("auto".to_string());
     let last_sync_at = settings.status.last_sync_at;
-    let save_error = save(&settings).err();
+    let save_error = save(&settings, previous.as_deref()).err();
     AutoFailureRecord {
         attempt_at: now,
         retry_at,
@@ -568,7 +608,7 @@ pub(crate) struct SaveInput {
 /// 应用一次保存请求，返回落库后的设置。
 pub(crate) fn apply_save(input: SaveInput) -> Result<CloudSyncSettings, String> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut settings = load();
+    let (mut settings, previous) = load_state()?;
     let previous_target = settings.target_id();
     if let Some(minutes) = input.auto_sync_interval_minutes {
         if !(1..=MAX_AUTO_SYNC_INTERVAL_MINUTES).contains(&minutes) {
@@ -622,7 +662,7 @@ pub(crate) fn apply_save(input: SaveInput) -> Result<CloudSyncSettings, String> 
     if settings.target_id() != previous_target {
         settings.status = SyncStatus::default();
     }
-    save(&settings)?;
+    save(&settings, previous.as_deref())?;
     drop(_guard);
     super::auto_sync::notify_change();
     Ok(settings)

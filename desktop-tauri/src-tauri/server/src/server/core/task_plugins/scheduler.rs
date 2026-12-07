@@ -294,7 +294,10 @@ pub async fn preview_plugin(
 }
 
 pub fn spawn_scheduler() {
-    let mut recovery = store::recover_on_startup();
+    spawn_scheduler_with_recovery(store::recover_on_startup());
+}
+
+pub(crate) fn spawn_scheduler_with_recovery(mut recovery: Result<(), String>) {
     crate::spawn_task(async move {
         while let Err(err) = recovery {
             logging::verbose("[TaskPlugins]", &format!("恢复定时任务失败：{err}"));

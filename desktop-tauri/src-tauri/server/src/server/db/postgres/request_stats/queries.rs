@@ -46,6 +46,22 @@ pub struct RequestClearResult {
 }
 
 impl RequestStatsRepository<'_> {
+    pub(crate) async fn history_counts(
+        &self,
+    ) -> Result<(i64, i64, Option<i64>, Option<i64>, i64, i64), String> {
+        sqlx::query_as(
+            "SELECT COUNT(*),
+                    (SELECT COUNT(*) FROM agent2api.request_daily),
+                    MIN(ts), MAX(ts),
+                    (SELECT COUNT(*) FROM agent2api.request_raw),
+                    (SELECT COUNT(*) FROM agent2api.debug_traffic)
+             FROM agent2api.requests",
+        )
+        .fetch_one(self.pool)
+        .await
+        .map_err(storage_error)
+    }
+
     pub(crate) async fn storage_bytes(&self) -> Result<u64, String> {
         let bytes: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0)::bigint

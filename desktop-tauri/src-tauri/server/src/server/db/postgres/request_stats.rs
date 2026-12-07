@@ -11,6 +11,7 @@ mod local_direct;
 mod model_recency;
 mod queries;
 mod retention;
+mod usage_report;
 pub use queries::{RequestClearPreview, RequestClearResult, RequestPage, RequestSummary};
 
 const REQUEST_LOCK_ID: i64 = i64::from_be_bytes(*b"a2ireqst");

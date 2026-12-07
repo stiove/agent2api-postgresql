@@ -177,6 +177,94 @@ use crate::server::core::upstream::UpstreamService;
 use crate::server::db::Db;
 use crate::server::request_stats::{RequestStats, Retention};
 
+enum StartupDatabase {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(db::postgres::PostgresStore),
+}
+
+fn initialize_sqlite_services(db: &Option<Db>) -> config::RuntimeConfig {
+    let snapshot = config::init(db.clone());
+    core::task_state::install(db.clone());
+    core::upstream_versions::install(db.clone());
+    core::maintenance::storage::install(db.clone());
+    // 每账号的余额查询记录（余额不足跳过 / 自动禁用的底座）：装库句柄时
+    // 顺带做旧 kv 快照的一次性迁移与内存事实表的装载（见 usage_records 模块头）。
+    core::usage_records::install(db.clone());
+    // 积分余额的时间序列快照（本地定制，不走 schema 版本链，表自建）：写入点在
+    // `usage_records::write_result` 的成功分支，每次余额查询每个积分钱包一行。
+    core::credit_snapshots::install(db.clone());
+    core::daily_credit_burn::install(db.clone());
+    // 签到记录的明细台账（签到中心「签到记录」页）：装句柄即可，记账点在
+    // `core::billing::checkin::run_checkin`（唯一），台账全量保留 ——
+    // 清历史走签到记录页自己的「清空 / 按筛选删除」（见 checkin_records 模块头）。
+    core::checkin_records::install(db.clone());
+    // AI 助手的对话会话（左边那列历史会话）：装句柄即可，写入发生在每轮
+    // 回答之后（见 `core::assistant_sessions` 的模块头）。
+    core::assistant_sessions::install(db.clone());
+    core::assistant_images::install(db.clone());
+    // 每账号的「限制器」（余额 / Token 规则列表）：Token 周期消耗的窗口
+    // 聚合读同一个库（schema v9 的聚合索引），装句柄即可 —— 事实表的刷新
+    // 由 usage_query 的心跳循环驱动（见 limiter 模块头）。
+    core::limiter::install(db.clone());
+    core::key_usage::install(db.clone());
+    // 出网代理池（「网络代理」页维护的命名代理；账号按 id 引用它们）：
+    // 与任务状态同为「kv 固定键 + 整份读写」的形态，把同一个 `Db` 传进去。
+    // 它不参与启动预热，位置只要求早于任何一次 `/api/proxies/pool*` 请求。
+    core::proxy_pool::install(db.clone());
+    core::task_plugins::install(db.clone());
+    core::proxy_settings::install(db.clone());
+    // 先装云同步设置；自动同步须等账号迁移完成后启动，不能上传半份启动状态。
+    core::cloud_sync::install(db.clone());
+    // 模型清单的持久化缓存：把**同一个 `Db`** 传进去（与配置 / 日志库 /
+    // 账号库同一形态）。各家的远程清单在进程重启后由它读回，不再回落到
+    // 内置清单（见 `core::providers::catalog_cache` 的模块头）。
+    // 位置必须在这里：它得早于下面那次 `restore_cached_catalogs` 预热 ——
+    // 各家的目录句柄首次初始化时才读缓存，句柄先被碰到就再也读不回来了。
+    core::providers::catalog_cache::install(db.clone());
+    // OfficeAce 的模型可用性探测随实现搬到了插件（探测结论在插件进程内，
+    // 收窄也由插件在 `models.list` 里做）—— 网关这边不再有这份状态。
+    // models.dev 模型元数据（能力位 / 思考档位）的刷新结果也落同一个库
+    // （kv 的 `modelsDevCatalog` 键）。与 catalog_cache 同一形态：未 install
+    // 时只读内嵌快照（功能仍在，只是拿不到上次的刷新结果），所以位置不敏感；
+    // 放在这里是为了和另外两个 kv 使用者排在一起，便于核对「谁在用这个库」。
+    core::model_meta::install(db.clone());
+    core::model_pricing::install(db.clone());
+    snapshot
+}
+
+#[cfg(feature = "postgres-backend")]
+fn initialize_postgres_services(
+    store: &db::postgres::PostgresStore,
+    verbose: bool,
+) -> Result<config::RuntimeConfig, String> {
+    let snapshot = config::init_postgres(store.clone())?;
+    access::attach_postgres(store.clone())?;
+    access::seed_env_admin()?;
+    core::task_state::install_postgres(store.clone())?;
+    core::upstream_versions::install_postgres(store.clone());
+    core::maintenance::storage::install_postgres(store.clone())?;
+    core::credit_snapshots::install_postgres(store.clone())?;
+    core::daily_credit_burn::install_postgres(store.clone())?;
+    core::usage_records::install_postgres(store.clone())?;
+    core::checkin_records::install_postgres(store.clone())?;
+    core::assistant_sessions::install_postgres(store.clone())?;
+    core::limiter::install_postgres(store.clone())?;
+    core::key_usage::install_postgres(store.clone());
+    core::proxy_pool::install_postgres(store.clone())?;
+    core::cloud_sync::install_postgres(store.clone())?;
+    core::task_plugins::store::install_postgres(store.clone())?;
+    core::task_plugins::store::recover_on_startup()?;
+    core::providers::catalog_cache::install_postgres(store.clone());
+    core::model_meta::snapshot::install_postgres(store.clone());
+    core::model_pricing::install_postgres(store.clone());
+    if !logging::init_postgres_store(store.clone(), verbose) {
+        return Err("PostgreSQL 日志存储已经初始化".to_owned());
+    }
+    core::debug_traffic::init_postgres(store.clone())?;
+    Ok(snapshot)
+}
+
 /// 服务器共享状态。handler 通过 `axum::extract::State` 拿到它的克隆。
 ///
 /// `port` / `config_dir` 是启动即确定、全程不变的常量；
@@ -274,6 +362,47 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// Select headless storage before any attempt to open a database file.
+    pub fn bootstrap_headless(port: u16, host: IpAddr) -> Result<Self, String> {
+        let backend = match std::env::var("AGENT2API_DB_BACKEND") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => "sqlite".to_owned(),
+            Err(_) => return Err("AGENT2API_DB_BACKEND 无效".to_owned()),
+        };
+        match backend.trim().to_ascii_lowercase().as_str() {
+            "sqlite" | "" => Self::bootstrap(port, host),
+            "postgresql" | "postgres" => {
+                #[cfg(feature = "postgres-backend")]
+                {
+                    core::system_info::record_start();
+                    let url = std::env::var("AGENT2API_DATABASE_URL")
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| "PostgreSQL 模式需要设置 AGENT2API_DATABASE_URL".to_owned())?;
+                    let store = db::postgres::run_blocking(|| db::postgres::PostgresStore::connect(&url))?;
+                    Self::bootstrap_with_database(
+                        port, host, config::config_dir(), StartupDatabase::Postgres(store),
+                    )
+                }
+                #[cfg(not(feature = "postgres-backend"))]
+                Err("当前构建未编译 PostgreSQL 支持，请启用 postgres-backend".to_owned())
+            }
+            _ => Err("AGENT2API_DB_BACKEND 只支持 sqlite 或 postgresql".to_owned()),
+        }
+    }
+
+    pub fn initialize_headless_access(&self) -> Result<(), String> {
+        #[cfg(feature = "postgres-backend")]
+        if self.postgres().is_some() {
+            return Ok(());
+        }
+        access::attach_db(self.db().cloned());
+        access::load_refresh_tokens();
+        access::load_access_tokens();
+        access::sync_env_admin_to_store();
+        Ok(())
+    }
+
     /// 构造服务状态，并完成启动期的准备工作。
     ///
     /// 顺序很重要（对照 server.mjs 336-353 行）：
@@ -323,10 +452,6 @@ impl ServerState {
         // 都在插件里，插件自己 bind 空闲端口，或从握手的 `HostEnv.loopback_port`
         // 读端口。
         let config_dir = config::config_dir();
-        // 与 Node 版一致：verbose 由环境变量 AGENT2API_VERBOSE=1 打开
-        // （旧名 WORKBUDDY_VERBOSE 仍可读，新名优先），
-        // 决定 debug 级别日志要不要入库（默认只有 info 以上入库，避免刷屏）
-        let verbose = env_flag(&["AGENT2API_VERBOSE", "WORKBUDDY_VERBOSE"]);
         // ── 数据库 ──────────────────────────────────────────────
         // 位置是刻意的：在 `config::init()` **之前**、`logging::init_store(...)`
         // **之前**。
@@ -372,68 +497,37 @@ impl ServerState {
                 None
             }
         };
+        Self::bootstrap_with_database(port, host, config_dir, StartupDatabase::Sqlite(db))
+    }
+
+    fn bootstrap_with_database(
+        port: u16,
+        host: IpAddr,
+        config_dir: PathBuf,
+        database: StartupDatabase,
+    ) -> Result<Self, String> {
+        let verbose = env_flag(&["AGENT2API_VERBOSE", "WORKBUDDY_VERBOSE"]);
+        let db = match &database {
+            StartupDatabase::Sqlite(db) => db.clone(),
+            #[cfg(feature = "postgres-backend")]
+            StartupDatabase::Postgres(_) => None,
+        };
         // 配置快照：**在库就绪之后、迁移之前**装入（理由见上面那段注释）。
         // 搬回来之后它的降级链是「库 → 旧文件 → 默认值」（`config::read_raw`），
         // 于是库里还没配置时（迁移尚未跑、或全新安装）读到的是与改造前一致的
         // 结果 —— 老用户升级后第一次启动拿到的就是他真正的旧配置，
         // 下面日志裁剪天数与旧文件候选目录才不会用错值。
-        let snapshot = config::init(db.clone());
-        core::task_state::install(db.clone());
-        core::upstream_versions::install(db.clone());
-        core::maintenance::storage::install(db.clone());
-        // 每账号的余额查询记录（余额不足跳过 / 自动禁用的底座）：装库句柄时
-        // 顺带做旧 kv 快照的一次性迁移与内存事实表的装载（见 usage_records 模块头）。
-        core::usage_records::install(db.clone());
-        // 积分余额的时间序列快照（本地定制，不走 schema 版本链，表自建）：写入点在
-        // `usage_records::write_result` 的成功分支，每次余额查询每个积分钱包一行。
-        core::credit_snapshots::install(db.clone());
-        core::daily_credit_burn::install(db.clone());
-        // 签到记录的明细台账（签到中心「签到记录」页）：装句柄即可，记账点在
-        // `core::billing::checkin::run_checkin`（唯一），台账全量保留 ——
-        // 清历史走签到记录页自己的「清空 / 按筛选删除」（见 checkin_records 模块头）。
-        core::checkin_records::install(db.clone());
-        // AI 助手的对话会话（左边那列历史会话）：装句柄即可，写入发生在每轮
-        // 回答之后（见 `core::assistant_sessions` 的模块头）。
-        core::assistant_sessions::install(db.clone());
-        core::assistant_images::install(db.clone());
-        // 定时签到的「签到范围」一次性补齐：把加入版本晚于配置里那一版的家补进
-        // 每条条目的范围（用户的期望是 OfficeAce 果办 / CodeArts 默认开启）。
-        // 放在这里是因为它要读写配置快照（`config::init` 已在上方就位），且必须早于
-        // 第一次 `/api/checkin-schedules` —— 界面读到的就该是补过的清单。
-        // 只补一次：版本写上去之后，用户取消勾选就真的生效了。
+        let snapshot = match &database {
+            #[cfg(feature = "postgres-backend")]
+            StartupDatabase::Postgres(store) => initialize_postgres_services(store, verbose)?,
+            StartupDatabase::Sqlite(_) => initialize_sqlite_services(&db),
+        };
         if core::checkin_schedules::extend_providers_once() {
             logging::console_line(
                 "[Checkin]",
                 "已把新加入的签到提供商补进定时条目的签到范围（OfficeAce 果办 / CodeArts）",
             );
         }
-        // 每账号的「限制器」（余额 / Token 规则列表）：Token 周期消耗的窗口
-        // 聚合读同一个库（schema v9 的聚合索引），装句柄即可 —— 事实表的刷新
-        // 由 usage_query 的心跳循环驱动（见 limiter 模块头）。
-        core::limiter::install(db.clone());
-        core::key_usage::install(db.clone());
-        // 出网代理池（「网络代理」页维护的命名代理；账号按 id 引用它们）：
-        // 与任务状态同为「kv 固定键 + 整份读写」的形态，把同一个 `Db` 传进去。
-        // 它不参与启动预热，位置只要求早于任何一次 `/api/proxies/pool*` 请求。
-        core::proxy_pool::install(db.clone());
-        core::task_plugins::install(db.clone());
-        core::proxy_settings::install(db.clone());
-        // 先装云同步设置；自动同步须等账号迁移完成后启动，不能上传半份启动状态。
-        core::cloud_sync::install(db.clone());
-        // 模型清单的持久化缓存：把**同一个 `Db`** 传进去（与配置 / 日志库 /
-        // 账号库同一形态）。各家的远程清单在进程重启后由它读回，不再回落到
-        // 内置清单（见 `core::providers::catalog_cache` 的模块头）。
-        // 位置必须在这里：它得早于下面那次 `restore_cached_catalogs` 预热 ——
-        // 各家的目录句柄首次初始化时才读缓存，句柄先被碰到就再也读不回来了。
-        core::providers::catalog_cache::install(db.clone());
-        // OfficeAce 的模型可用性探测随实现搬到了插件（探测结论在插件进程内，
-        // 收窄也由插件在 `models.list` 里做）—— 网关这边不再有这份状态。
-        // models.dev 模型元数据（能力位 / 思考档位）的刷新结果也落同一个库
-        // （kv 的 `modelsDevCatalog` 键）。与 catalog_cache 同一形态：未 install
-        // 时只读内嵌快照（功能仍在，只是拿不到上次的刷新结果），所以位置不敏感；
-        // 放在这里是为了和另外两个 kv 使用者排在一起，便于核对「谁在用这个库」。
-        core::model_meta::install(db.clone());
-        core::model_pricing::install(db.clone());
         // ── 旧文件一次性迁移：**本切片起不再自动跑** ────────────────
         // 它现在由用户在升级弹窗里点「升级」触发（`POST /api/upgrade/run`）。
         // 为什么改成手动：需求是「弹窗告诉用户换了 SQLite，点升级才开始导」——
@@ -472,18 +566,10 @@ impl ServerState {
             // 那条 ❌ 已经在 `Db::open` 那一步打过，这里不重复。
             None => false,
         };
-        // 日志库：把**同一个 `Db`** 传进去 —— 与账号存储同一形态（见下面
-        // AccountStore 的说明）。`db` 是 `Option<Db>`：打不开时日志库照常装起来，
-        // 但写入静默丢弃、读取返回空（日志丢一条不影响任何业务，降级值见
-        // `LogStore` 各方法的说明）。
-        logging::init_store(db.clone(), verbose);
-        // 调试模式的原始报文存储：无论开关是否打开都初始化 —— 开关是**逐请求**
-        // 判定的（改完设置下一个请求就生效），存储没就绪会让开启后的第一批
-        // 请求无处可落。
-        // 本切片起报文进统一库的 `debug_traffic` 表（旧 `debug-traffic.jsonl`
-        // 由 `migrate::import_debug` 一次性搬入），所以传的是**同一个 `Db`** ——
-        // `Option<Db>`：打不开时报文写入静默丢弃（丢一份调试报文不影响任何业务）。
-        core::debug_traffic::init(db.clone());
+        if matches!(&database, StartupDatabase::Sqlite(_)) {
+            logging::init_store(db.clone(), verbose);
+            core::debug_traffic::init(db.clone());
+        }
         // 注意这里**不再有 `config::storage_dirs()`**：三类数据的保存目录
         // （`logDir` / `requestStatsDir` / `debugDir`）已经全部失去消费方 ——
         // 数据都在统一库的配置目录里，各 store 的构造只接 `Db`。
@@ -501,7 +587,11 @@ impl ServerState {
         // 这里**不做**「库不可用就整机不启动」的判断：转发的账号是核心，但网关
         // 的其余部分（日志、模型目录、健康检查、配置页）不依赖账号，让它们继续
         // 可用比整体拒绝启动更有用 —— 用户能在界面上看到那条 ❌ 日志并处理磁盘问题。
-        let store = AccountStore::with_db(db.clone());
+        let store = match &database {
+            StartupDatabase::Sqlite(_) => AccountStore::with_db(db.clone()),
+            #[cfg(feature = "postgres-backend")]
+            StartupDatabase::Postgres(store) => AccountStore::with_postgres(store.clone()),
+        };
         // 插件家的登录回调要把账号落库，而那条链路拿不到 ServerState（它是
         // trait 方法，签名里只有一个插件不用的 &AccountStore）。装一个进程级
         // 句柄，见 `account_store::plugin_accounts::shared`。
@@ -545,7 +635,7 @@ impl ServerState {
         // 记账是每个请求一次的热路径，而 `PUT /api/retention` 会同步刷新快照 ——
         // 于是设置页改完天数，下一次记账 / prune 立即生效，**不需要重启进程**。
         // 两档默认都是 99999 天（约 274 年，近似全量保留），用户改小即生效。
-        let request_stats = Arc::new(RequestStats::with_db(db.clone(), || {
+        let retention = || {
             let settings = config::retention_settings();
             Retention {
                 request_days: settings.request_days,
@@ -553,7 +643,12 @@ impl ServerState {
                 daily_days: settings.daily_days,
                 request_log_enabled: settings.request_log_enabled,
             }
-        }));
+        };
+        let request_stats = Arc::new(match &database {
+            StartupDatabase::Sqlite(_) => RequestStats::with_db(db.clone(), retention),
+            #[cfg(feature = "postgres-backend")]
+            StartupDatabase::Postgres(store) => RequestStats::with_postgres(store.clone(), retention),
+        });
         // 启动即收尾上次运行遗留的进行中行（详情见方法注释）：不等到第一条
         // 请求进来才清理，界面打开时看到的就已经是「已中断」的终态
         core::billing::keepalive::install_stats(request_stats.clone());
@@ -585,7 +680,7 @@ impl ServerState {
         // 完整论证、以及「为什么升级后必须补调一次」都在
         // `account_bootstrap` 的模块头里 —— 那一段是本次改动最容易读错的地方，
         // 值得一个能被直接找到的位置，所以整组搬到了那个文件。
-        if !upgrade_pending {
+        if !upgrade_pending && matches!(&database, StartupDatabase::Sqlite(_)) {
             account_bootstrap::run(&store);
             // 统计侧的三件历史整理**不在这里**：它们可能扫描整张 requests 表
             // （模型维度回填 / 来源维度回填 / 保留期裁剪），库大时会把「面板
@@ -594,6 +689,17 @@ impl ServerState {
             // 之后的那一次仍由 `api::upgrade_api` 补调，顺序不变。
         }
 
+        let (advertisements, docs) = match &database {
+            StartupDatabase::Sqlite(_) => (
+                core::advertisements::AdvertisementCache::new(db.clone()),
+                core::docs::DocsCache::new(db.clone()),
+            ),
+            #[cfg(feature = "postgres-backend")]
+            StartupDatabase::Postgres(store) => (
+                core::advertisements::AdvertisementCache::new_postgres(store.clone()),
+                core::docs::DocsCache::new_postgres(store.clone()),
+            ),
+        };
         let state = Self {
             port,
             panel_port: None,
@@ -610,8 +716,8 @@ impl ServerState {
             auto_checkin,
             update,
             request_stats,
-            advertisements: core::advertisements::AdvertisementCache::new(db.clone()),
-            docs: core::docs::DocsCache::new(db.clone()),
+            advertisements,
+            docs,
             panel_events_stop: tokio_util::sync::CancellationToken::new(),
             drain_cutoff: tokio_util::sync::CancellationToken::new(),
             db,
@@ -665,23 +771,25 @@ impl ServerState {
         // `config_dir.join(FILE_NAME)` —— 那是把路径知识复制到第二个地方）。
         // 打开失败的情形在 `Db::open` 那一步已经打过 ❌ 日志，这里不重复报错，
         // 只把「本次运行数据库不可用」这个后果说清楚（各 store 会降级回落）。
-        match state.db() {
-            Some(db) => {
+        match &database {
+            StartupDatabase::Sqlite(Some(db)) => {
                 logging::log("[Storage]", &format!("数据库: {}", db.file().display()));
             }
-            None => {
+            StartupDatabase::Sqlite(None) => {
                 logging::log(
                     "[Storage]",
                     "⚠️  数据库不可用：依赖数据库的功能本次运行将降级（详见上方报错）",
                 );
             }
+            #[cfg(feature = "postgres-backend")]
+            StartupDatabase::Postgres(_) => logging::log("[Storage]", "数据库: PostgreSQL"),
         }
         let current = state.store.current_account_id();
         logging::log(
             "[Accounts]",
             &format!(
                 "账号列表: {}（当前账号 {}）",
-                state.store.file().display(),
+                state.store.file_string(),
                 current.as_deref().unwrap_or("无")
             ),
         );
@@ -788,7 +896,11 @@ impl ServerState {
         // （与 auto_checkin 同一理由）保证从非 tokio 上下文调用也能进入全局运行时。
         core::scheduled_tasks::spawn(state.store.clone(), state.update.clone());
         core::account_warmup::spawn(state.store.clone(), state.upstream.clone());
-        core::task_plugins::spawn_scheduler();
+        match database {
+            StartupDatabase::Sqlite(_) => core::task_plugins::spawn_scheduler(),
+            #[cfg(feature = "postgres-backend")]
+            StartupDatabase::Postgres(_) => core::task_plugins::spawn_scheduler_with_recovery(Ok(())),
+        }
         core::upstream_versions::spawn();
         state.advertisements.warm_up();
         state.docs.warm_up();

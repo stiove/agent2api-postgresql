@@ -59,6 +59,11 @@ pub(crate) fn install(db: Option<Db>) {
     settings::install(db);
 }
 
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: crate::server::db::postgres::PostgresStore) -> Result<(), String> {
+    settings::install_postgres(store)
+}
+
 /// 全局同步锁（上传 / 下载 / 自动同步共用）
 pub(crate) fn sync_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -110,7 +115,7 @@ pub(crate) fn save_settings(input: settings::SaveInput) -> Result<Value, String>
 /// 理由见 `settings::validate_remote` 的注释（新机器第一次下载时本机还没有密码）。
 /// 真正需要密码的是上传（见 `upload_locked`），那里单独报错。
 fn require_enabled() -> Result<settings::CloudSyncSettings, String> {
-    let settings = settings::load();
+    let settings = settings::load_checked()?;
     if !settings.enabled {
         return Err("云同步未启用，请先在设置里打开开关".to_string());
     }
@@ -125,7 +130,7 @@ fn require_enabled() -> Result<settings::CloudSyncSettings, String> {
 pub(crate) async fn test_connection(input: settings::SaveInput) -> Result<Value, String> {
     // 用「当前已保存的密文 + 这次输入的明文」拼一份临时设置来测：
     // 用户改了密码但还没保存时，测的应该是新密码。
-    let mut probe = settings::load();
+    let mut probe = settings::load_checked()?;
     probe.provider = input.provider;
     probe.webdav.base_url = input.webdav_base_url;
     probe.webdav.username = input.webdav_username;

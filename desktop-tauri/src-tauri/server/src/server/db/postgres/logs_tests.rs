@@ -23,12 +23,21 @@ async fn add(
     Ok(logs.append(entry, None).await?.expect("fixture log").0.id)
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
-async fn log_pages_and_retention_preserve_cursors() -> Result<(), String> {
-    let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
+fn log_pages_and_retention_preserve_cursors() {
+    let name = "AGENT2API_TEST_POSTGRES_URL";
+    let url = std::env::var(name)
         .expect("start the disposable PostgreSQL fixture");
-    let store = PostgresStore::connect(&url).await?;
+    crate::test_support::isolated_with_env(
+        concat!(module_path!(), "::log_pages_and_retention_preserve_cursors"),
+        &[(name, &url)],
+        || crate::test_support::runtime().block_on(check_log_pages(&url)).expect("verify PostgreSQL logs"),
+    );
+}
+
+async fn check_log_pages(url: &str) -> Result<(), String> {
+    let store = PostgresStore::connect(url).await?;
     let logs = store.logs();
     let oldest = add(&logs, "info", "expired event", 100, false).await?;
     let debug = add(&logs, "trace", "expired debug event", 150, false).await?;
@@ -76,7 +85,7 @@ async fn log_pages_and_retention_preserve_cursors() -> Result<(), String> {
     let refreshed = add(&logs, "info", "after pruning", 400, false).await?;
     assert!(refreshed > latest, "pruning must not reuse a cursor ID");
 
-    verify_runtime_logs(&url)?;
+    verify_runtime_logs(url)?;
     Ok(())
 }
 

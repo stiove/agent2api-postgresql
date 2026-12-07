@@ -86,7 +86,7 @@ pub(super) fn fold_sources(day: &mut DailyEntry, item: &RequestEntry) {
     });
 }
 
-pub(super) fn client_label(client: &str) -> &str {
+pub(crate) fn client_label(client: &str) -> &str {
     match client {
         "" => "未记录客户端",
         "other" => "其它",
@@ -100,7 +100,7 @@ pub(super) fn client_label(client: &str) -> &str {
     }
 }
 
-pub(super) fn key_label(identity: &ApiKeyIdentity) -> String {
+pub(crate) fn key_label(identity: &ApiKeyIdentity) -> String {
     match identity.source.as_str() {
         "none" => "免鉴权调用".to_string(),
         "env" => "环境变量 Key".to_string(),

@@ -10,6 +10,7 @@ use sqlx::PgPool;
 mod accounts;
 mod assistant;
 mod checkin_records;
+mod cloud_sync;
 mod config;
 mod credit_snapshots;
 mod daily_credit_burn;

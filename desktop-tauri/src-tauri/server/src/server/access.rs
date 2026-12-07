@@ -389,16 +389,21 @@ fn revoke_other_sessions(headers: &HeaderMap) {
 /// 都不会出现明文密码。没配 env 则什么都不做，走面板注册路径。
 /// 启动时（`attach_db` 之后）调用一次。
 pub fn sync_env_admin_to_store() {
+    let _ = seed_env_admin();
+}
+
+pub(crate) fn seed_env_admin() -> Result<(), String> {
     let Some((user, hash)) = env_admin() else {
-        return;
+        return Ok(());
     };
     let admin = PanelAdministrator { username: user.clone(), hash: hash.clone() };
-    if save_initial_admin(&admin).unwrap_or(false) {
+    if save_initial_admin(&admin)? {
         logging::log(
             "[Security]",
             "✅ 已用环境变量播种面板管理员（此后以库为准，改密码请用设置页）",
         );
     }
+    Ok(())
 }
 
 /// 校验账号密码。bcrypt 哈希兼容 `htpasswd -nBC` 的输出格式。
