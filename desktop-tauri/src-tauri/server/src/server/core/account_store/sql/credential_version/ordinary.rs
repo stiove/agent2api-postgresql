@@ -246,6 +246,7 @@ pub(crate) fn prepare_postgres_write(
     original: Option<(&str, &str)>,
     epoch: Option<String>,
     has_external_triggers: bool,
+    replace: bool,
 ) -> Result<StoredAccount, String> {
     let current = original.map(|(data, provider)| {
         let record = super::super::decode_data(data).map_err(|error| error.describe().to_owned())?;
@@ -257,7 +258,7 @@ pub(crate) fn prepare_postgres_write(
             && maintained_provider(provider);
         Ok::<_, String>(CurrentRow { record, version_source })
     }).transpose()?;
-    let kind = if current.is_some() { WriteKind::Update } else { WriteKind::Replace };
+    let kind = if replace { WriteKind::Replace } else { WriteKind::Update };
     prepare_current(
         current,
         incoming,

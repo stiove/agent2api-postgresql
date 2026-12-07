@@ -5,6 +5,8 @@ use crate::server::core::account_store::sql::{
 };
 use crate::server::core::account_store::state::StoredAccount;
 
+mod queue;
+
 pub struct AccountRepository<'a> {
     pool: &'a PgPool,
 }
@@ -100,7 +102,7 @@ impl<'a> AccountRepository<'a> {
     pub async fn insert(&self, record: &StoredAccount) -> Result<Option<i64>, String> {
         let mut tx = self.begin_write().await?;
         let triggers = external_triggers(&mut tx).await?;
-        let prepared = prepare_postgres_write(record, None, None, triggers)?;
+        let prepared = prepare_postgres_write(record, None, None, triggers, true)?;
         let row = EncodedAccountRow::from_record(&prepared)?;
         let revision = sqlx::query_scalar(
             "INSERT INTO agent2api.accounts (id, provider, priority, enabled, added_at, data)
@@ -145,7 +147,7 @@ impl<'a> AccountRepository<'a> {
         .await
         .map_err(storage_error)?;
         let triggers = external_triggers(&mut tx).await?;
-        let prepared = prepare_postgres_write(record, Some((&data, &provider)), epoch, triggers)?;
+        let prepared = prepare_postgres_write(record, Some((&data, &provider)), epoch, triggers, false)?;
         let row = EncodedAccountRow::from_record(&prepared)?;
         let revision = sqlx::query_scalar(
             "UPDATE agent2api.accounts SET provider = $2, priority = $3,

@@ -8,6 +8,7 @@ use crate::server::request_stats::{
 };
 
 mod local_direct;
+mod model_recency;
 mod queries;
 mod retention;
 pub use queries::{RequestClearPreview, RequestClearResult, RequestPage, RequestSummary};

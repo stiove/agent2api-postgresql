@@ -226,5 +226,32 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
     assert_eq!(version["revision"], 8);
     assert_eq!(version["born"], born);
     assert_eq!(version["dbEpoch"], epoch);
+
+    let create_workbuddy = |uid| {
+        gateway.add_account(
+            &json!({"uid": uid, "accessToken": "synthetic-workbuddy-token"}),
+            None,
+            Some("workbuddy"),
+        )
+        .map_err(|error| error.to_string())
+    };
+    create_workbuddy("pg-queue-first")?;
+    gateway.add_account(
+        &json!({"uid": "pg-queue-intl", "accessToken": "synthetic-intl-token"}),
+        None,
+        Some("workbuddy-intl"),
+    ).map_err(|error| error.to_string())?;
+    create_workbuddy("pg-queue-second")?;
+    let next = accounts.list_by_provider("workbuddy").await?;
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[1].record.priority(), next[0].record.priority() + 1);
+    let intl = accounts.load("user-pg-queue-intl").await?.expect("other provider remains in its group");
+    assert!(intl.record.priority() > next[1].record.priority());
+
+    create_workbuddy("pg-queue-first")?;
+    let reordered = accounts.list_by_provider("workbuddy").await?;
+    assert_eq!(reordered[0].record.id(), "user-pg-queue-second");
+    assert_eq!(reordered[1].record.id(), "user-pg-queue-first");
+    assert_eq!(reordered[1].record.priority(), next[0].record.priority());
     Ok(())
 }

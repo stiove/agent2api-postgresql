@@ -152,7 +152,10 @@ impl AccountStore {
         let _guard = self.guard();
         let id = format!("user-{uid}");
         // 只读这一行（不再读全量）：既有记录是「更新」还是「新建」全靠它分支
-        let existing = self.record_by_id(&_guard, &id);
+        let (existing, revision) = match self.account_for_write(&_guard, &id)? {
+            Some((record, revision)) => (Some(record), revision),
+            None => (None, None),
+        };
         // ── 撞 id 保护（Agent2API W3-T4）────────────────────────────
         // 小浣熊账号的 id 也是 `user-<数字>` 形态（`add_raccoon_account` 与
         // 旧数据导入都这么生成），而它的 userId 可能正好与某个 workbuddy 账号的
@@ -236,14 +239,12 @@ impl AccountStore {
             None => match existing_priority {
                 Some(value) => value,
                 None => {
-                    let used = self.with_conn(&_guard, |conn| sql::priorities_except(conn, &id))?;
+                    let used = self.used_account_priorities(&_guard, &id)?;
                     next_free_priority(&used)
                 }
             },
         };
-        if let Some(holder_name) = self.with_conn(&_guard, |conn| {
-            sql::priority_holder(conn, priority, &id)
-        })? {
+        if let Some(holder_name) = self.account_priority_holder(&_guard, priority, &id)? {
             return Err(AccountStoreError::new(
                 format!(
                     "优先级 {priority} 已被账号「{holder_name}」占用，请换一个\
@@ -401,7 +402,7 @@ impl AccountStore {
         let saved = StoredAccount::from_map(record);
         // 单行落地：`put` 是 DELETE + INSERT，于是「更新既有记录时它在列表里
         // 往后挪」这个旧行为（`retain` + `push`）原样保留（见 `sql::put`）。
-        self.with_conn(&_guard, |conn| sql::put(conn, &saved))?;
+        self.save_account_replacement(&_guard, &saved, revision)?;
         logging::log_with_level(
             "[Accounts]",
             &format!(
@@ -723,18 +724,57 @@ impl AccountStore {
         guard: &std::sync::MutexGuard<'_, ()>,
         id: &str,
     ) -> Result<(StoredAccount, Option<i64>), AccountStoreError> {
+        self.account_for_write(guard, id)?
+            .ok_or_else(|| AccountStoreError::not_found("账号不存在"))
+    }
+
+    fn account_for_write(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        id: &str,
+    ) -> Result<Option<(StoredAccount, Option<i64>)>, AccountStoreError> {
         #[cfg(feature = "postgres-backend")]
         if let Some(store) = self.postgres() {
             return crate::server::db::postgres::run_blocking(|| async {
                 store.accounts().load(id).await
             })
-            .map_err(|error| AccountStoreError::new(error, 500))?
-            .map(|stored| (stored.record, Some(stored.revision)))
-            .ok_or_else(|| AccountStoreError::not_found("账号不存在"));
+            .map_err(|error| AccountStoreError::new(error, 500))
+            .map(|stored| stored.map(|stored| (stored.record, Some(stored.revision))));
         }
-        self.record_by_id(guard, id)
-            .map(|record| (record, None))
-            .ok_or_else(|| AccountStoreError::not_found("账号不存在"))
+        Ok(self.record_by_id(guard, id).map(|record| (record, None)))
+    }
+
+    fn used_account_priorities(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        id: &str,
+    ) -> Result<Vec<i64>, AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().used_priorities(id).await
+            })
+            .map_err(|error| AccountStoreError::new(error, 500));
+        }
+        self.with_conn(guard, |conn| sql::priorities_except(conn, id))
+    }
+
+    fn save_account_replacement(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        record: &StoredAccount,
+        _revision: Option<i64>,
+    ) -> Result<(), AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let saved = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().put(record, _revision).await
+            })
+            .map_err(|error| AccountStoreError::new(error, 500))?;
+            return saved.then_some(())
+                .ok_or_else(|| AccountStoreError::new("账号或优先级已变更，请刷新后重试", 409));
+        }
+        self.with_conn(guard, |conn| sql::put(conn, record))
     }
 
     fn account_priority_holder(
