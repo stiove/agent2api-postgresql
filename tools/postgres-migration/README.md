@@ -49,6 +49,8 @@ Reports include scope, status and verified counts only. These slices still leave
 
 The v4 test suite also dumps the imported PostgreSQL schema with `pg_dump -Fc` and restores it into an empty fixture database with `pg_restore --single-transaction`. It verifies the restored rows against the SQLite snapshot and compares all three account and log sequence states. Application files and keys are outside this database archive.
 
+The raw-traffic staging module reads `debug_traffic` and `request_raw` from the same v45 SQLite snapshot. It preserves the original bytes, nullable response fields and row order, validates target rows, and reseeds both identities in the import transaction. Use of this module awaits the combined importer for PostgreSQL schema v6.
+
 Run the synthetic tests from the repository root:
 
 ```sh

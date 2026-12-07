@@ -10,7 +10,7 @@ from pathlib import Path
 from import_accounts_kv_and_logs import (
     ImportExtension, RowCounts, core_chunks, finalize, stream_transaction, verify_receipt,
 )
-from import_kv import ImportFailure, copy_row, is_pg_text, parse_cli, read_v45_snapshot, validate_shape
+from import_kv import ImportFailure, bytea_field, copy_row, is_pg_text, parse_cli, read_v45_snapshot, validate_shape
 
 
 POSTGRES_SCHEMA_VERSION = 4
@@ -114,14 +114,6 @@ def validate_assistant_source(db: sqlite3.Connection):
     ).fetchone()[0]
     if orphaned:
         raise ImportFailure("The source assistant has an image with no matching session.")
-
-
-def bytea_field(value: str | bytes | None) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        value = value.encode("utf-8")
-    return "\\x" + value.hex()
 
 
 def session_rows(db: sqlite3.Connection):

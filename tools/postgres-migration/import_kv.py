@@ -108,6 +108,14 @@ def copy_row(*values: str | None) -> bytes:
     return ("\t".join(fields) + "\n").encode("utf-8")
 
 
+def bytea_field(value: str | bytes | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    return "\\x" + value.hex()
+
+
 def is_pg_text(value) -> bool:
     return isinstance(value, str) and "\0" not in value
 
@@ -190,6 +198,8 @@ def run_psql(
             b"A2K04": "PostgreSQL logs differ from the source. The transaction was rolled back.",
             b"A2K05": "PostgreSQL assistant sessions differ from the source. The transaction was rolled back.",
             b"A2K06": "PostgreSQL assistant images differ from the source. The transaction was rolled back.",
+            b"A2K09": "PostgreSQL upstream debug traffic differs from the source. The transaction was rolled back.",
+            b"A2K10": "PostgreSQL downstream request bodies differ from the source. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
         }
         raise ImportFailure(reasons.get(state, "PostgreSQL did not confirm the import. Check the connection and target schema."))
