@@ -29,6 +29,8 @@ use crate::server::core::account_store::store_util::js_truthy;
 use crate::server::core::credit_snapshots::TOTAL_WALLET;
 use crate::server::core::usage_records;
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::logging;
 
 /// 同一数值未变化时，补记心跳的间隔（毫秒）。
@@ -57,11 +59,11 @@ pub struct BalanceReading {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct DailySample {
-    ts: i64,
-    remaining: f64,
-    credit_used: Option<f64>,
-    unit: String,
+pub(crate) struct DailySample {
+    pub(crate) ts: i64,
+    pub(crate) remaining: f64,
+    pub(crate) credit_used: Option<f64>,
+    pub(crate) unit: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -77,7 +79,13 @@ struct DailyCache {
     accounts: HashMap<String, AccountDayState>,
 }
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum Storage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORAGE: OnceLock<Storage> = OnceLock::new();
 static CACHE: OnceLock<Mutex<DailyCache>> = OnceLock::new();
 static REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -86,7 +94,19 @@ fn cache_slot() -> &'static Mutex<DailyCache> {
 }
 
 fn database() -> Option<&'static Db> {
-    DB.get().and_then(Option::as_ref)
+    match STORAGE.get()? {
+        Storage::Sqlite(db) => db.as_ref(),
+        #[cfg(feature = "postgres-backend")]
+        Storage::Postgres(_) => None,
+    }
+}
+
+#[cfg(feature = "postgres-backend")]
+fn postgres() -> Option<&'static PostgresStore> {
+    match STORAGE.get()? {
+        Storage::Sqlite(_) => None,
+        Storage::Postgres(db) => Some(db),
+    }
 }
 
 fn bump_revision() {
@@ -99,8 +119,17 @@ pub fn revision() -> u64 {
 
 /// 注入数据库句柄并加载当日缓存。
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = STORAGE.set(Storage::Sqlite(db));
     reload();
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(db: PostgresStore) -> Result<(), String> {
+    STORAGE
+        .set(Storage::Postgres(db))
+        .map_err(|_| "今日余额存储已初始化".to_string())?;
+    reload();
+    Ok(())
 }
 
 /// 重新从数据库加载当日样本（启动、跨天、云同步恢复时调用）。
@@ -234,22 +263,30 @@ pub fn record(account_id: &str, usage: &Value, now_ms: i64) {
     };
 
     if should_persist {
-        if let Some(db) = database() {
-            let outcome = db.with_mut(|conn| {
-                persist_sample(conn, account_id, &today, persist_ts, &reading)
-            });
-            if let Some(Err(error)) = outcome {
-                logging::verbose(
-                    "[DailyBurn]",
-                    &format!("账号 {account_id} 今日余额样本写入失败：{error}"),
-                );
-            }
+        if let Err(error) = write_sample(account_id, &today, persist_ts, &reading) {
+            logging::verbose(
+                "[DailyBurn]",
+                &format!("账号 {account_id} 今日余额样本写入失败：{error}"),
+            );
         }
     }
 
     if state_changed {
         bump_revision();
     }
+}
+
+fn write_sample(account_id: &str, day: &str, ts: i64, reading: &BalanceReading) -> Result<(), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async {
+            db.daily_credit_burn().persist(account_id, day, ts, reading).await
+        });
+    }
+    database()
+        .and_then(|db| db.with_mut(|conn| persist_sample(conn, account_id, day, ts, reading)))
+        .unwrap_or(Ok(()))
+        .map_err(|error| error.to_string())
 }
 
 /// 把新读数并入账号当日状态，返回 `(是否落库, 落库时间戳, 展示状态是否变化)`。
@@ -343,6 +380,27 @@ fn ensure_cache_day(today: &str, now_ms: i64) {
 }
 
 fn load_day_from_db(today: &str, now_ms: i64) -> HashMap<String, AccountDayState> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        let day = day_of_local(now_ms);
+        let cutoff = sample_cutoff(day);
+        let rows = run_blocking(|| async {
+            db.daily_credit_burn().load_day(today, &cutoff, day_bounds_local(day)).await
+        });
+        return match rows {
+            Ok(rows) => {
+                let mut out = HashMap::new();
+                for (account_id, sample) in rows {
+                    load_sample(&mut out, account_id, sample);
+                }
+                out
+            }
+            Err(error) => {
+                logging::verbose("[DailyBurn]", &format!("加载今日余额样本失败：{error}"));
+                HashMap::new()
+            }
+        };
+    }
     let Some(db) = database() else {
         return HashMap::new();
     };
@@ -357,15 +415,24 @@ fn load_day_from_db(today: &str, now_ms: i64) -> HashMap<String, AccountDayState
     }
 }
 
+fn sample_cutoff(day: NaiveDate) -> String {
+    (day - Duration::days(1)).format("%Y-%m-%d").to_string()
+}
+
+fn load_sample(out: &mut HashMap<String, AccountDayState>, account_id: String, sample: DailySample) {
+    let state = out.entry(account_id).or_default();
+    state.checks = state.checks.saturating_add(1);
+    state.last_seen_ts = state.last_seen_ts.max(sample.ts);
+    state.samples.push(sample);
+}
+
 fn read_and_prune_day(
     conn: &rusqlite::Connection,
     today: &str,
     now_ms: i64,
 ) -> rusqlite::Result<HashMap<String, AccountDayState>> {
     conn.execute_batch(CREATE_TABLE_SQL)?;
-    let cutoff = (day_of_local(now_ms) - Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
+    let cutoff = sample_cutoff(day_of_local(now_ms));
     let _ = conn.execute(
         "DELETE FROM account_daily_balance_samples WHERE day < ?1",
         [cutoff],
@@ -392,10 +459,7 @@ fn read_and_prune_day(
         })?;
         for row in rows {
             let (account_id, sample) = row?;
-            let state = out.entry(account_id).or_default();
-            state.checks = state.checks.saturating_add(1);
-            state.last_seen_ts = state.last_seen_ts.max(sample.ts);
-            state.samples.push(sample);
+            load_sample(&mut out, account_id, sample);
         }
     }
 
@@ -450,10 +514,7 @@ fn backfill_today_from_credit_snapshots(
         if existing_keys.contains(&account_id) {
             continue;
         }
-        let state = out.entry(account_id).or_default();
-        state.checks = state.checks.saturating_add(1);
-        state.last_seen_ts = state.last_seen_ts.max(ts);
-        state.samples.push(DailySample {
+        load_sample(out, account_id, DailySample {
             ts,
             remaining,
             credit_used: Some(credit_used),
@@ -464,6 +525,15 @@ fn backfill_today_from_credit_snapshots(
 
 /// 清理已删除账号的当日样本（与 `usage_records::prune_orphans` 同节奏）。
 pub fn prune_orphans() {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        match run_blocking(|| async { db.daily_credit_burn().prune_orphans().await }) {
+            Ok(count) if count > 0 => reload(),
+            Ok(_) => {}
+            Err(error) => logging::verbose("[DailyBurn]", &format!("清理今日余额样本失败：{error}")),
+        }
+        return;
+    }
     let Some(db) = database() else { return };
     let removed = db.with_mut(|conn| {
         conn.execute_batch(CREATE_TABLE_SQL).ok()?;

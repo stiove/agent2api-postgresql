@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/011_model_recency.sql"),
     include_str!("migrations/012_maintenance_history.sql"),
     include_str!("migrations/013_credit_snapshots.sql"),
+    include_str!("migrations/014_daily_credit_burn.sql"),
 ];
 
 pub(super) async fn apply(pool: &PgPool) -> Result<(), String> {

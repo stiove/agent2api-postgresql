@@ -240,6 +240,7 @@ def run_psql(
             b"A2K24": "PostgreSQL daily credit totals differ from the source. The transaction was rolled back.",
             b"A2K25": "PostgreSQL credit rollup days differ from the source. The transaction was rolled back.",
             b"A2K26": "PostgreSQL credit snapshot metadata differs from the source. The transaction was rolled back.",
+            b"A2K27": "PostgreSQL daily balance samples differ from the source. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
         }
         raise ImportFailure(reasons.get(state, "PostgreSQL did not confirm the import. Check the connection and target schema."))

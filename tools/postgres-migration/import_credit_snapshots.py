@@ -68,8 +68,10 @@ def source_rows(db: sqlite3.Connection, table: str, columns: list[tuple]):
                       for name, kind, _, pk, _ in columns if pk)
     for number, row in enumerate(db.execute(f"SELECT {fields} FROM main.{table} ORDER BY {order}"), 1):
         encoded = []
-        for (name, kind, _, _, _), value in zip(columns, row, strict=True):
-            if kind == "TEXT" and isinstance(value, str):
+        for (name, kind, required, pk, _), value in zip(columns, row, strict=True):
+            if value is None and not required and not pk:
+                encoded.append(None)
+            elif kind == "TEXT" and isinstance(value, str):
                 encoded.append(bytea_field(value))
             elif kind == "INTEGER" and type(value) is int:
                 encoded.append(str(value))
@@ -80,43 +82,41 @@ def source_rows(db: sqlite3.Connection, table: str, columns: list[tuple]):
         yield encoded
 
 
-def credit_snapshot_chunks(
-    db: sqlite3.Connection, counts: CreditSnapshotCounts, check_source: bool,
-) -> Generator[bytes, None, ImportExtension]:
-    inserts = []
-    verifications = []
-    for table, columns, error_code in TABLES:
-        field_list = ", ".join(name for name, *_ in columns)
-        keys = [name for name, _, _, pk, _ in columns if pk]
-        stage = f"pg_temp.{table}_import_stage"
-        if not check_source:
-            yield f"""\
+def stage_credit_table(
+    db: sqlite3.Connection, table: str, columns: list[tuple], error_code: str, check_source: bool,
+) -> Generator[bytes, None, tuple[int, ImportExtension]]:
+    field_list = ", ".join(name for name, *_ in columns)
+    keys = [name for name, _, _, pk, _ in columns if pk]
+    stage = f"pg_temp.{table}_import_stage"
+    if not check_source:
+        yield f"""\
 \\.
 CREATE TEMP TABLE {table}_import_stage (LIKE agent2api.{table}) ON COMMIT DROP;
 ALTER TABLE {stage} ADD PRIMARY KEY ({", ".join(keys)});
 COPY {stage} ({field_list}) FROM STDIN;
 """.encode("ascii")
 
-        count = 0
-        for count, encoded in enumerate(source_rows(db, table, columns), 1):
-            if not check_source:
-                yield copy_row(*encoded)
-        setattr(counts, table, count)
+    count = 0
+    for count, encoded in enumerate(source_rows(db, table, columns), 1):
+        if not check_source:
+            yield copy_row(*encoded)
 
-        inserts.append(f"""\
+    match = " AND ".join(f"target.{key} = source.{key}" for key in keys)
+    differences = []
+    for name, kind, _, pk, _ in columns:
+        if pk:
+            continue
+        target, source = f"target.{name}", f"source.{name}"
+        if kind == "REAL":
+            target, source = f"float8send({target})", f"float8send({source})"
+        differences.append(f"OR {target} IS DISTINCT FROM {source}")
+    comparison = "\n           ".join(differences)
+    return count, ImportExtension(
+        tables=(table,),
+        insert=f"""\
         INSERT INTO agent2api.{table} ({field_list}) SELECT {field_list} FROM {stage};
-""")
-        match = " AND ".join(f"target.{key} = source.{key}" for key in keys)
-        differences = []
-        for name, kind, _, pk, _ in columns:
-            if pk:
-                continue
-            target, source = f"target.{name}", f"source.{name}"
-            if kind == "REAL":
-                target, source = f"float8send({target})", f"float8send({source})"
-            differences.append(f"OR {target} IS DISTINCT FROM {source}")
-        comparison = "\n           ".join(differences)
-        verifications.append(f"""\
+""",
+        verify=f"""\
     IF EXISTS (
         SELECT 1 FROM agent2api.{table} AS target
         FULL JOIN {stage} AS source ON {match}
@@ -125,9 +125,20 @@ COPY {stage} ({field_list}) FROM STDIN;
     ) THEN
         RAISE EXCEPTION USING ERRCODE = '{error_code}', MESSAGE = 'The target credit history differs from the source';
     END IF;
-""")
+""",
+    )
+
+
+def credit_snapshot_chunks(
+    db: sqlite3.Connection, counts: CreditSnapshotCounts, check_source: bool,
+) -> Generator[bytes, None, ImportExtension]:
+    extensions = []
+    for table, columns, error_code in TABLES:
+        count, extension = yield from stage_credit_table(db, table, columns, error_code, check_source)
+        setattr(counts, table, count)
+        extensions.append(extension)
     return ImportExtension(
         tables=tuple(table for table, _, _ in TABLES),
-        insert="".join(inserts),
-        verify="".join(verifications),
+        insert="".join(extension.insert for extension in extensions),
+        verify="".join(extension.verify for extension in extensions),
     )

@@ -12,6 +12,7 @@ mod assistant;
 mod checkin_records;
 mod config;
 mod credit_snapshots;
+mod daily_credit_burn;
 mod logs;
 mod maintenance_history;
 mod migrate;
@@ -146,6 +147,10 @@ impl PostgresStore {
 
     pub(crate) fn credit_snapshots(&self) -> credit_snapshots::CreditRepository<'_> {
         credit_snapshots::CreditRepository::new(&self.pool)
+    }
+
+    pub(crate) fn daily_credit_burn(&self) -> daily_credit_burn::DailyBalanceRepository<'_> {
+        daily_credit_burn::DailyBalanceRepository::new(&self.pool)
     }
 
     pub fn accounts(&self) -> AccountRepository<'_> {
