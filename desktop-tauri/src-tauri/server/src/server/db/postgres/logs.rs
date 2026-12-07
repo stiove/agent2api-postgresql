@@ -1,15 +1,18 @@
 //! Raw event log persistence. The caller applies presentation enrichment and grouping.
 
+#[path = "logs_runtime.rs"]
+mod runtime;
+
 #[cfg(test)]
 #[path = "logs_tests.rs"]
 mod tests;
 
-use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 use crate::server::config::{RETENTION_MAX_COUNT, RETENTION_MIN_COUNT};
 use crate::server::logs_store::{
     clamp_message, level_capacity, normalize_category, normalize_data, normalize_level,
-    prepare_entry, squeeze_whitespace, LogEntry, LogView, NewEntry, CATEGORIES, LEVELS, MAX_ENTRIES,
+    prepare_entry, squeeze_whitespace, LogEntry, LogView, NewEntry, LEVELS,
 };
 
 const LOG_WRITE_LOCK: i64 = i64::from_be_bytes(*b"A2APILOG");
@@ -63,7 +66,7 @@ impl<'a> LogRepository<'a> {
         if message.is_empty() {
             return Ok(None);
         }
-        let mut entry = prepare_entry(LogEntry {
+        let entry = prepare_entry(LogEntry {
             id: 0,
             ts: entry.ts.unwrap_or_else(crate::server::logging::now_ms),
             level: normalize_level(entry.level),
@@ -71,6 +74,14 @@ impl<'a> LogRepository<'a> {
             message,
             data: normalize_data(entry.data),
         });
+        self.append_prepared(entry, retention).await.map(Some)
+    }
+
+    pub(crate) async fn append_prepared(
+        &self,
+        mut entry: LogEntry,
+        retention: Option<LogRetention>,
+    ) -> Result<(LogEntry, usize), String> {
         let mut tx = self.begin_write().await.map_err(storage_error)?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO agent2api.logs (ts, level, category, message, data, routine)
@@ -94,58 +105,13 @@ impl<'a> LogRepository<'a> {
             0
         };
         tx.commit().await.map_err(storage_error)?;
-        Ok(Some((entry, removed)))
+        Ok((entry, removed))
     }
 
     /// Read a bounded raw page. ID bounds are (since_id, until_id] and
     /// timestamp bounds are [start_ms, end_ms).
     pub async fn read_page(&self, page: &LogPage<'_>) -> Result<Vec<LogEntry>, String> {
-        let mut query = QueryBuilder::<Postgres>::new(
-            "SELECT id, ts, level, category, message, data FROM agent2api.logs WHERE TRUE",
-        );
-        if let Some(id) = page.since_id {
-            query
-                .push(" AND id > ")
-                .push_bind(id.min(i64::MAX as u64) as i64);
-        }
-        if let Some(id) = page.until_id {
-            query
-                .push(" AND id <= ")
-                .push_bind(id.min(i64::MAX as u64) as i64);
-        }
-        if let Some(ts) = page.start_ms {
-            query.push(" AND ts >= ").push_bind(ts);
-        }
-        if let Some(ts) = page.end_ms {
-            query.push(" AND ts < ").push_bind(ts);
-        }
-        if let Some(category) = page.category.map(|value| value.trim().to_lowercase()) {
-            if CATEGORIES.iter().any(|(key, _)| *key == category) {
-                query.push(" AND category = ").push_bind(category);
-            }
-        }
-        query.push(match page.view {
-            LogView::Important => " AND level <> 'debug' AND NOT routine",
-            LogView::Debug => " AND level = 'debug'",
-            LogView::All => "",
-        });
-        if let Some(level) = page.level.map(|value| value.trim().to_lowercase()) {
-            query.push(match level.as_str() {
-                "info" => " AND level <> 'debug'",
-                "warn" => " AND level IN ('warn', 'error')",
-                "error" => " AND level = 'error'",
-                _ => "",
-            });
-        }
-        query.push(match page.order {
-            LogOrder::Ascending => " ORDER BY id ASC",
-            LogOrder::Descending => " ORDER BY id DESC",
-        });
-        let limit = page.limit.unwrap_or(200).clamp(1, MAX_ENTRIES) as i64;
-        let offset = i64::try_from(page.offset).unwrap_or(i64::MAX);
-        query.push(" LIMIT ").push_bind(limit);
-        query.push(" OFFSET ").push_bind(offset);
-        query
+        runtime::page_query(page)
             .build_query_as::<LogRow>()
             .fetch_all(self.pool)
             .await
@@ -166,6 +132,9 @@ impl<'a> LogRepository<'a> {
 
     async fn begin_write(&self) -> Result<Transaction<'a, Postgres>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SET LOCAL lock_timeout = '5s'")
             .execute(&mut *tx)
             .await?;

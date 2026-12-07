@@ -1,7 +1,9 @@
 use serde_json::json;
 
 use super::{LogOrder, LogPage, LogRepository, LogRetention, LogView, NewEntry};
-use crate::server::db::postgres::PostgresStore;
+use crate::server::db::postgres::{run_blocking, PostgresStore};
+use crate::server::logging;
+use crate::server::logs_store::{LogEntry, Query};
 
 async fn add(
     logs: &LogRepository<'_>,
@@ -73,5 +75,87 @@ async fn log_pages_and_retention_preserve_cursors() -> Result<(), String> {
     assert!(logs.read_page(&LogPage::default()).await?.is_empty());
     let refreshed = add(&logs, "info", "after pruning", 400, false).await?;
     assert!(refreshed > latest, "pruning must not reuse a cursor ID");
+
+    verify_runtime_logs(&url)?;
+    Ok(())
+}
+
+fn verify_runtime_logs(url: &str) -> Result<(), String> {
+    let store = run_blocking(|| PostgresStore::connect(url))?;
+    assert!(logging::init_postgres_store(store, false));
+    let logs = logging::store_ref().expect("PostgreSQL log store initialized");
+    assert!(logs.file().as_os_str().is_empty());
+    assert!(logs.is_empty(), "startup prunes the fixture's historic log");
+
+    let visible = logging::log_event(
+        "warn",
+        "server",
+        "ÉCHEC de synchronisation",
+        Some(json!({"accountId":"fixture"})),
+    )
+    .expect("panel event retained");
+    let duplicate = logging::log_event(
+        "warn",
+        "server",
+        &visible.message,
+        Some(json!({"accountId":"fixture"})),
+    )
+    .expect("repeat event retained");
+    let routine = logging::log_event(
+        "info",
+        "server",
+        "Routine health check",
+        Some(json!({"routine":true})),
+    )
+    .expect("routine event retained");
+    assert!(logging::log_event("debug", "server", "discarded trace", None).is_none());
+
+    let all = logs.stats();
+    assert_eq!(all.total, 3);
+    assert_eq!(all.last_id, routine.id);
+    assert_eq!(all.by_level["warn"], json!(2));
+    assert_eq!(all.by_category["server"], json!(3));
+
+    let mut query = Query {
+        aggregate: true,
+        view: LogView::Important,
+        keyword: Some(" échec ".to_owned()),
+        ..Query::default()
+    };
+    let group = logs.query(&query);
+    assert_eq!((group.total, group.matched, group.grouped), (3, 2, 1));
+    assert_eq!(group.groups[0].id, duplicate.id);
+    assert_eq!(group.groups[0].count, 2);
+    assert_eq!(group.by_level["warn"], json!(2));
+
+    let filtered = logs.to_jsonl_where(&query);
+    let ids: Vec<_> = filtered
+        .lines()
+        .map(|line| serde_json::from_str::<LogEntry>(line).expect("JSONL log").id)
+        .collect();
+    assert_eq!(ids, [visible.id, duplicate.id]);
+    assert_eq!(logs.to_jsonl().lines().count(), 3);
+
+    query.keyword = None;
+    query.aggregate = false;
+    query.offset = 1;
+    query.limit = Some(1);
+    let page = logs.query(&query);
+    assert_eq!((page.total, page.matched, page.grouped), (3, 2, 2));
+    assert_eq!(page.entries[0].id, visible.id);
+
+    query.keyword = Some("échec".to_owned());
+    let (removed, stats) = logs.clear_where(&query);
+    assert_eq!(removed, 2, "delete respects filters, not pagination");
+    assert_eq!(stats.total, 1);
+    assert_eq!(logs.query(&query).matched, 0, "delete invalidates cached queries");
+    let late = logging::log_event("info", "server", "After filtered clear", None)
+        .expect("new log retained");
+    assert!(late.id > routine.id);
+    assert_eq!(logs.clear().total, 0);
+    let first = logging::log_event("info", "server", "After full clear", None)
+        .expect("new log retained");
+    assert_eq!(first.id, 1);
+    assert_eq!(logs.clear().total, 0);
     Ok(())
 }

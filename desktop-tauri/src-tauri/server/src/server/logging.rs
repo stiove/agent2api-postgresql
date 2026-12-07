@@ -22,6 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{TimeZone, Utc};
 use serde_json::Value;
 
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::PostgresStore;
 use crate::server::db::Db;
 use crate::server::logs_store::{category_for_tag, LogEntry, LogStore, NewEntry};
 
@@ -86,16 +88,26 @@ pub fn init_file_sink() {
 /// （与 `RequestStats` 的 `get_retention` 同一模式）。
 /// 读的是配置的**内存快照**而不是每次读盘 —— 写日志是相对频繁的路径。
 pub fn init_store(db: Option<Db>, verbose: bool) -> bool {
+    install_store(verbose, || LogStore::with_db(db, log_days))
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn init_postgres_store(store: PostgresStore, verbose: bool) -> bool {
+    install_store(verbose, || LogStore::with_postgres(store, log_days))
+}
+
+fn log_days() -> i64 {
+    crate::server::config::retention_settings().log_days
+}
+
+fn install_store(verbose: bool, create: impl FnOnce() -> LogStore) -> bool {
     let _ = VERBOSE.set(verbose);
     if STORE.get().is_some() {
         return false;
     }
-    let store = LogStore::with_db(db, || {
-        crate::server::config::retention_settings().log_days
-    });
+    let store = create();
     store.prune();
-    let _ = STORE.set(store);
-    true
+    STORE.set(store).is_ok()
 }
 
 /// 取全局日志库；未初始化时返回 None（此时只有控制台通道）
