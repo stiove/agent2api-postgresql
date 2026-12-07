@@ -112,6 +112,15 @@ python tools/postgres-migration/import_snapshot_v12.py /path/to/stopped-snapshot
   --stats-extractor /path/to/agent2api-server --database agent2api_migration_fixture
 ```
 
+Initialized PostgreSQL schema v13 adds the five credit history tables. It preserves wallet snapshots, the account registry, daily credit aggregates, completed rollup days, and the registry backfill marker. The SQLite credit tracker creates these tables as needed, so any of them can be missing in the source. The corresponding PostgreSQL table is verified as empty. Stored floating-point values are compared by their binary representation.
+
+```sh
+python tools/postgres-migration/import_snapshot_v13.py /path/to/stopped-snapshot.db \
+  --stats-extractor /path/to/agent2api-server --check-source
+python tools/postgres-migration/import_snapshot_v13.py /path/to/stopped-snapshot.db \
+  --stats-extractor /path/to/agent2api-server --database agent2api_migration_fixture
+```
+
 Reports include scope, status and verified counts only.
 
 The v4 test suite also dumps the imported PostgreSQL schema with `pg_dump -Fc` and restores it into an empty fixture database with `pg_restore --single-transaction`. It verifies the restored rows against the SQLite snapshot and compares all three account and log sequence states. Application files and keys are outside this database archive.
@@ -123,7 +132,7 @@ python -m unittest discover -s tools/postgres-migration
 python tests/postgres/with_postgres.py --container-only -- python -m unittest discover -s tools/postgres-migration
 ```
 
-Set `AGENT2API_TEST_OFFLINE_STATS_BIN` to the matching native executable to include the v6 through v12 end-to-end restore tests. For a Linux debug build in the Docker volume `a2api-pg-dev-target`, use the PowerShell commands below. The extractor container sees only the read-only build volume and the synthetic snapshot. Each test restores the archive into a fresh database in the disposable PostgreSQL container. The v12 test verifies nineteen tables, nine sequences, and the two recency triggers.
+Set `AGENT2API_TEST_OFFLINE_STATS_BIN` to the matching native executable to include the v6 through v13 end-to-end restore tests. For a Linux debug build in the Docker volume `a2api-pg-dev-target`, use the PowerShell commands below. The extractor container sees only the read-only build volume and the synthetic snapshot. Each test restores the archive into a fresh database in the disposable PostgreSQL container. The v13 test verifies twenty-four tables, nine sequences, and the two recency triggers.
 
 ```powershell
 $env:AGENT2API_TEST_OFFLINE_STATS_DOCKER_VOLUME = 'a2api-pg-dev-target'
