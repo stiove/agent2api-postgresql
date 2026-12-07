@@ -84,11 +84,21 @@ impl AccountRepository<'_> {
         expected_revision: Option<i64>,
     ) -> Result<bool, String> {
         let mut tx = self.begin_write().await?;
+        let saved = Self::put_in(&mut tx, record, expected_revision).await?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(saved)
+    }
+
+    pub(super) async fn put_in(
+        conn: &mut PgConnection,
+        record: &StoredAccount,
+        expected_revision: Option<i64>,
+    ) -> Result<bool, String> {
         let original: Option<(i64, String, String)> = sqlx::query_as(
             "SELECT revision, data, provider FROM agent2api.accounts WHERE id = $1 FOR UPDATE",
         )
         .bind(record.id())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_error)?;
         if original.as_ref().map(|(revision, _, _)| *revision) != expected_revision {
@@ -99,7 +109,7 @@ impl AccountRepository<'_> {
         )
         .bind(record.priority())
         .bind(record.id())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await
         .map_err(storage_error)?;
         if taken {
@@ -109,10 +119,10 @@ impl AccountRepository<'_> {
         let epoch: Option<String> = sqlx::query_scalar(
             "SELECT value FROM agent2api.kv WHERE key = 'accountCredentialEpoch' FOR SHARE",
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_error)?;
-        let triggers = external_triggers(&mut tx).await?;
+        let triggers = external_triggers(conn).await?;
         let original = original.as_ref().map(|(_, data, provider)| (data.as_str(), provider.as_str()));
         let prepared = prepare_postgres_write(record, original, epoch.clone(), triggers, true)?;
         let row = EncodedAccountRow::from_record(&prepared)?;
@@ -122,14 +132,14 @@ impl AccountRepository<'_> {
              ORDER BY priority DESC, storage_order DESC LIMIT 1",
         )
         .bind(&row.id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_error)?;
         let normalize = original.is_none() && tail_provider.is_some_and(|provider| provider != row.provider);
         if original.is_some() {
             sqlx::query("DELETE FROM agent2api.accounts WHERE id = $1")
                 .bind(&row.id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await
                 .map_err(storage_error)?;
         }
@@ -143,14 +153,13 @@ impl AccountRepository<'_> {
         .bind(row.enabled)
         .bind(row.added_at)
         .bind(row.data)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(storage_error)?;
 
         if normalize {
-            normalize_queue(&mut tx, epoch.as_deref(), triggers).await?;
+            normalize_queue(conn, epoch.as_deref(), triggers).await?;
         }
-        tx.commit().await.map_err(storage_error)?;
         Ok(true)
     }
 }

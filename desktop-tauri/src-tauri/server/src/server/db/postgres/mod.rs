@@ -19,6 +19,7 @@ mod migrate;
 mod request_ledgers;
 mod request_stats;
 mod security;
+mod task_plugins;
 mod tasks;
 mod traffic;
 mod usage_records;
@@ -34,8 +35,10 @@ pub(crate) use request_ledgers::{KeyLedgerEvent, LedgerOutcome, LimiterReadWindo
 pub(crate) use request_stats::encode_request_projection;
 pub use request_stats::{RecordOutcome, RequestRecord, RequestStatsRepository};
 pub use security::{PanelAdministrator, PanelTokenPair, RefreshOutcome, SecurityRepository};
+pub(crate) use task_plugins::{JobClaim, RunCompletion, RunTrigger};
 pub use tasks::{TaskClaim, TaskRepository};
 pub use traffic::{DownstreamBody, TrafficCounts, TrafficRepository};
+pub(crate) const SCHEMA_VERSION: i64 = migrate::SCHEMA_VERSION;
 
 /// Run storage operations for synchronous callers on a runtime that remains
 /// live during the call. Create pools used by these callers with this entry
@@ -67,6 +70,28 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
+    pub(crate) async fn stored_schema_version(&self) -> Result<Option<i64>, String> {
+        sqlx::query_scalar("SELECT MAX(version) FROM agent2api.schema_migrations")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| "Could not read PostgreSQL schema version".to_owned())
+    }
+
+    pub(crate) async fn storage_counts(&self) -> Result<[i64; 6], String> {
+        let (accounts, logs, requests, days, downstream, upstream) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM agent2api.accounts),
+                    (SELECT COUNT(*) FROM agent2api.logs),
+                    (SELECT COUNT(*) FROM agent2api.requests),
+                    (SELECT COUNT(*) FROM agent2api.request_daily),
+                    (SELECT COUNT(*) FROM agent2api.request_raw),
+                    (SELECT COUNT(*) FROM agent2api.debug_traffic)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| "Could not read PostgreSQL storage counters".to_owned())?;
+        Ok([accounts, logs, requests, days, downstream, upstream])
+    }
+
     pub(crate) async fn reserved_value(&self, key: &str) -> Result<Option<String>, String> {
         sqlx::query_scalar("SELECT value FROM agent2api.kv WHERE key = $1")
             .bind(key)
@@ -187,6 +212,10 @@ impl PostgresStore {
 
     pub fn tasks(&self) -> TaskRepository<'_> {
         TaskRepository::new(&self.pool)
+    }
+
+    pub(crate) fn task_plugins(&self) -> task_plugins::TaskPluginsRepository<'_> {
+        task_plugins::TaskPluginsRepository::new(&self.pool)
     }
 
     pub fn traffic(&self) -> TrafficRepository<'_> {

@@ -64,21 +64,9 @@ pub async fn get_system_info(
     };
 
     let config_dir = config::config_dir();
-    let db_file = match state.db() {
-        Some(db) => db.file().to_path_buf(),
-        None => config_dir.join(db::FILE_NAME),
-    };
+    let StorageInfo { backend, file: db_file, available: db_available, bytes: db_bytes,
+        expected_schema, schema: db_schema, requests } = storage_info(&state, &config_dir, show);
     let exe = std::env::current_exe().ok();
-    let db_available = state.db().is_some();
-    let db_bytes = std::fs::metadata(&db_file).map(|meta| meta.len()).unwrap_or(0);
-
-    // 库里的实际 schema 版本：库不可用时为 null（不拿程序常量冒充 —— 那会让
-    // 「库没打开」看起来像「版本对得上」）。
-    let db_schema = if db_available {
-        db::stored_schema_version(&db_file)
-    } else {
-        None
-    };
 
     let snapshot = config::current();
     let accounts = state.store().list_accounts();
@@ -105,8 +93,6 @@ pub async fn get_system_info(
         .map(|(_, count)| count)
         .sum();
 
-    let stats = state.request_stats().stats();
-    let requests = stats.get("total").and_then(Value::as_u64).unwrap_or(0);
     let logs = crate::server::logging::store_ref()
         .map(|store| store.stats().total)
         .unwrap_or(0);
@@ -127,7 +113,7 @@ pub async fn get_system_info(
             "licenseUrl": "https://github.com/aimod-cc/Agent2API/blob/main/LICENSE",
             "copyright": "Copyright (c) 2026 Agent2API",
             "channel": config::update_channels().key(),
-            "schemaVersion": db::schema::SCHEMA_VERSION,
+            "schemaVersion": expected_schema,
             "dbSchemaVersion": db_schema,
             // 「上游客户端版本 / CLI 版本」两栏已随实现搬到提供商插件：网关
             // 不再持有任何一家的客户端身份常量，也就无从显示。字段整体移除
@@ -153,7 +139,8 @@ pub async fn get_system_info(
             "uiHosted": state.ui_hosted(),
             "localPanel": state.local_panel,
             "configDir": show(&config_dir),
-            "dbFile": show(&db_file),
+            "dbBackend": backend,
+            "dbFile": db_file,
             "dbBytes": db_bytes,
             "dbAvailable": db_available,
             "logFile": show(&crate::server::logging::log_file_path_public()),
@@ -206,6 +193,55 @@ pub async fn get_system_info(
             "upgradePending": state.upgrade_pending(),
         },
     }))
+}
+
+struct StorageInfo {
+    backend: &'static str,
+    file: String,
+    available: bool,
+    bytes: u64,
+    expected_schema: i64,
+    schema: Option<i64>,
+    requests: u64,
+}
+
+fn storage_info(state: &ServerState, config_dir: &Path, show: impl Fn(&Path) -> String) -> StorageInfo {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = state.postgres() {
+        let metrics = db::postgres::run_blocking(|| async {
+            let schema = store.stored_schema_version().await?;
+            let bytes = store.request_stats().storage_bytes().await?;
+            let [_, _, requests, _, _, _] = store.storage_counts().await?;
+            Ok::<_, String>((schema, bytes, requests.max(0) as u64))
+        });
+        let available = metrics.is_ok();
+        let (schema, bytes, requests) = metrics.unwrap_or_default();
+        return StorageInfo {
+            backend: "postgresql",
+            file: "PostgreSQL".to_owned(),
+            available,
+            bytes,
+            expected_schema: db::postgres::SCHEMA_VERSION,
+            schema,
+            requests,
+        };
+    }
+
+    let available = state.db().is_some();
+    let path = match state.db() {
+        Some(db) => db.file().to_path_buf(),
+        None => config_dir.join(db::FILE_NAME),
+    };
+    let stats = state.request_stats().stats();
+    StorageInfo {
+        backend: "sqlite",
+        file: show(&path),
+        available,
+        bytes: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
+        expected_schema: db::schema::SCHEMA_VERSION,
+        schema: if available { db::stored_schema_version(&path) } else { None },
+        requests: stats.get("total").and_then(Value::as_u64).unwrap_or(0),
+    }
 }
 
 /// 账号是否处于限流冷却（与前端 `isRateLimited` 同一判据：任一模型的

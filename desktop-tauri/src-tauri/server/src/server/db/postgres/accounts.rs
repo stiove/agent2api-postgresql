@@ -6,6 +6,7 @@ use crate::server::core::account_store::sql::{
 use crate::server::core::account_store::state::StoredAccount;
 
 mod batch;
+mod provider;
 mod queue;
 
 pub struct AccountRepository<'a> {
@@ -79,6 +80,28 @@ impl<'a> AccountRepository<'a> {
         .await
         .map_err(storage_error)?;
         rows.into_iter().map(decode_row).collect()
+    }
+
+    pub(crate) async fn find_by_provider(
+        &self,
+        provider: &str,
+        predicate: impl Fn(&StoredAccount) -> bool,
+    ) -> Result<Option<StoredAccountVersion>, String> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT data, revision FROM agent2api.accounts
+             WHERE provider = $1 ORDER BY storage_order",
+        )
+        .bind(provider)
+        .fetch_all(self.pool)
+        .await
+        .map_err(storage_error)?;
+        for row in rows {
+            let version = decode_row(row)?;
+            if predicate(&version.record) {
+                return Ok(Some(version));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) async fn priority_holder(

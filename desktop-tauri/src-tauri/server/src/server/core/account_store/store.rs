@@ -177,7 +177,7 @@ impl AccountStore {
     }
 
     #[cfg(feature = "postgres-backend")]
-    pub(super) fn postgres(&self) -> Option<&crate::server::db::postgres::PostgresStore> {
+    pub(crate) fn postgres(&self) -> Option<&crate::server::db::postgres::PostgresStore> {
         self.inner.postgres.as_ref()
     }
 

@@ -7,6 +7,33 @@ fn config(value: Value) -> Map<String, Value> {
     value.as_object().expect("config fixture is an object").clone()
 }
 
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
+async fn branding_patch_persists_both_fields_during_concurrent_updates() -> Result<(), String> {
+    use base64::Engine;
+    use crate::server::core::branding;
+
+    let url = std::env::var("AGENT2API_TEST_POSTGRES_URL").expect("start the disposable fixture");
+    let store = PostgresStore::connect(&url).await?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png)
+        .expect("create synthetic PNG");
+    let logo = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner()));
+    let name_patch = branding::parse_patch(json!({"displayName": "PG fixture"}))?;
+    let logo_patch = branding::parse_patch(json!({"logo": logo}))?;
+    tokio::try_join!(
+        branding::postgres::save(&store, name_patch),
+        branding::postgres::save(&store, logo_patch),
+    )?;
+    let public = branding::postgres::load(&store).await?;
+    assert_eq!(public["displayName"], "PG fixture");
+    assert!(public["logoUrl"].is_string());
+    let (bytes, etag) = branding::postgres::logo(&store).await?.expect("persisted logo");
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(public["logoUrl"].as_str().unwrap().ends_with(etag.trim_matches('"')));
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
 fn model_caches_restore_and_keep_independent_catalog_entries() {
@@ -144,7 +171,15 @@ fn account_updates_preserve_encryption_order_and_revision() {
     crate::test_support::isolated_with_env(
         concat!(module_path!(), "::account_updates_preserve_encryption_order_and_revision"),
         &[(name, &url)],
-        || crate::test_support::runtime().block_on(check_account_updates(&url)).unwrap(),
+        || {
+            // The account fixture reorders the entire queue. Credit and usage
+            // tests seed their own accounts concurrently in the main fixture.
+            let mut account_url = url::Url::parse(&url).expect("parse PostgreSQL fixture URL");
+            account_url.set_path("/agent2api_account_fixture");
+            crate::test_support::runtime()
+                .block_on(check_account_updates(account_url.as_str()))
+                .unwrap();
+        },
     );
 }
 
@@ -388,5 +423,64 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
     assert!(accounts.load(wb_second).await?.is_none());
     assert!(accounts.load(imported.id()).await?.is_none());
     assert!(accounts.load(wb_intl).await?.is_some());
+
+    let qoder_user = "synthetic-qoder-user";
+    let legacy_id = "synthetic-qoder-legacy";
+    let legacy = StoredAccount::from_value(json!({
+        "id": legacy_id, "provider": "qoder", "mode": "global", "userId": qoder_user,
+        "name": "User label", "priority": 500, "enabled": false, "addedAt": 123,
+        "accessToken": "synthetic-legacy-token", "needsRelogin": true,
+        "unknown": {"keep": [3, 4]},
+    })).unwrap();
+    assert!(accounts.insert(&legacy).await?.is_some());
+    let legacy_position = accounts.raw_by_id(legacy_id).await?.unwrap().0;
+    let explicit_proxy = json!({"source": "direct"});
+    let public = json!({"name": "Plugin name", "uid": qoder_user});
+    let login = |identity, provider, mode, token, proxy| gateway.plugin_upsert_account_with_source_and_proxy(
+        identity, provider, "Re-login label",
+        &json!({"userId": qoder_user, "mode": mode, "accessToken": token}),
+        &public, false, "plugin", proxy,
+    );
+    let (account, proxy_saved) = login(
+        "intl-login", "qoder-intl", "global", "synthetic-intl-token", Some(&explicit_proxy),
+    )?;
+    assert_eq!(account["id"], legacy_id);
+    assert!(proxy_saved);
+    let (domestic, _) = login("cn-login", "qoder", "cn", "synthetic-cn-token", None)?;
+    assert_ne!(domestic["id"], legacy_id);
+    let (updated, proxy_saved) = login(
+        "intl-next-login", "qoder-intl", "global", "synthetic-intl-next-token", None,
+    )?;
+    assert_eq!(updated["id"], legacy_id);
+    assert!(!proxy_saved);
+    let saved = accounts.load(legacy_id).await?.unwrap().record.to_value();
+    assert_eq!(saved["provider"], "qoder-intl");
+    assert_eq!(saved["name"], "User label");
+    assert_eq!(saved["enabled"], false);
+    assert_eq!(saved["addedAt"], 123);
+    assert_eq!(saved["proxy"], explicit_proxy);
+    assert_eq!(saved["unknown"], json!({"keep": [3, 4]}));
+    assert_eq!(saved["pluginSecret"]["accessToken"], "synthetic-intl-next-token");
+    assert_eq!(saved["usageCredentialRevision"], 2);
+    assert!(saved.get("needsRelogin").is_none());
+    let (saved_position, ciphertext) = accounts.raw_by_id(legacy_id).await?.unwrap();
+    assert_eq!(saved_position, legacy_position);
+    assert!(ciphertext.starts_with("enc1:"));
+    assert!(!ciphertext.contains("synthetic-intl-next-token"));
+    assert_eq!(accounts.list_by_provider("qoder-intl").await?.len(), 1);
+    assert_eq!(accounts.list_by_provider("qoder").await?.len(), 1);
+
+    // Collision with another provider must leave the occupant intact.
+    let conflict_id = domestic["id"].as_str().expect("new Qoder account ID");
+    assert!(accounts.delete(conflict_id).await?);
+    let occupant = StoredAccount::from_value(json!({
+        "id": conflict_id, "provider": "synthetic-unrelated", "priority": 501,
+    })).unwrap();
+    assert!(accounts.insert(&occupant).await?.is_some());
+    assert!(login("cn-login", "qoder", "cn", "synthetic-cn-other", None).is_err());
+    assert_eq!(
+        accounts.load(conflict_id).await?.unwrap().record.provider(),
+        "synthetic-unrelated",
+    );
     Ok(())
 }

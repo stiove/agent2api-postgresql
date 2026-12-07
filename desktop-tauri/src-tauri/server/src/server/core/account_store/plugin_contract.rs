@@ -108,9 +108,7 @@ impl AccountStore {
         identity: &str,
         account: &StoredAccount,
     ) -> Result<(String, Option<StoredAccount>), String> {
-        if identity.trim().is_empty() || identity.len() > 512 || identity.contains('\0') {
-            return Err("插件必须提供非空且稳定的账号身份".into());
-        }
+        validate_identity(identity)?;
         let records = self
             .with_conn(guard, |conn| {
                 sql::queue_rows(conn)?
@@ -120,30 +118,38 @@ impl AccountStore {
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|error| error.message)?;
-        let mut matches = Vec::new();
-        for record in records.into_iter().flatten() {
-            if contract_matches(&record, provider, identity, account) {
-                matches.push(record);
-            }
-        }
-        if matches.len() > 1 {
-            return Err("多条旧账号匹配同一插件身份，未自动合并或覆盖".into());
-        }
-        if let Some(record) = matches.pop() {
-            return Ok((record.id().to_string(), Some(record)));
-        }
-        let id = contract_id(
-            provider,
-            identity,
-            account_identity::desktop(account.fields()),
-        );
-        if self
+        let (id, existing) = select_contract_account(provider, identity, account, records.into_iter().flatten())?;
+        if existing.is_none() && self
             .with_conn(guard, |conn| sql::load_by_id(conn, &id))
             .map_err(|error| error.message)?
             .is_some()
         {
             return Err("账号身份与已有主键冲突，未覆盖原账号".into());
         }
-        Ok((id, None))
+        Ok((id, existing))
     }
+}
+
+pub(super) fn validate_identity(identity: &str) -> Result<(), String> {
+    if identity.trim().is_empty() || identity.len() > 512 || identity.contains('\0') {
+        return Err("插件必须提供非空且稳定的账号身份".into());
+    }
+    Ok(())
+}
+
+pub(super) fn select_contract_account(
+    provider: &str,
+    identity: &str,
+    account: &StoredAccount,
+    records: impl Iterator<Item = StoredAccount>,
+) -> Result<(String, Option<StoredAccount>), String> {
+    let mut matches = records.filter(|record| contract_matches(record, provider, identity, account));
+    if let Some(record) = matches.next() {
+        if matches.next().is_some() {
+            return Err("多条旧账号匹配同一插件身份，未自动合并或覆盖".into());
+        }
+        return Ok((record.id().to_string(), Some(record)));
+    }
+    let id = contract_id(provider, identity, account_identity::desktop(account.fields()));
+    Ok((id, None))
 }

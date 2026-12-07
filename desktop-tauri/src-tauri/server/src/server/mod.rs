@@ -873,6 +873,11 @@ impl ServerState {
         self.db.as_ref()
     }
 
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn postgres(&self) -> Option<&db::postgres::PostgresStore> {
+        self.store.postgres()
+    }
+
     pub fn advertisements(&self) -> &core::advertisements::AdvertisementCache {
         &self.advertisements
     }

@@ -272,6 +272,163 @@ pub fn shared() -> Option<AccountStore> {
     SHARED.get().cloned()
 }
 
+#[cfg(feature = "postgres-backend")]
+#[derive(Clone, Copy)]
+enum ProviderIdentity {
+    Contract,
+    Qoder(crate::server::core::providers::qoder::endpoints::Region),
+    Legacy,
+}
+
+#[cfg(feature = "postgres-backend")]
+impl ProviderIdentity {
+    fn for_provider(provider: &str) -> Self {
+        if super::plugin_identity::native_identity(provider) {
+            Self::Contract
+        } else if let Some(region) = crate::server::core::providers::qoder::endpoints::Region::from_provider_id(provider) {
+            Self::Qoder(region)
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
+/// The ordinary normalized login write shared by SQLite and PostgreSQL.
+pub(crate) struct ProviderAccountUpsert<'a> {
+    identity: &'a str,
+    provider: &'a str,
+    name: &'a str,
+    secret: &'a Value,
+    public: &'a Value,
+    desktop: bool,
+    source: &'a str,
+    proxy: Option<&'a Value>,
+    #[cfg(feature = "postgres-backend")]
+    match_kind: ProviderIdentity,
+}
+
+impl ProviderAccountUpsert<'_> {
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn matching_providers(&self) -> Result<Vec<String>, String> {
+        match self.match_kind {
+            ProviderIdentity::Contract => super::plugin_contract::validate_identity(self.identity)?,
+            ProviderIdentity::Qoder(_) => {
+                use crate::server::core::providers::qoder::endpoints::Region;
+                return Ok(Region::ALL.into_iter().map(|region| region.provider_id().to_string()).collect());
+            }
+            ProviderIdentity::Legacy => {}
+        }
+        Ok(vec![self.provider.to_string()])
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn identity_hint(&self) -> Option<&str> {
+        (matches!(self.match_kind, ProviderIdentity::Legacy) && !self.identity.trim().is_empty())
+            .then_some(self.identity)
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn select(
+        &self,
+        records: Vec<StoredAccount>,
+        occupied: Result<Option<StoredAccount>, String>,
+    ) -> Result<(String, Option<StoredAccount>), String> {
+        let account = super::plugin_identity::incoming(
+            self.provider, self.identity, self.secret, self.public, self.desktop,
+        );
+        match self.match_kind {
+            ProviderIdentity::Contract => super::plugin_contract::select_contract_account(
+                self.provider, self.identity, &account, records.into_iter(),
+            ),
+            ProviderIdentity::Qoder(region) => Ok(super::qoder_accounts::select_qoder_account(
+                region, self.identity, self.secret, records.into_iter(),
+            )),
+            ProviderIdentity::Legacy => super::plugin_identity::select_legacy_account(
+                self.provider, self.identity, &account, records, || occupied,
+            ),
+        }
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn collision_error(&self) -> &'static str {
+        match self.match_kind {
+            ProviderIdentity::Contract => "账号身份与已有主键冲突，未覆盖原账号",
+            ProviderIdentity::Qoder(_) => "Qoder 账号 ID 已被其它账号占用，请先核对账号记录",
+            ProviderIdentity::Legacy => "账号 ID 已被其它账号占用，未覆盖原账号",
+        }
+    }
+
+    pub(crate) fn record(
+        &self,
+        id: &str,
+        current: Option<StoredAccount>,
+        priority: i64,
+    ) -> StoredAccount {
+        let Self { identity, provider, name, secret, public, desktop, source, proxy, .. } = *self;
+        let mut record = if let Some(mut record) = current {
+            let zcode_plan = (record.get("pluginIdentityContract").and_then(Value::as_u64) != Some(1)
+                && super::is_zcode_family(&record.provider())).then(|| record.zcode_plan());
+            record.set_provider(provider);
+            // 原插件调用保留历史来源；本体接管或首次缺来源时记当前执行来源。
+            if source == "builtin" || record.get("source").is_none() {
+                record.set("source", Value::String(source.to_string()));
+            }
+            record.set("desktop", Value::Bool(desktop));
+            // 旧账号可能只在 secret.proxy 中保存出口。未选新代理时保留该出口
+            // 到账号配置层，不把它混入替换后的 RAW secret。
+            if proxy.is_none() && record.get("proxy").is_none() {
+                if let Some(previous) = secret_of(&record).get("proxy").filter(|value| !value.is_null()).cloned() {
+                    let previous = normalize_account_proxy(&previous).ok().flatten().unwrap_or(previous);
+                    record.set_proxy(previous);
+                }
+            }
+            record.set(SECRET_KEY, secret.clone());
+            record.set(PUBLIC_KEY, public.clone());
+            super::plugin_identity::remember_identity(&mut record, provider, identity);
+            if let Some(plan) = zcode_plan.filter(|plan| !plan.trim().is_empty()) { record.set_zcode_plan(&plan); }
+            // 重新登录拿到新凭证后，同次清掉旧凭证的重登录标记与已失效的续期预约。
+            record.remove("needsRelogin");
+            record.remove("needsReloginReason");
+            clear_refresh_reservations(&mut record);
+            record
+        } else {
+            let mut record = super::plugin_identity::incoming(provider, identity, secret, public, desktop);
+            super::plugin_identity::remember_identity(&mut record, provider, identity);
+            record.set("id", Value::String(id.to_string()));
+            record.set("name", Value::String(name.to_string()));
+            record.set("source", Value::String(source.to_string()));
+            record.set("addedAt", Value::from(logging::now_ms()));
+            record.set_priority(priority);
+            record
+        };
+        // 身份 / 端点字段镜像到顶层（issue #380）：网关的计费、签到、余额
+        // 几条读路径只认顶层 `uid` / `edition`，缺了它们新建账号会报
+        // 「找不到该会话对应的账号记录」而对话却正常。新建与更新都要走，
+        // 否则「重新登录一次」不会把旧记录的缺字段补上。
+        super::plugin_identity::mirror_identity(&mut record, provider);
+        // RAW secret 原样保留；旧凭证镜像契约不变，代理配置只写账号顶层。
+        if let Some(proxy) = proxy { record.set_proxy(proxy.clone()); }
+        record.set("usageCredentialRevision", serde_json::json!(record.get("usageCredentialRevision").and_then(Value::as_u64).unwrap_or(0).saturating_add(1)));
+        record.set_updated_at(logging::now_ms());
+        record
+    }
+
+    pub(crate) fn validate_readback(
+        &self,
+        record: &StoredAccount,
+        saved: &StoredAccount,
+    ) -> Result<bool, String> {
+        if saved.get(SECRET_KEY) != record.get(SECRET_KEY)
+            || saved.get(PUBLIC_KEY) != record.get(PUBLIC_KEY)
+            || saved.get("proxy") != record.get("proxy")
+            || self.proxy.is_some_and(|config| saved.get("proxy") != Some(config))
+        {
+            return Err("账号凭证或代理回读不一致，本次保存已回滚".to_string());
+        }
+        Ok(self.proxy.is_some())
+    }
+}
+
 impl AccountStore {
     /// 维护操作的凭据账号按优先级排序，停用开关只用于转发选路。
     pub(crate) fn maintenance_accounts_for_provider(&self, provider: &str) -> Vec<Value> {
@@ -643,9 +800,28 @@ impl AccountStore {
         if !matches!(source, "plugin" | "builtin") {
             return Err("标准账号来源必须是 plugin 或 builtin".to_string());
         }
+        let write = ProviderAccountUpsert {
+            identity: id,
+            provider,
+            name,
+            secret,
+            public,
+            desktop,
+            source,
+            proxy,
+            #[cfg(feature = "postgres-backend")]
+            match_kind: ProviderIdentity::for_provider(provider),
+        };
+        let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let (saved, proxy_saved) = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().upsert_provider(write).await
+            })?;
+            return Ok((self.public_account(&saved), proxy_saved));
+        }
         let account = super::plugin_identity::incoming(provider, id, secret, public, desktop);
         let identity = id;
-        let guard = self.guard();
         let (id, existing) = self.plugin_account_for_upsert(&guard, provider, identity, &account)?;
         let (saved, proxy_saved) = self.with_conn_mut(&guard, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -658,54 +834,15 @@ impl AccountStore {
                 return Ok(Err("账号身份或存在状态已变化，未覆盖原账号，请重新添加".to_string()));
             }
             let is_new = current.is_none();
-            let mut record = if let Some(mut record) = current {
-                let zcode_plan = (record.get("pluginIdentityContract").and_then(Value::as_u64) != Some(1)
-                    && super::is_zcode_family(&record.provider())).then(|| record.zcode_plan());
-                record.set_provider(provider);
-                // 原插件调用保留历史来源；本体接管或首次缺来源时记当前执行来源。
-                if source == "builtin" || record.get("source").is_none() {
-                    record.set("source", Value::String(source.to_string()));
-                }
-                record.set("desktop", Value::Bool(desktop));
-                // 旧账号可能只在 secret.proxy 中保存出口。未选新代理时保留该出口
-                // 到账号配置层，不把它混入替换后的 RAW secret。
-                if proxy.is_none() && record.get("proxy").is_none() {
-                    if let Some(previous) = secret_of(&record).get("proxy").filter(|value| !value.is_null()).cloned() {
-                        let previous = normalize_account_proxy(&previous).ok().flatten().unwrap_or(previous);
-                        record.set_proxy(previous);
-                    }
-                }
-                record.set(SECRET_KEY, secret.clone());
-                record.set(PUBLIC_KEY, public.clone());
-                super::plugin_identity::remember_identity(&mut record, provider, identity);
-                if let Some(plan) = zcode_plan.filter(|plan| !plan.trim().is_empty()) { record.set_zcode_plan(&plan); }
-                // 重新登录拿到新凭证后，同次清掉旧凭证的重登录标记与已失效的续期预约。
-                record.remove("needsRelogin");
-                record.remove("needsReloginReason");
-                clear_refresh_reservations(&mut record);
-                record
+            let priority = if let Some(current) = current.as_ref() {
+                current.priority()
             } else {
-                let mut record = account;
-                super::plugin_identity::remember_identity(&mut record, provider, identity);
-                record.set("id", Value::String(id.clone()));
-                record.set("name", Value::String(name.to_string()));
-                record.set("source", Value::String(source.to_string()));
-                record.set("addedAt", Value::from(logging::now_ms()));
                 let used = crate::server::core::account_store::sql::priorities_all(&tx)?;
                 let priority = super::priority::next_free_priority(&used);
                 if used.contains(&priority) { return Err(rusqlite::Error::InvalidQuery); }
-                record.set_priority(priority);
-                record
+                priority
             };
-            // 身份 / 端点字段镜像到顶层（issue #380）：网关的计费、签到、余额
-            // 几条读路径只认顶层 `uid` / `edition`，缺了它们新建账号会报
-            // 「找不到该会话对应的账号记录」而对话却正常。新建与更新都要走，
-            // 否则「重新登录一次」不会把旧记录的缺字段补上。
-            super::plugin_identity::mirror_identity(&mut record, provider);
-            // RAW secret 原样保留；旧凭证镜像契约不变，代理配置只写账号顶层。
-            if let Some(proxy) = proxy { record.set_proxy(proxy.clone()); }
-            record.set("usageCredentialRevision", serde_json::json!(record.get("usageCredentialRevision").and_then(Value::as_u64).unwrap_or(0).saturating_add(1)));
-            record.set_updated_at(logging::now_ms());
+            let record = write.record(&id, current, priority);
             if is_new {
                 crate::server::core::account_store::sql::put(&tx, &record)?;
             } else {
@@ -714,14 +851,12 @@ impl AccountStore {
             let Some(saved) = crate::server::core::account_store::sql::load_by_id(&tx, &id)? else {
                 return Ok(Err("保存账号后未能回读，账号与代理均未提交".to_string()));
             };
-            if saved.get(SECRET_KEY) != record.get(SECRET_KEY) || saved.get(PUBLIC_KEY) != record.get(PUBLIC_KEY)
-                || saved.get("proxy") != record.get("proxy")
-                || proxy.is_some_and(|config| saved.get("proxy") != Some(config))
-            {
-                return Ok(Err("账号凭证或代理回读不一致，本次保存已回滚".to_string()));
-            }
+            let proxy_saved = match write.validate_readback(&record, &saved) {
+                Ok(proxy_saved) => proxy_saved,
+                Err(error) => return Ok(Err(error)),
+            };
             tx.commit()?;
-            Ok(Ok((saved, proxy.is_some())))
+            Ok(Ok((saved, proxy_saved)))
         }).map_err(|error| format!("保存账号与代理失败（请确认优先级号段未满且账号库可用）: {}", error.message))??;
         Ok((self.public_account(&saved), proxy_saved))
     }

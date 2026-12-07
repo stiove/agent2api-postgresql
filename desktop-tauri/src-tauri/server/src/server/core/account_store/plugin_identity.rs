@@ -113,7 +113,7 @@ fn has_text_value(record: &StoredAccount, key: &str) -> bool {
 
 const IDENTITY_KEY: &str = "pluginIdentity";
 
-fn native_identity(provider: &str) -> bool {
+pub(super) fn native_identity(provider: &str) -> bool {
     crate::server::core::plugin_host::wasm::has_capability(provider, "accounts.identity.v1")
 }
 
@@ -199,43 +199,60 @@ impl AccountStore {
             ids.into_iter().map(|id| sql::load_by_id(conn, &id))
                 .collect::<rusqlite::Result<Vec<_>>>()
         }).map_err(|error| error.message)?;
-        let mut records: Vec<StoredAccount> = records.into_iter().flatten().collect();
-        records.sort_by_key(|record| (record.added_at(), record.order_key(), record.id().to_string()));
+        let (id, existing) = select_legacy_account(
+            provider,
+            identity,
+            account,
+            records.into_iter().flatten().collect(),
+            || self.with_conn(guard, |conn| sql::load_by_id(conn, identity)).map_err(|error| error.message),
+        )?;
 
-        let desktop_id = known_desktop_id(provider, identity, account.fields());
-        if let Some(id) = desktop_id.as_deref() {
-            if let Some(record) = records.iter().find(|record| record.id() == id) {
-                if !account_identity::desktop(record.fields()) {
-                    return Err("桌面端账号 ID 已被普通账号占用，未覆盖原账号".to_string());
-                }
-                return Ok((id.to_string(), Some(record.clone())));
-            }
-        }
-        let occupied = if identity.trim().is_empty() {
-            None
-        } else {
-            self.with_conn(guard, |conn| sql::load_by_id(conn, identity)).map_err(|error| error.message)?
-        };
-        // 同 ID 仍要核对身份；插件 ID 不带域或地区时不能覆盖已存在的另一条账号。
-        if let Some(record) = occupied.as_ref().filter(|record| record.provider() == provider) {
-            if account_identity::conflicts(provider, record.fields(), account.fields()) {
-                return Err("插件账号 ID 与已有账号的业务身份冲突，未覆盖原账号".to_string());
-            }
-        }
-        let existing = records.into_iter().find(|record| {
-            account_identity::same(provider, record.fields(), account.fields())
-                || same_plugin_identity(record, provider, identity, account.fields())
-        });
-        if let Some(record) = existing {
-            return Ok((record.id().to_string(), Some(record)));
-        }
-        let id = match desktop_id {
-            Some(id) => id,
-            None => new_id(provider, identity, account.fields())?,
-        };
-        if self.with_conn(guard, |conn| sql::load_by_id(conn, &id)).map_err(|error| error.message)?.is_some() {
+        if existing.is_none() && self.with_conn(guard, |conn| sql::load_by_id(conn, &id)).map_err(|error| error.message)?.is_some() {
             return Err("账号 ID 已被其它账号占用，未覆盖原账号".to_string());
         }
-        Ok((id, None))
+        Ok((id, existing))
     }
+}
+
+pub(super) fn select_legacy_account(
+    provider: &str,
+    identity: &str,
+    account: &StoredAccount,
+    mut records: Vec<StoredAccount>,
+    occupied: impl FnOnce() -> Result<Option<StoredAccount>, String>,
+) -> Result<(String, Option<StoredAccount>), String> {
+    records.sort_by_key(|record| (record.added_at(), record.order_key(), record.id().to_string()));
+
+    let desktop_id = known_desktop_id(provider, identity, account.fields());
+    if let Some(id) = desktop_id.as_deref() {
+        if let Some(record) = records.iter().find(|record| record.id() == id) {
+            if !account_identity::desktop(record.fields()) {
+                return Err("桌面端账号 ID 已被普通账号占用，未覆盖原账号".to_string());
+            }
+            return Ok((id.to_string(), Some(record.clone())));
+        }
+    }
+    let occupied = if identity.trim().is_empty() {
+        None
+    } else {
+        occupied()?
+    };
+    // 同 ID 仍要核对身份；插件 ID 不带域或地区时不能覆盖已存在的另一条账号。
+    if let Some(record) = occupied.as_ref().filter(|record| record.provider() == provider) {
+        if account_identity::conflicts(provider, record.fields(), account.fields()) {
+            return Err("插件账号 ID 与已有账号的业务身份冲突，未覆盖原账号".to_string());
+        }
+    }
+    let existing = records.into_iter().find(|record| {
+        account_identity::same(provider, record.fields(), account.fields())
+            || same_plugin_identity(record, provider, identity, account.fields())
+    });
+    if let Some(record) = existing {
+        return Ok((record.id().to_string(), Some(record)));
+    }
+    let id = match desktop_id {
+        Some(id) => id,
+        None => new_id(provider, identity, account.fields())?,
+    };
+    Ok((id, None))
 }

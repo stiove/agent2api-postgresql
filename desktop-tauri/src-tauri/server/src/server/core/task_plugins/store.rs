@@ -14,21 +14,62 @@ use super::types::{
 use crate::server::core::plugin_host::PackInstallSource;
 use crate::server::core::crypto::{self, SecretScope};
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
+#[cfg(feature = "postgres-backend")]
+pub(crate) use crate::server::db::postgres::{JobClaim, RunTrigger};
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::RunCompletion;
 use crate::server::logging;
 
-const MAX_RUNS_PER_JOB: i64 = 50;
+pub(crate) const MAX_RUNS_PER_JOB: i64 = 50;
 const MAX_OUTPUT_CHARS: usize = 100_000;
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum Storage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORAGE: OnceLock<Storage> = OnceLock::new();
 
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = STORAGE.set(Storage::Sqlite(db));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: PostgresStore) -> Result<(), String> {
+    STORAGE
+        .set(Storage::Postgres(store))
+        .map_err(|_| "定时任务存储已初始化".to_string())
+}
+
+#[cfg(feature = "postgres-backend")]
+fn postgres() -> Option<&'static PostgresStore> {
+    match STORAGE.get()? {
+        Storage::Sqlite(_) => None,
+        Storage::Postgres(store) => Some(store),
+    }
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn uses_postgres() -> bool {
+    postgres().is_some()
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn claim_job(id: &str, trigger: RunTrigger<'_>, now: i64) -> Result<Option<JobClaim>, String> {
+    let Some(store) = postgres() else {
+        return Err("定时任务 PostgreSQL 数据库尚未初始化".to_string());
+    };
+    run_blocking(|| async { store.task_plugins().claim_job(id, trigger, now).await })
 }
 
 fn database() -> Result<&'static Db, String> {
-    DB.get()
-        .and_then(Option::as_ref)
-        .ok_or_else(|| "定时任务数据库尚未初始化".to_string())
+    match STORAGE.get() {
+        Some(Storage::Sqlite(Some(db))) => Ok(db),
+        _ => Err("定时任务数据库尚未初始化".to_string()),
+    }
 }
 
 fn encrypt_map<T: serde::Serialize>(map: &T) -> Result<String, String> {
@@ -39,7 +80,7 @@ fn encrypt_map<T: serde::Serialize>(map: &T) -> Result<String, String> {
     crypto::seal(&json, SecretScope::TaskPlugins)
 }
 
-fn decrypt_map<T: serde::de::DeserializeOwned + Default>(raw: &str) -> Result<T, String> {
+pub(crate) fn decrypt_map<T: serde::de::DeserializeOwned + Default>(raw: &str) -> Result<T, String> {
     if raw.trim().is_empty() {
         return Ok(T::default());
     }
@@ -85,6 +126,10 @@ fn plugin_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskPlugin> {
 }
 
 pub fn list_plugins() -> Result<Vec<TaskPlugin>, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().list_plugins().await });
+    }
     let db = database()?;
     db.with(|conn| {
         let mut stmt = conn
@@ -110,6 +155,10 @@ pub fn list_plugins() -> Result<Vec<TaskPlugin>, String> {
 }
 
 pub fn get_plugin(id: &str) -> Result<Option<TaskPlugin>, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().get_plugin(id).await });
+    }
     let db = database()?;
     db.with(|conn| {
         conn.query_row(
@@ -130,6 +179,15 @@ pub fn get_plugin(id: &str) -> Result<Option<TaskPlugin>, String> {
 pub fn upsert_plugin(plugin: TaskPlugin, preserve_permissions: bool) -> Result<TaskPlugin, String> {
     let mut plugin = validate_and_normalize_plugin(plugin)?;
     let now = logging::now_ms();
+    if plugin.source_info.is_none() {
+        plugin.source_info = Some(plugin.effective_source());
+    }
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        plugin.created_at = now;
+        plugin.updated_at = now;
+        return run_blocking(|| async { store.task_plugins().upsert_plugin(&plugin, preserve_permissions).await });
+    }
     let existing = get_plugin(&plugin.id)?;
     if let Some(prev) = existing {
         plugin.created_at = prev.created_at;
@@ -141,13 +199,6 @@ pub fn upsert_plugin(plugin: TaskPlugin, preserve_permissions: bool) -> Result<T
         plugin.created_at = now;
     }
     plugin.updated_at = now;
-    if plugin.source_info.is_none() {
-        plugin.source_info = Some(if plugin.signed || plugin.source == "official" {
-            PackInstallSource::Official
-        } else {
-            PackInstallSource::Local
-        });
-    }
 
     let domains_json = serde_json::to_string(&plugin.domains).unwrap_or_else(|_| "[]".into());
     let fields_json = serde_json::to_string(&plugin.fields).unwrap_or_else(|_| "[]".into());
@@ -214,6 +265,12 @@ pub fn patch_plugin(
     enabled: Option<bool>,
     notify_allowed: Option<bool>,
 ) -> Result<TaskPlugin, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async {
+            store.task_plugins().patch_plugin(id, enabled, notify_allowed, logging::now_ms()).await
+        });
+    }
     let mut plugin = get_plugin(id)?.ok_or_else(|| "定时任务插件不存在".to_string())?;
     if let Some(value) = enabled {
         plugin.enabled = value;
@@ -225,6 +282,12 @@ pub fn patch_plugin(
 }
 
 pub fn delete_plugin(id: &str) -> Result<(), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().delete_plugin(id).await })?
+            .then_some(())
+            .ok_or_else(|| "定时任务插件不存在".to_string());
+    }
     let db = database()?;
     let affected = db
         .with(|conn| {
@@ -285,6 +348,10 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
 }
 
 pub fn list_jobs() -> Result<Vec<TaskJobView>, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().list_jobs().await });
+    }
     let db = database()?;
     db.with(|conn| {
         let mut stmt = conn
@@ -309,6 +376,10 @@ pub fn list_jobs() -> Result<Vec<TaskJobView>, String> {
 }
 
 pub fn get_job_record(id: &str) -> Result<Option<JobRecord>, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().get_job(id).await });
+    }
     let db = database()?;
     db.with(|conn| {
         conn.query_row(
@@ -345,6 +416,25 @@ pub struct JobUpsertInput {
     pub enabled: bool,
     pub values: BTreeMap<String, Value>,
     pub clear_secrets: Vec<String>,
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) struct JobWrite<'a> {
+    pub id: &'a str,
+    pub plugin_id: &'a str,
+    pub name: &'a str,
+    pub cron_expression: &'a str,
+    pub timezone: &'a str,
+    pub timeout_seconds: i64,
+    pub proxy_id: &'a str,
+    pub enabled: bool,
+    pub values_json: &'a str,
+    pub secrets_enc: &'a str,
+    pub storage_enc: &'a str,
+    pub status_summary_json: &'a str,
+    pub next_run_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 pub fn save_job(input: JobUpsertInput) -> Result<TaskJobView, String> {
@@ -421,6 +511,27 @@ pub fn save_job(input: JobUpsertInput) -> Result<TaskJobView, String> {
         None
     };
     let created_at = existing.as_ref().map(|rec| rec.view.created_at).unwrap_or(now);
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        let job = JobWrite {
+            id: &job_id,
+            plugin_id: &plugin.id,
+            name: &name,
+            cron_expression: &cron,
+            timezone: &timezone,
+            timeout_seconds: input.timeout_seconds,
+            proxy_id: &proxy_id,
+            enabled: input.enabled,
+            values_json: &values_json,
+            secrets_enc: &secrets_enc,
+            storage_enc: &storage_enc,
+            status_summary_json: &status_summary_json,
+            next_run_at: next_run,
+            created_at,
+            updated_at: now,
+        };
+        return run_blocking(|| async { store.task_plugins().write_job(&job).await });
+    }
 
     let db = database()?;
     db.with(|conn| {
@@ -488,6 +599,12 @@ pub fn patch_job_inline(
     } else {
         None
     };
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async {
+            store.task_plugins().patch_job(id, next_enabled, &next_proxy, next_run, now).await
+        });
+    }
     let db = database()?;
     db.with(|conn| {
         conn.execute(
@@ -503,6 +620,12 @@ pub fn patch_job_inline(
 }
 
 pub fn delete_job(id: &str) -> Result<(), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().delete_job(id).await })?
+            .then_some(())
+            .ok_or_else(|| "定时任务不存在".to_string());
+    }
     let db = database()?;
     let affected = db
         .with(|conn| {
@@ -523,6 +646,27 @@ pub fn duplicate_job(id: &str) -> Result<TaskJobView, String> {
     let now = logging::now_ms();
     let job_id = format!("job-{now}-{}", rand_suffix());
     let values_json = serde_json::to_string(&rec.view.values).unwrap_or_else(|_| "{}".into());
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        let job = JobWrite {
+            id: &job_id,
+            plugin_id: &rec.view.plugin_id,
+            name: &name,
+            cron_expression: &rec.view.cron_expression,
+            timezone: &rec.view.timezone,
+            timeout_seconds: rec.view.timeout_seconds,
+            proxy_id: &rec.view.proxy_id,
+            enabled: false,
+            values_json: &values_json,
+            secrets_enc: "",
+            storage_enc: "",
+            status_summary_json: "{}",
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        return run_blocking(|| async { store.task_plugins().write_job(&job).await });
+    }
 
     let db = database()?;
     db.with(|conn| {
@@ -555,6 +699,10 @@ pub fn duplicate_job(id: &str) -> Result<TaskJobView, String> {
 }
 
 pub fn clear_runs(job_id: &str) -> Result<(), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().clear_runs(job_id).await });
+    }
     if get_job_record(job_id)?.is_none() {
         return Err("定时任务不存在".to_string());
     }
@@ -614,6 +762,21 @@ pub fn mark_run_finished(
         Some(map) => Some(encrypt_map(map)?),
         None => None,
     };
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        let result = RunCompletion {
+            job_id,
+            run_id,
+            status,
+            now,
+            duration_ms,
+            output: &truncated_output,
+            error: truncated_error.as_deref(),
+            status_patch,
+            storage_enc: storage_enc.as_deref(),
+        };
+        return run_blocking(|| async { store.task_plugins().finish_run(&result).await });
+    }
 
     let existing = get_job_record(job_id)?;
     let merged_summary_json = if let Some(patch) = status_patch {
@@ -677,6 +840,10 @@ pub fn mark_run_finished(
 
 pub fn list_runs(job_id: &str, limit: i64) -> Result<Vec<TaskJobRun>, String> {
     let limit = limit.clamp(1, 100);
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().list_runs(job_id, limit).await });
+    }
     let db = database()?;
     db.with(|conn| {
         let mut stmt = conn
@@ -714,6 +881,10 @@ pub fn list_runs(job_id: &str, limit: i64) -> Result<Vec<TaskJobRun>, String> {
 }
 
 pub fn list_due_jobs(now_ms: i64) -> Result<Vec<TaskJobView>, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().list_due_jobs(now_ms).await });
+    }
     let db = database()?;
     db.with(|conn| {
         let mut stmt = conn
@@ -754,9 +925,13 @@ pub fn update_next_run(job_id: &str, next_run: Option<i64>) -> Result<(), String
     Ok(())
 }
 
-pub fn recover_on_startup() {
-    let Ok(db) = database() else { return };
+pub fn recover_on_startup() -> Result<(), String> {
     let now = logging::now_ms();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        return run_blocking(|| async { store.task_plugins().recover(now).await });
+    }
+    let Ok(db) = database() else { return Ok(()) };
     let _ = db.with(|conn| {
         let _ = conn.execute(
             "UPDATE task_job_runs
@@ -782,6 +957,7 @@ pub fn recover_on_startup() {
             }
         }
     }
+    Ok(())
 }
 
 fn rand_suffix() -> String {

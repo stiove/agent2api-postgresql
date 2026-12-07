@@ -43,6 +43,33 @@ use crate::server::ServerState;
 /// 库不可用时 `available` 为 false，界面不把降级的 0 当作真实读数。
 pub async fn get_storage(State(state): State<ServerState>) -> Response {
     let config_dir = config::config_dir();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = state.postgres() {
+        let metrics = crate::server::db::postgres::run_blocking(|| async {
+            let counts = store.storage_counts().await?;
+            let bytes = store.request_stats().storage_bytes().await?;
+            Ok::<_, String>((counts, bytes))
+        });
+        let available = metrics.is_ok();
+        let ([accounts, logs, requests, daily_days, downstream_raw, upstream_raw], bytes) =
+            metrics.unwrap_or_default();
+        return ok_json(json!({
+            "configDir": config_dir.to_string_lossy(),
+            "database": {
+                "backend": "postgresql",
+                "file": "PostgreSQL",
+                "bytes": bytes,
+                "available": available,
+                "accounts": accounts,
+                "logs": logs,
+                "requests": requests,
+                "dailyDays": daily_days,
+                "debug": upstream_raw,
+                "downstreamRaw": downstream_raw,
+                "upstreamRaw": upstream_raw,
+            },
+        }));
+    }
     // 库路径的事实来源是 `Db::file()`（打开失败时用约定路径兜底：排障时
     // 「该去哪找库」这个答案与库有没有打开无关，与 `AccountStore::file()`
     // 的处置一致）。
@@ -78,6 +105,7 @@ pub async fn get_storage(State(state): State<ServerState>) -> Response {
     ok_json(json!({
         "configDir": config_dir.to_string_lossy(),
         "database": {
+            "backend": "sqlite",
             "file": db_file.to_string_lossy(),
             "bytes": if available { request_stats.db_bytes() } else { 0 },
             // 条数只在库可用时才可信（不可用时各 store 都回落 0，与「真的没有

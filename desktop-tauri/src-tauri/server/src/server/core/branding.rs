@@ -32,9 +32,13 @@ fn read(conn: &Connection) -> Result<StoredBranding, String> {
         .query_row("SELECT value FROM kv WHERE key=?1", [KEY], |row| row.get(0))
         .optional()
         .map_err(|_| "读取品牌设置失败".to_string())?;
+    decode_stored(text.as_deref())
+}
+
+fn decode_stored(text: Option<&str>) -> Result<StoredBranding, String> {
     match text {
         Some(text) => {
-            serde_json::from_str(&text).map_err(|_| "品牌设置格式异常，请重新保存".into())
+            serde_json::from_str(text).map_err(|_| "品牌设置格式异常，请重新保存".into())
         }
         None => Ok(StoredBranding::default()),
     }
@@ -61,7 +65,10 @@ pub fn load(db: &Db) -> Result<Value, String> {
 }
 
 pub fn logo(db: &Db) -> Result<Option<(Vec<u8>, String)>, String> {
-    let branding = db.with(read).ok_or("数据库不可用")??;
+    logo_bytes(db.with(read).ok_or("数据库不可用")??)
+}
+
+fn logo_bytes(branding: StoredBranding) -> Result<Option<(Vec<u8>, String)>, String> {
     let Some(png) = branding.logo_png else {
         return Ok(None);
     };
@@ -156,12 +163,51 @@ pub fn save(db: &Db, patch: BrandingPatch) -> Result<Value, String> {
     db.with_mut(|conn| {
         let transaction = conn.transaction().map_err(|_| "保存品牌设置失败")?;
         let mut branding = read(&transaction)?;
-        if let Some(name) = patch.name { branding.display_name = name; }
-        if let Some(logo) = patch.logo { branding.logo_png = logo; }
+        patch.apply(&mut branding);
         let text = serde_json::to_string(&branding).map_err(|_| "品牌设置编码失败")?;
         transaction.execute("INSERT INTO kv (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![KEY, text])
             .map_err(|_| "保存品牌设置失败")?;
         transaction.commit().map_err(|_| "保存品牌设置失败")?;
         Ok(public(&branding))
     }).ok_or_else(|| "数据库不可用".to_string())?
+}
+
+impl BrandingPatch {
+    fn apply(&self, branding: &mut StoredBranding) {
+        if let Some(name) = &self.name {
+            branding.display_name.clone_from(name);
+        }
+        if let Some(logo) = &self.logo {
+            branding.logo_png.clone_from(logo);
+        }
+    }
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) mod postgres {
+    use super::*;
+    use crate::server::db::postgres::PostgresStore;
+
+    pub(crate) async fn load(db: &PostgresStore) -> Result<Value, String> {
+        let stored = db.reserved_value(KEY).await?;
+        Ok(public(&decode_stored(stored.as_deref())?))
+    }
+
+    pub(crate) async fn logo(db: &PostgresStore) -> Result<Option<(Vec<u8>, String)>, String> {
+        let stored = db.reserved_value(KEY).await?;
+        logo_bytes(decode_stored(stored.as_deref())?)
+    }
+
+    pub(crate) async fn save(db: &PostgresStore, patch: BrandingPatch) -> Result<Value, String> {
+        for _ in 0..8 {
+            let stored = db.reserved_value(KEY).await?;
+            let mut branding = decode_stored(stored.as_deref())?;
+            patch.apply(&mut branding);
+            let text = serde_json::to_string(&branding).map_err(|_| "品牌设置编码失败")?;
+            if db.compare_reserved_value(KEY, stored.as_deref(), &text).await? {
+                return Ok(public(&branding));
+            }
+        }
+        Err("品牌设置已变更，请刷新后重试".to_string())
+    }
 }

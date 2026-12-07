@@ -6,7 +6,7 @@ Run from the repository root with Python 3 and Docker Compose v2:
 python tests/postgres/with_postgres.py
 ```
 
-The fixture starts PostgreSQL 18 in a uniquely named Compose project on an automatically assigned loopback port. The smoke check verifies a non-superuser application role, password authentication over TCP, and a transaction rollback. The initialization script installs only the disposable test role. The project and its volume are removed after the run.
+The fixture starts PostgreSQL 18 in a uniquely named Compose project on an automatically assigned loopback port. The smoke check verifies a non-superuser application role, password authentication over TCP, and a transaction rollback. The account integration test uses a separate database owned by the same disposable role so it can verify whole-queue operations while other tests write their own account rows. The project and its volume are removed after the run.
 
 To run a host integration test against the fixture, pass its command after `--`. The harness supplies a synthetic connection URL in `AGENT2API_TEST_POSTGRES_URL` to that command and returns the command's exit status. For example, to check that the handoff is available:
 
