@@ -95,12 +95,20 @@ async fn verify_repository_config(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
-async fn account_updates_preserve_encryption_order_and_revision() -> Result<(), String> {
-    let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
-        .expect("start the disposable PostgreSQL fixture");
-    let store = super::run_blocking(|| PostgresStore::connect(&url))?;
+fn account_updates_preserve_encryption_order_and_revision() {
+    let name = "AGENT2API_TEST_POSTGRES_URL";
+    let url = std::env::var(name).expect("start the disposable PostgreSQL fixture");
+    crate::test_support::isolated_with_env(
+        concat!(module_path!(), "::account_updates_preserve_encryption_order_and_revision"),
+        &[(name, &url)],
+        || crate::test_support::runtime().block_on(check_account_updates(&url)).unwrap(),
+    );
+}
+
+async fn check_account_updates(url: &str) -> Result<(), String> {
+    let store = PostgresStore::connect(url).await?;
     let accounts = store.accounts();
     let provider = "postgreSQL-test-provider";
     let original = json!({
@@ -156,7 +164,7 @@ async fn account_updates_preserve_encryption_order_and_revision() -> Result<(), 
 
     // Keep the synchronous adapter's pool on the storage runtime. SQLx can
     // open additional sockets on the caller's runtime when a pool is reused.
-    let runtime_store = super::run_blocking(|| PostgresStore::connect(&url))?;
+    let runtime_store = super::run_blocking(|| PostgresStore::connect(url))?;
     let (rows, _) = super::run_blocking(|| async { runtime_store.accounts().raw_snapshot().await })?;
     assert_eq!(rows.len(), 2);
     let gateway = crate::server::core::account_store::AccountStore::with_postgres(runtime_store);
@@ -173,5 +181,50 @@ async fn account_updates_preserve_encryption_order_and_revision() -> Result<(), 
     assert_eq!(ids, [second.id(), first.id()]);
     assert!(!gateway.route_account(first.id()).expect("gateway routing account").to_string().contains("fixture-secret"));
     assert_eq!(gateway.with_lock(|guard| gateway.load_locked(guard)).accounts.len(), 2);
+    let collision = gateway.update_account(first.id(), &json!({"priority": second.priority()}))
+        .expect_err("existing priority is reserved");
+    assert_eq!(collision.status_code, 409);
+    gateway.update_account(first.id(), &json!({"name": "Changed through gateway"}))
+        .map_err(|error| error.to_string())?;
+    let saved = accounts.load(first.id()).await?.expect("gateway edit persisted");
+    assert_eq!(saved.record.name(), "Changed through gateway");
+    assert_eq!(saved.record.to_value()["unknown"], json!({"keep": [1, 2, 3]}));
+    gateway.remove_account(first.id()).map_err(|error| error.to_string())?;
+    assert!(accounts.load(first.id()).await?.is_none());
+
+    let epoch = "a".repeat(64);
+    let born = "b".repeat(64);
+    let marker = json!({"schema": 1, "dbEpoch": epoch, "born": born, "revision": 7});
+    let imported = StoredAccount::from_value(json!({
+        "id": "imported-monkeycode", "provider": "monkeycode", "priority": 50,
+        "accessToken": "synthetic-old-token", "_hostCredentialVersion": marker,
+    })).unwrap();
+    let row = crate::server::core::account_store::sql::EncodedAccountRow::from_record(&imported)?;
+    sqlx::query("INSERT INTO agent2api.kv (key,value) VALUES ('accountCredentialEpoch',$1)")
+        .bind(&epoch)
+        .execute(&store.pool)
+        .await
+        .map_err(|_| "seed fixture account epoch")?;
+    // Import writes the exact encrypted row, including its last committed version.
+    let imported_revision: i64 = sqlx::query_scalar(
+        "INSERT INTO agent2api.accounts (id, provider, priority, data)
+         VALUES ($1,$2,$3,$4) RETURNING revision",
+    )
+    .bind(row.id).bind(row.provider).bind(row.priority).bind(row.data)
+    .fetch_one(&store.pool).await.map_err(|_| "seed fixture account")?;
+    gateway.update_account(imported.id(), &json!({"name": "Preserve version"}))
+        .map_err(|error| error.to_string())?;
+    let current = accounts.load(imported.id()).await?.expect("imported account");
+    assert_eq!(current.record.to_value()["_hostCredentialVersion"], marker);
+    assert_ne!(current.revision, imported_revision);
+    let mut replacement = current.record;
+    replacement.set("accessToken", json!("synthetic-new-token"));
+    replacement.set("_hostCredentialVersion", json!({"schema": 1, "revision": 999}));
+    assert!(accounts.update_if_current(&replacement, current.revision).await?.is_some());
+    let current = accounts.load(imported.id()).await?.expect("updated credential");
+    let version = current.record.to_value()["_hostCredentialVersion"].clone();
+    assert_eq!(version["revision"], 8);
+    assert_eq!(version["born"], born);
+    assert_eq!(version["dbEpoch"], epoch);
     Ok(())
 }

@@ -80,6 +80,13 @@ mod task_read;
 pub(crate) use task_read::{load_task_final, TaskReadError};
 
 use credential_version::ordinary::{self as credential_writes, WriteKind};
+#[cfg(feature = "postgres-backend")]
+pub(crate) use credential_version::ordinary::prepare_postgres_write;
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn maintains_credential_version(provider: &str) -> bool {
+    credential_version::maintained_provider(provider)
+}
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::server::core::account_store::priority::{grouped_queue_order, QueueEntry};

@@ -484,7 +484,7 @@ impl AccountStore {
             .unwrap_or_else(|| id.to_string());
         // 单行删除，`false` 表示本来就没有这一行 → 404（与旧实现数数组长度的
         // 判据等价：删之前找不到这个 id）
-        let removed = self.with_conn(&_guard, |conn| sql::delete(conn, id))?;
+        let removed = self.remove_stored_account(&_guard, id)?;
         if !removed {
             return Err(AccountStoreError::not_found("账号不存在"));
         }
@@ -499,6 +499,21 @@ impl AccountStore {
         drop(_guard);
         self.invalidate_catpaw_sessions(id, &provider);
         Ok(())
+    }
+
+    fn remove_stored_account(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        id: &str,
+    ) -> Result<bool, AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().delete(id).await
+            })
+            .map_err(|error| AccountStoreError::new(error, 500));
+        }
+        self.with_conn(guard, |conn| sql::delete(conn, id))
     }
 
     /// 把账号移到全局队列第一位，其余账号的相对顺序保持不变。
@@ -668,13 +683,11 @@ impl AccountStore {
         let _guard = self.guard();
         // 只读目标那一行：apply_patch 只改这一条，优先级冲突另走一次投影列查询
         // （旧实现为此要把全部账号读进内存再 find 一遍）
-        let mut record = self
-            .record_by_id(&_guard, id)
-            .ok_or_else(|| AccountStoreError::not_found("账号不存在"))?;
+        let (mut record, revision) = self.load_for_edit(&_guard, id)?;
         let provider = record.provider();
         let was_enabled = record.enabled();
         let changes = Self::apply_patch(&mut record, &patch, |next| {
-            self.with_conn(&_guard, |conn| sql::priority_holder(conn, next, id))
+            self.account_priority_holder(&_guard, next, id)
         })?;
         let account = self.public_account(&record);
         if changes.is_empty() {
@@ -685,7 +698,7 @@ impl AccountStore {
         record.set_updated_at(logging::now_ms());
         // 原地更新（物理位置不动）：旧实现在下标上改字段，数组顺序本来就不变 ——
         // 界面上的行序是按优先级排的，不该因为一次「改备注名」而跳动
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        self.save_account_edit(&_guard, &record, revision)?;
         if patch.contains_key("proxy") || patch.contains_key("userAgent") || patch.contains_key("usageQuery") {
             crate::server::core::usage_query::jobs::invalidate_changed(id, &crate::server::core::usage_query::config::fingerprint(&record));
         }
@@ -703,6 +716,60 @@ impl AccountStore {
             if limiter_changed { limiter::counter::refresh_account(&account); }
         }
         Ok((account, changes))
+    }
+
+    fn load_for_edit(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        id: &str,
+    ) -> Result<(StoredAccount, Option<i64>), AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().load(id).await
+            })
+            .map_err(|error| AccountStoreError::new(error, 500))?
+            .map(|stored| (stored.record, Some(stored.revision)))
+            .ok_or_else(|| AccountStoreError::not_found("账号不存在"));
+        }
+        self.record_by_id(guard, id)
+            .map(|record| (record, None))
+            .ok_or_else(|| AccountStoreError::not_found("账号不存在"))
+    }
+
+    fn account_priority_holder(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        priority: i64,
+        id: &str,
+    ) -> Result<Option<String>, AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().priority_holder(priority, id).await
+            })
+            .map_err(|error| AccountStoreError::new(error, 500));
+        }
+        self.with_conn(guard, |conn| sql::priority_holder(conn, priority, id))
+    }
+
+    fn save_account_edit(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        record: &StoredAccount,
+        _revision: Option<i64>,
+    ) -> Result<(), AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let revision = _revision.ok_or_else(|| AccountStoreError::new("账号更新缺少记录版本", 500))?;
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().update_if_current(record, revision).await
+            })
+            .map_err(|error| AccountStoreError::new(error, 500))?
+            .map(|_| ())
+            .ok_or_else(|| AccountStoreError::new("账号或优先级已变更，请刷新后重试", 409));
+        }
+        self.with_conn(guard, |conn| sql::update_in_place(conn, record))
     }
 
     /// 新建账号表单可能附带的账号级设置字段（不参与提供商凭证归一化）。

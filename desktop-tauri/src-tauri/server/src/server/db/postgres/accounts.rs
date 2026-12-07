@@ -1,6 +1,8 @@
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
-use crate::server::core::account_store::sql::{decode_data, EncodedAccountRow};
+use crate::server::core::account_store::sql::{
+    decode_data, maintains_credential_version, prepare_postgres_write, EncodedAccountRow,
+};
 use crate::server::core::account_store::state::StoredAccount;
 
 pub struct AccountRepository<'a> {
@@ -76,13 +78,34 @@ impl<'a> AccountRepository<'a> {
         rows.into_iter().map(decode_row).collect()
     }
 
+    pub(crate) async fn priority_holder(
+        &self,
+        priority: i64,
+        exclude_id: &str,
+    ) -> Result<Option<String>, String> {
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, data FROM agent2api.accounts
+             WHERE priority = $1 AND id <> $2 ORDER BY storage_order LIMIT 1",
+        )
+        .bind(priority)
+        .bind(exclude_id)
+        .fetch_optional(self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(existing.map(|(id, data)| decode_data(&data).map(|record| record.name()).unwrap_or(id)))
+    }
+
     /// Create an account only if the ID is unused. Queue allocation is handled
     /// by the account service before calling this repository.
     pub async fn insert(&self, record: &StoredAccount) -> Result<Option<i64>, String> {
-        let row = EncodedAccountRow::from_record(record)?;
-        sqlx::query_scalar(
+        let mut tx = self.begin_write().await?;
+        let triggers = external_triggers(&mut tx).await?;
+        let prepared = prepare_postgres_write(record, None, None, triggers)?;
+        let row = EncodedAccountRow::from_record(&prepared)?;
+        let revision = sqlx::query_scalar(
             "INSERT INTO agent2api.accounts (id, provider, priority, enabled, added_at, data)
-             VALUES ($1, $2, $3, $4, $5, $6)
+             SELECT $1, $2, $3, $4, $5, $6
+             WHERE NOT EXISTS (SELECT 1 FROM agent2api.accounts WHERE priority = $3)
              ON CONFLICT (id) DO NOTHING RETURNING revision",
         )
         .bind(row.id)
@@ -91,9 +114,11 @@ impl<'a> AccountRepository<'a> {
         .bind(row.enabled)
         .bind(row.added_at)
         .bind(row.data)
-        .fetch_optional(self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(storage_error)
+        .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(revision)
     }
 
     /// Update the exact revision that was read without moving the account.
@@ -102,12 +127,36 @@ impl<'a> AccountRepository<'a> {
         record: &StoredAccount,
         expected_revision: i64,
     ) -> Result<Option<i64>, String> {
-        let row = EncodedAccountRow::from_record(record)?;
-        sqlx::query_scalar(
+        let mut tx = self.begin_write().await?;
+        let original: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT data, provider, priority FROM agent2api.accounts
+             WHERE id = $1 AND revision = $2 FOR UPDATE",
+        )
+        .bind(record.id())
+        .bind(expected_revision)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        let Some((data, provider, priority)) = original else { return Ok(None) };
+        let epoch: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM agent2api.kv WHERE key = 'accountCredentialEpoch' FOR SHARE",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        let triggers = external_triggers(&mut tx).await?;
+        let prepared = prepare_postgres_write(record, Some((&data, &provider)), epoch, triggers)?;
+        let row = EncodedAccountRow::from_record(&prepared)?;
+        let revision = sqlx::query_scalar(
             "UPDATE agent2api.accounts SET provider = $2, priority = $3,
                 enabled = $4, added_at = $5, data = $6,
                 revision = nextval('agent2api.account_revision')
-             WHERE id = $1 AND revision = $7 RETURNING revision",
+             WHERE id = $1 AND revision = $7
+               AND ($3 = $8 OR NOT EXISTS (
+                   SELECT 1 FROM agent2api.accounts AS holder
+                   WHERE holder.priority = $3 AND holder.id <> $1
+               ))
+             RETURNING revision",
         )
         .bind(row.id)
         .bind(row.provider)
@@ -116,20 +165,82 @@ impl<'a> AccountRepository<'a> {
         .bind(row.added_at)
         .bind(row.data)
         .bind(expected_revision)
-        .fetch_optional(self.pool)
+        .bind(priority)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(storage_error)
+        .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(revision)
     }
 
     pub async fn delete_if_current(&self, id: &str, expected_revision: i64) -> Result<bool, String> {
-        let result = sqlx::query("DELETE FROM agent2api.accounts WHERE id = $1 AND revision = $2")
+        self.delete_inner(id, Some(expected_revision)).await
+    }
+
+    pub(crate) async fn delete(&self, id: &str) -> Result<bool, String> {
+        self.delete_inner(id, None).await
+    }
+
+    async fn delete_inner(&self, id: &str, expected_revision: Option<i64>) -> Result<bool, String> {
+        let mut tx = self.begin_write().await?;
+        let provider: Option<String> = sqlx::query_scalar(
+            "SELECT provider FROM agent2api.accounts
+             WHERE id = $1 AND ($2::bigint IS NULL OR revision = $2) FOR UPDATE",
+        )
+        .bind(id)
+        .bind(expected_revision)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        let Some(provider) = provider else { return Ok(false) };
+        if maintains_credential_version(&provider) && external_triggers(&mut tx).await? {
+            return Err("账号凭据版本维护无法在外部触发器启用时执行".to_owned());
+        }
+        let result = sqlx::query("DELETE FROM agent2api.accounts WHERE id = $1")
             .bind(id)
-            .bind(expected_revision)
-            .execute(self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
         Ok(result.rows_affected() == 1)
     }
+
+    async fn begin_write(&self) -> Result<Transaction<'_, Postgres>, String> {
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        // Keep the trigger catalog stable between inspection and the row write.
+        sqlx::query("LOCK TABLE agent2api.kv, agent2api.accounts IN ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        // Keep queue allocation and updates mutually exclusive between processes.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(i64::from_be_bytes(*b"ag2accts"))
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        Ok(tx)
+    }
+}
+
+async fn external_triggers(conn: &mut PgConnection) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_trigger
+            WHERE tgrelid IN ('agent2api.accounts'::regclass, 'agent2api.kv'::regclass)
+              AND NOT tgisinternal
+        )",
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(storage_error)
 }
 
 fn decode_row((data, revision): (String, i64)) -> Result<StoredAccountVersion, String> {

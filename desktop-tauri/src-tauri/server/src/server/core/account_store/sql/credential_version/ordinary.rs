@@ -135,6 +135,23 @@ pub(in crate::server::core::account_store::sql) fn prepare<'a>(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let current = load_current(conn, incoming.id())?;
+    prepare_current(
+        current,
+        incoming,
+        kind,
+        || storage::ensure_no_triggers(conn),
+        || storage::epoch(conn),
+    )
+    .map_err(write_error)
+}
+
+fn prepare_current<'a>(
+    current: Option<CurrentRow>,
+    incoming: &'a StoredAccount,
+    kind: WriteKind,
+    check_storage: impl FnOnce() -> Result<(), Error>,
+    load_epoch: impl FnOnce() -> Result<Option<String>, Error>,
+) -> Result<PreparedRow<'a>, Error> {
     let provider = incoming.provider();
     let maintained = maintained_provider(&provider);
     let supplied_version = incoming.get(credential_version::PRIVATE_FIELD).is_some();
@@ -143,10 +160,10 @@ pub(in crate::server::core::account_store::sql) fn prepare<'a>(
             .as_ref()
             .is_some_and(|row| maintained_provider(&row.record.provider()))
     {
-        storage::ensure_no_triggers(conn).map_err(write_error)?;
+        check_storage()?;
     }
     if maintained && current.is_none() && supplied_version && kind == WriteKind::Update {
-        return Err(write_error(Error::Conflict(Conflict::MissingAccount)));
+        return Err(Error::Conflict(Conflict::MissingAccount));
     }
     let mut next = Cow::Borrowed(incoming);
     // provider改变也不能携带私有版本，稍后改回同provider不能恢复旧来源。
@@ -155,7 +172,7 @@ pub(in crate::server::core::account_store::sql) fn prepare<'a>(
     }
     if let Some(current) = current.as_ref().filter(|row| row.version_source) {
         if maintained && current.record.provider() == provider {
-            maintain(conn, &current.record, &mut next, kind).map_err(write_error)?;
+            maintain(&current.record, &mut next, kind, load_epoch)?;
         }
     }
     let changed = current
@@ -169,10 +186,10 @@ pub(in crate::server::core::account_store::sql) fn prepare<'a>(
 }
 
 fn maintain(
-    conn: &Connection,
     current: &StoredAccount,
     next: &mut Cow<'_, StoredAccount>,
     kind: WriteKind,
+    load_epoch: impl FnOnce() -> Result<Option<String>, Error>,
 ) -> Result<(), Error> {
     let version = match storage::version(current) {
         Ok(Some(version)) => version,
@@ -180,7 +197,7 @@ fn maintain(
         Err(error) => return Err(error),
     };
     // 缺失/不同epoch不当作第0代，也不自动把旧版本迁入当前库；只丢弃旧合同。
-    if storage::epoch(conn)?.as_deref() != Some(version.epoch.as_str()) {
+    if load_epoch()?.as_deref() != Some(version.epoch.as_str()) {
         return Ok(());
     }
     let before = authorization(current)?;
@@ -221,6 +238,40 @@ fn maintain(
         Err(error) => return Err(error),
     }
     Ok(())
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn prepare_postgres_write(
+    incoming: &StoredAccount,
+    original: Option<(&str, &str)>,
+    epoch: Option<String>,
+    has_external_triggers: bool,
+) -> Result<StoredAccount, String> {
+    let current = original.map(|(data, provider)| {
+        let record = super::super::decode_data(data).map_err(|error| error.describe().to_owned())?;
+        let json_provider = record.get("provider").and_then(serde_json::Value::as_str);
+        let version_source = crypto::is_envelope(data)
+            && data.len() <= bounded::MAX_ROW_BYTES
+            && record.id() == incoming.id()
+            && json_provider == Some(provider)
+            && maintained_provider(provider);
+        Ok::<_, String>(CurrentRow { record, version_source })
+    }).transpose()?;
+    let kind = if current.is_some() { WriteKind::Update } else { WriteKind::Replace };
+    prepare_current(
+        current,
+        incoming,
+        kind,
+        || if has_external_triggers { Err(Error::InvalidRecord) } else { Ok(()) },
+        || {
+            if epoch.as_deref().is_some_and(|value| !storage::valid_id(value)) {
+                return Err(Error::InvalidRecord);
+            }
+            Ok(epoch)
+        },
+    )
+    .map(|prepared| prepared.record.into_owned())
+    .map_err(|error| format!("账号凭据版本维护失败，本次未确认保存（{error:?}）"))
 }
 
 #[derive(PartialEq)]
