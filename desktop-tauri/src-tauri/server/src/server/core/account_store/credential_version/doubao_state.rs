@@ -12,6 +12,8 @@ use std::{
 };
 
 use super::{cached_key, RowProvider, RowSource};
+#[cfg(feature = "postgres-backend")]
+use super::Source;
 use super::super::sql::credential_version::doubao_state as state_sql;
 use crate::server::{core::plugin_host::wasm::OfficialDailyFact, db::CredentialSourceError};
 
@@ -62,6 +64,13 @@ pub(crate) enum SnapshotOutcome {
 }
 
 impl RowSource {
+    #[cfg(feature = "postgres-backend")]
+    fn postgres_doubao<'a>(&'a self, key: &'a [u8; 32]) -> Option<state_sql::postgres::Original<'a>> {
+        let Source::Postgres(source) = &self.source else { return None; };
+        let pg = self.store.postgres()?;
+        Some(state_sql::postgres::Original::new(pg, source, &self.inner, key))
+    }
+
     /// 同原来源读取，读取事务只返回小标量；真实快照先留外持有槽至整个Db借用结束。
     pub(crate) fn read_doubao_state(self) -> SnapshotOutcome {
         if self.provider() != RowProvider::DoubaoWork {
@@ -77,8 +86,14 @@ impl RowSource {
         let mut payload: Option<Box<dyn Any + Send>> = None;
         let work = catch_unwind(AssertUnwindSafe(|| {
             let _account = self.store.guard();
+            #[cfg(feature = "postgres-backend")]
+            if let Some(original) = self.postgres_doubao(&key) {
+                observed = Some(crate::server::db::postgres::run_blocking(|| original.read(&mut retained, &attempt)));
+                return Ok(());
+            }
             let db = self.store.database().ok_or(CredentialSourceError::Unavailable)?;
-            let _ = db.commit_credential_source(&self.source, |conn| {
+            let source = self.sqlite_source().ok_or(CredentialSourceError::Unavailable)?;
+            let _ = db.commit_credential_source(source, |conn| {
                 match catch_unwind(AssertUnwindSafe(|| state_sql::read(conn, &key, &self.inner, &mut retained, &attempt))) {
                     Ok(outcome) => { observed = Some(outcome); }
                     Err(error) => { payload = Some(error); }
@@ -208,8 +223,21 @@ impl SnapshotReceipt {
         let mut payload: Option<Box<dyn Any + Send>> = None;
         let work = catch_unwind(AssertUnwindSafe(|| {
             let _account = self.original.store.guard();
+            #[cfg(feature = "postgres-backend")]
+            if let Some(original) = self.original.postgres_doubao(&key) {
+                let kind = match target {
+                    WriteTarget::Official(fact) => state_sql::WriteKind::Official(fact),
+                    WriteTarget::Unknown => state_sql::WriteKind::Unknown,
+                    WriteTarget::Clear => state_sql::WriteKind::Clear,
+                };
+                observed = Some(crate::server::db::postgres::run_blocking(|| {
+                    original.write(&self.snapshot, &mut retained, &attempt, kind)
+                }));
+                return Ok(());
+            }
             let db = self.original.store.database().ok_or(CredentialSourceError::Unavailable)?;
-            let _ = db.commit_credential_source(&self.original.source, |conn| {
+            let source = self.original.sqlite_source().ok_or(CredentialSourceError::Unavailable)?;
+            let _ = db.commit_credential_source(source, |conn| {
                 let action = catch_unwind(AssertUnwindSafe(|| match target {
                     WriteTarget::Official(fact) => state_sql::save_official(conn, &key, &self.original.inner, &self.snapshot, fact, &mut retained, &attempt),
                     WriteTarget::Unknown => state_sql::save(conn, &key, &self.original.inner, &self.snapshot, &mut retained, &attempt),
@@ -233,13 +261,27 @@ impl SnapshotReceipt {
             return save_failure(&attempt, error, storage_closed);
         }
         match observed {
-            Some(state_sql::Outcome::Committed(revision)) => SaveOutcome::Committed(CommitReceipt { revision, _snapshot: self.identity.clone() }),
+            Some(state_sql::Outcome::Committed(revision)) => {
+                #[cfg(feature = "postgres-backend")]
+                if matches!(&self.original.source, Source::Postgres(_)) {
+                    notify_postgres_accounts_changed();
+                }
+                SaveOutcome::Committed(CommitReceipt { revision, _snapshot: self.identity.clone() })
+            }
             Some(state_sql::Outcome::NotEntered { error, storage_closed }) => SaveOutcome::NotEntered { error, storage_closed },
             Some(state_sql::Outcome::Rejected { error, storage_closed }) => SaveOutcome::Rejected { error, storage_closed },
             Some(state_sql::Outcome::CommitUnknown { error, storage_closed }) => SaveOutcome::CommitUnknown { error, storage_closed },
             None => save_failure(&attempt, StateError::State(StateFailure::Unavailable), false),
         }
     }
+}
+
+#[cfg(feature = "postgres-backend")]
+fn notify_postgres_accounts_changed() {
+    use crate::server::core::panel_events::{self, Change};
+
+    panel_events::notify(Change::Accounts);
+    crate::server::core::cloud_sync::auto_sync::on_table_change("accounts");
 }
 
 fn empty(state: &StateView<'_>) -> bool {

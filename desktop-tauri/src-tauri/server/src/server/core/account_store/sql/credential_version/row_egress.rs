@@ -19,12 +19,18 @@ pub(in crate::server::core::account_store) fn doubao_proxy(
     let result = (|| {
         stamp.verify_current(&tx, key)?;
         let record = storage::load_for(&tx, key, stamp.provider().id(), stamp.account())?;
-        let proxy = record.get("proxy")
-            .or_else(|| record.get("pluginSecret").and_then(|secret| secret.get("proxy")))
-            .cloned().unwrap_or(Value::Null);
-        bounded::check(&proxy, 64 * 1024)?;
-        Ok(proxy)
+        proxy_value(&record)
     })();
     tx.rollback().map_err(|_| Error::Storage(StorageFailure::RollbackUnconfirmed))?;
     result
+}
+
+pub(super) fn proxy_value(
+    record: &crate::server::core::account_store::state::StoredAccount,
+) -> Result<Value, Error> {
+    let proxy = record.get("proxy")
+        .or_else(|| record.get("pluginSecret").and_then(|secret| secret.get("proxy")))
+        .cloned().unwrap_or(Value::Null);
+    bounded::check(&proxy, 64 * 1024)?;
+    Ok(proxy)
 }

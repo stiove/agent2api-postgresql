@@ -10,6 +10,8 @@ pub(in crate::server::core::account_store) mod row_egress;
 mod row_source;
 mod storage;
 
+#[cfg(feature = "postgres-backend")]
+pub(in crate::server::core::account_store) use row_source::postgres;
 pub(in crate::server::core::account_store) use row_source::{prepare as prepare_row, RowStamp};
 
 use super::super::credential_version::RowProvider;

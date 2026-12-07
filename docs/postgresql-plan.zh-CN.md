@@ -1,6 +1,6 @@
 # Agent2API PostgreSQL 二开规划
 
-把当前 Agent2API Docker 部署的全站应用数据库迁到 PostgreSQL，保留现有账号、配置、历史和 Sonus 修复。首版支持单网关实例。启用 PostgreSQL 后，它是全站应用数据唯一的读写后端，包括管理面板、网关 API、助手和后台任务，运行不需要 `agent2api.db`。实现进度和验收范围见[存储清单](postgresql-storage-inventory.md)。
+把当前 Agent2API Docker 部署的全站应用数据库迁到 PostgreSQL，保留现有账号、配置、历史和 Sonus 修复。首版支持单网关实例。启用 PostgreSQL 后，它是全站应用数据唯一的读写后端，包括管理面板、网关 API、助手和后台任务，运行不需要 `agent2api.db`。实现进度和验收范围见[存储清单](postgresql-storage-inventory.md)，初始化、导入和切换步骤见[Docker 迁移手册](postgresql-docker.zh-CN.md)。
 
 开发基线为 Agent2API [v3.6.3](https://github.com/aimod-cc/Agent2API/releases/tag/v3.6.3)，提交 [8711222](https://github.com/aimod-cc/Agent2API/commit/8711222031b2282656aba44a2d13a3cd7b1ef1ca)。实现时从该版本建立开发分支，保留上游许可与来源说明，安排独立提交以便跟进上游。
 

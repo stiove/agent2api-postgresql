@@ -218,9 +218,9 @@ impl AccountStore {
         }
         // ── 存量内置记录：写顶层字段 ────────────────────────────
         let _guard = self.guard();
-        let mut record = self
-            .record_by_id(&_guard, id)
-            .filter(|record| record.provider() == catpaw_id())
+        let (mut record, revision) = self
+            .account_for_write(&_guard, id)?
+            .filter(|(record, _)| record.provider() == catpaw_id())
             .ok_or_else(|| AccountStoreError::not_found("账号不存在或不属于 CatPaw"))?;
         let current = record
             .get(BALANCE_TOKEN_FIELD)
@@ -243,9 +243,7 @@ impl AccountStore {
         }
         record.set_updated_at(crate::server::logging::now_ms());
         let name = record.name();
-        self.with_conn(&_guard, |conn| {
-            crate::server::core::account_store::sql::update_in_place(conn, &record)
-        })?;
+        self.save_account_edit(&_guard, &record, revision)?;
         crate::server::logging::log_with_level(
             "[Accounts]",
             &format!("✏️  CatPaw 账号已更新: {name}（{}）", changes.join("，")),

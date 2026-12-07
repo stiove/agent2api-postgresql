@@ -161,6 +161,8 @@ Reports include scope, status and verified counts only.
 
 ## PostgreSQL archive and gateway files
 
+Update a PostgreSQL gateway by building a Docker image with `AGENT2API_POSTGRES=1` and recreating the container from that image. The panel keeps upstream in-place updates disabled in PostgreSQL mode because an upstream binary may lack PostgreSQL support.
+
 Stop the gateway before backup so the database and its filesystem assets describe the same state. Use Python 3.11 or newer and a PostgreSQL client that supports the server version. Set `PGHOST`, `PGPORT`, `PGUSER`, and `PGPASSFILE` for the dedicated database role. The command accepts a database name and keeps connection details out of its output.
 
 ```sh

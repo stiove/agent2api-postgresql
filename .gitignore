@@ -42,6 +42,7 @@ dist/
 
 # Docker 部署：密钥与运行数据不入库
 .env
+/.env.postgres
 data/
 
 # ── 手机 APK（Capacitor）──────────────────────────────────────

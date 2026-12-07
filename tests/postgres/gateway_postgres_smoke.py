@@ -179,6 +179,34 @@ def start_upstream(cleanup, postgres, image):
     raise RuntimeError("Mock upstream did not start")
 
 
+def initialize_schema(cleanup, image, postgres, binary_volume):
+    binary = CACHED_BINARY if binary_volume else GATEWAY_BINARY
+    volume = ["--mount", f"type=volume,source={binary_volume},target={BINARY_MOUNT},readonly"] if binary_volume else []
+    container = docker(
+        "create", "--pull", "never", "--network", f"container:{postgres}",
+        *volume, "--entrypoint", binary,
+        "--env", f"AGENT2API_DATABASE_URL=postgresql://{ROLE}:{APP_PASSWORD}@127.0.0.1/{DATABASE}",
+        "--env", "AGENT2API_PROXY_HOME=/tmp/agent2api-schema-only-home",
+        image, "--init-postgres-schema",
+    ).strip()
+    track_container(cleanup, container)
+    for _ in range(2):
+        docker("start", container)
+        require_check(docker("wait", container, timeout=30).strip() == "0",
+                      "PostgreSQL schema-only initialization failed")
+    receipt = postgres_client(
+        postgres, ROLE,
+        "SELECT min(version) = 1 AND count(*) = max(version) AND max(version) >= 17 "
+        "AND NOT EXISTS (SELECT 1 FROM agent2api.kv) "
+        "AND NOT EXISTS (SELECT 1 FROM agent2api.accounts) "
+        "FROM agent2api.schema_migrations", password=APP_PASSWORD,
+    )
+    require_check(receipt == "t", "Schema-only initialization started application writes")
+    changes = docker("diff", container)
+    require_check("/tmp/agent2api-schema-only-home" not in changes,
+                  "Schema-only initialization touched the runtime data directory")
+
+
 class PostgresGateway(Gateway):
     def __init__(self, image, postgres, *, fail_login=False, binary_volume=None, trace_opens=False):
         super().__init__(image)
@@ -225,7 +253,7 @@ class PostgresGateway(Gateway):
             "--env", "AGENT2API_HOST=127.0.0.1",
             "--env", "AGENT2API_PANEL_PORT=",
             "--env", "AGENT2API_ALLOW_NO_KEY=0",
-            "--env", "AGENT2API_SELF_UPDATE=0",
+            "--env", "AGENT2API_SELF_UPDATE=1",
             "--env", "AGENT2API_CAPTCHA_ENABLED=0",
             "--env", f"AGENT2API_ADMIN_USER={self.username}",
             "--env", f"AGENT2API_ADMIN_PASSWORD={self.password}",
@@ -419,6 +447,36 @@ def verify_account_import(gateway, headers, postgres):
     require_check(unreadable == "not-json", "Import changed an unreadable account")
 
 
+def verify_selective_account_export(gateway, headers, account, provider):
+    path = "/api/accounts/export-files"
+    status, _ = gateway.request(path, method="POST", body={"id": IMPORTED_ACCOUNT})
+    require_check(status == 401, "An unauthenticated request reached account file export")
+    single = gateway.require(path, method="POST", body={"id": IMPORTED_ACCOUNT}, headers=headers)
+    files = single["files"]
+    require_check(single["total"] == 1 and not single["failed"] and len(files) == 1,
+                  "Single account file export did not return exactly one account")
+    entry = files[0]
+    content = entry["content"]
+    require_check(entry["id"] == IMPORTED_ACCOUNT and entry["fileName"].endswith(".json")
+                  and content["provider"] == provider and content["format"] == "agent2api-account"
+                  and content["apiKey"] == "fixture-imported-key"
+                  and content["customProviders"][0]["id"] == provider,
+                  "Authorized account file export did not retain the portable fields")
+
+    group = gateway.require(path, method="POST", body={"provider": provider}, headers=headers)
+    require_check(group["total"] == 2 and not group["failed"]
+                  and [entry["id"] for entry in group["files"]] == [account, IMPORTED_ACCOUNT],
+                  "Provider export did not preserve account ordering")
+    broken = gateway.require(path, method="POST", body={"provider": "workbuddy"}, headers=headers)
+    require_check(broken["total"] == 1 and not broken["files"]
+                  and [entry["id"] for entry in broken["failed"]] == ["fixture-unreadable-account"],
+                  "Provider export did not keep a per-item error for an unreadable account")
+    missing = gateway.require(path, method="POST", body={"id": "missing-fixture-account"}, headers=headers)
+    require_check(missing["total"] == 1 and not missing["files"]
+                  and [entry["id"] for entry in missing["failed"]] == ["missing-fixture-account"],
+                  "Single account export did not keep a per-item error for a missing account")
+
+
 def fixture_requests(gateway, headers, provider, account):
     key = secrets.token_urlsafe(24)
     gateway.require("/api/keys", method="POST", body={
@@ -559,6 +617,7 @@ def smoke(
         docker("volume", "inspect", binary_volume)
     with ExitStack() as cleanup:
         postgres = start_postgres(cleanup, postgres_image, uuid.uuid4().hex[:12])
+        initialize_schema(cleanup, gateway_image, postgres, binary_volume)
         start_upstream(cleanup, postgres, upstream_image)
         gateway = registered_gateway(
             cleanup, gateway_image, postgres, binary_volume=binary_volume, trace_opens=trace_opens,
@@ -569,6 +628,11 @@ def smoke(
             raise RuntimeError(f"Unauthenticated config request returned HTTP {status}")
         headers = gateway.login()
         gateway.verify_storage(headers)
+        update = gateway.require("/api/update/status", headers=headers)
+        require_check(update["selfUpdate"] is False, "Gateway offered an upstream in-place update in PostgreSQL mode")
+        status, message = gateway.request("/api/update/install", method="POST", headers=headers)
+        require_check(status == 400 and "PostgreSQL" in str(message),
+                      "Gateway did not reject installation of the upstream update in PostgreSQL mode")
         if "records" not in gateway.require("/api/maintenance", headers=headers):
             raise RuntimeError("Gateway did not return maintenance history")
         original = gateway.require("/api/config", headers=headers)["locale"]
@@ -583,6 +647,7 @@ def smoke(
         if account_import:
             fixture_account_import(gateway, headers, postgres, account, provider)
             verify_account_import(gateway, headers, postgres)
+            verify_selective_account_export(gateway, headers, account, provider)
         fixture_requests(gateway, headers, provider, account)
         fixture_assistant(gateway, headers)
         run_id = fixture_maintenance(gateway, headers)
@@ -598,6 +663,7 @@ def smoke(
         verify_account(gateway, headers, account)
         if account_import:
             verify_account_import(gateway, headers, postgres)
+            verify_selective_account_export(gateway, headers, account, provider)
         verify_history(gateway, headers, account, provider)
         verify_assistant(gateway, headers)
         verify_maintenance(gateway, headers, run_id)
@@ -648,7 +714,7 @@ def main():
         return 1
     print("PostgreSQL gateway passed panel, accounts, forwarding, history, assistant, maintenance, and restart checks.")
     if args.account_import:
-        print("PostgreSQL management account import passed merge, queue, encryption, and restart checks.")
+        print("PostgreSQL account import and selective export passed merge, queue, encryption, and restart checks.")
     if args.trace_opens:
         print("Filesystem-open traces recorded no SQLite database or sidecar attempts.")
     return 0

@@ -7,3 +7,6 @@ CREATE DATABASE agent2api_cloud_sync_fixture OWNER agent2api_fixture;
 CREATE DATABASE agent2api_backup_fixture OWNER agent2api_fixture;
 CREATE DATABASE agent2api_restore_fixture OWNER agent2api_fixture;
 CREATE DATABASE agent2api_restore_source_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_pricing_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_row_source_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_doubao_state_fixture OWNER agent2api_fixture;

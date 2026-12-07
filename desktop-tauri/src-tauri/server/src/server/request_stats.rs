@@ -231,9 +231,12 @@ pub use retention::Retention;
 // 拆到子模块的三样，这里引回：record / usage_summary 的折算入口、
 // remap 的库操作体、报表装配（均为 `pub(super)`，见 aggregate.rs 的模块头）
 use aggregate::{
-    compute_day_reprice, fold_into_daily, mark_pricing_backfilled, pricing_candidate_days,
+    fold_into_daily, mark_pricing_backfilled, pricing_candidate_days,
     read_day_for_reprice, remap_model_days, summarize, write_day_reprice,
 };
+pub(crate) use aggregate::compute_day_reprice;
+#[cfg(feature = "postgres-backend")]
+pub(crate) use aggregate::MODEL_PRICING_BACKFILL_MARKER;
 use report::{entry_json, list_entry_json, provider_label, CACHE_WINDOWS};
 
 // CompactStart 在此 re-export：api::stats_api 的 compact 路由按它分派响应。
@@ -248,7 +251,12 @@ pub use record::{
 
 #[cfg(feature = "postgres-backend")]
 pub(crate) fn request_day_key(ts: i64) -> String {
-    clock::date_key(clock::day_of(ts))
+    clock::date_key(request_day(ts))
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn request_day(ts: i64) -> NaiveDate {
+    clock::day_of(ts)
 }
 
 #[cfg(feature = "postgres-backend")]
@@ -342,6 +350,8 @@ pub struct RequestStats {
     /// **硬约束**：持这把锁期间绝不能再调 `logging::log` 一类的写日志函数 ——
     /// 日志要写同一个库，`std::sync::Mutex` 不可重入，会当场死锁。
     inner: Mutex<()>,
+    #[cfg(feature = "postgres-backend")]
+    repricing: Mutex<()>,
     /// 数据库压缩（VACUUM）的运行状态。`Arc` 是因为完成回调在**另一个线程**
     /// 里执行，它要能独立更新这份状态（`RequestStats` 本体不必被线程持有）。
     ///
@@ -416,6 +426,8 @@ impl RequestStats {
             file_path: RwLock::new(file_path),
             get_retention: Arc::new(get_retention),
             inner: Mutex::new(()),
+            #[cfg(feature = "postgres-backend")]
+            repricing: Mutex::new(()),
             vacuum: Arc::new(VacuumStatus::new()),
             maintenance_writes: AtomicU64::new(0),
             last_maintenance_ms: AtomicI64::new(0),
@@ -1369,6 +1381,25 @@ impl RequestStats {
     }
 
     fn reprice_days_chunked(&self, only_if_unmarked: bool) {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            // A configuration update and the startup backfill can overlap.
+            // Capture the latest settings after serializing the whole sweep.
+            let _repricing = self.repricing.lock().unwrap_or_else(|error| error.into_inner());
+            let settings = crate::server::core::model_pricing::settings();
+            let result = crate::server::db::postgres::run_blocking(|| async {
+                postgres.request_stats().reprice_retained(&settings, only_if_unmarked).await
+            });
+            match result {
+                Ok((changed, marked)) => self.notify_repriced(changed, marked),
+                Err(error) => {
+                    // Earlier days may have committed before a later day failed.
+                    self.notify_repriced(true, false);
+                    eprintln!("[Stats] 重算请求费用失败: {error}");
+                }
+            }
+            return;
+        }
         let days = {
             let guard = self.guard();
             self.with_conn(&guard, |conn| pricing_candidate_days(conn, only_if_unmarked))
@@ -1414,10 +1445,14 @@ impl RequestStats {
             let guard = self.guard();
             let _ = self.with_conn(&guard, mark_pricing_backfilled);
         }
-        if any_updated {
+        self.notify_repriced(any_updated, only_if_unmarked && all_ok);
+    }
+
+    fn notify_repriced(&self, changed: bool, marked: bool) {
+        if changed {
             self.origin_daily_cache.invalidate();
         }
-        if any_updated || (only_if_unmarked && all_ok) {
+        if changed || marked {
             crate::server::core::panel_events::notify_requests();
         }
     }

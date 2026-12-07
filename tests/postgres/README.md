@@ -47,7 +47,7 @@ docker build --build-arg AGENT2API_POSTGRES=1 -t agent2api-postgres-test .
 python tests/postgres/gateway_postgres_smoke.py agent2api-postgres-test
 ```
 
-The fixture starts a dedicated PostgreSQL container and uses only its private network namespace. The gateway selects PostgreSQL with `AGENT2API_DB_BACKEND=postgresql` and the fixture's `AGENT2API_DATABASE_URL`. The check verifies authentication, config writes directly in PostgreSQL, an existing session and the config after restart, maintenance history, and a sanitized rejection of incorrect database credentials. It inspects the gateway's disposable filesystem for the SQLite database and its sidecars.
+The fixture starts a dedicated PostgreSQL container and uses only its private network namespace. The gateway selects PostgreSQL with `AGENT2API_DB_BACKEND=postgresql` and the fixture's `AGENT2API_DATABASE_URL`. The check exercises panel configuration, accounts, model setup, request forwarding against a local upstream, history and reports, assistant forks, and manual maintenance. It verifies the persisted state and administrator session after restart. It also checks the sanitized rejection of incorrect database credentials and inspects the gateway's disposable filesystem for the SQLite database and its sidecars. Add `--account-import` to check account merge, queue order, encryption, and transactional rollback.
 
 For a locally compiled Linux gateway in a Docker build-cache volume, pass the local stock runtime image and `--binary-volume <volume>`. The fixture executes `debug/agent2api-server` from that read-only volume and retains an independent writable data directory.
 
@@ -63,3 +63,19 @@ python -B tests/postgres/gateway_postgres_smoke.py agent2api-postgres-smoke-stra
 ```
 
 The test requires a trace probe for each launch and checks `open`, `openat`, `openat2` and `creat` on startup, restart, and failed PostgreSQL authentication.
+
+## Encrypted PostgreSQL panel archive
+
+```sh
+python tests/postgres/gateway_postgres_archive_smoke.py agent2api-postgres-test
+```
+
+This separate fixture downloads an encrypted archive from the running gateway and restores it using the recovery command in a disposable container with matching keys. It verifies the restored PostgreSQL rows and sequence positions, tests a wrong archive password and an occupied target, and checks for SQLite file artifacts. It also accepts `--binary-volume` for a locally compiled Linux gateway.
+
+## PostgreSQL cloud sync
+
+```sh
+python tests/postgres/gateway_postgres_cloud_sync_smoke.py agent2api-postgres-test
+```
+
+The fixture runs a local WebDAV server in the disposable network namespace. It verifies panel authentication, upload with the manifest written last, rejection of a modified artifact, and application of a valid snapshot. It also checks that the active panel session and local logs remain usable after the restore.

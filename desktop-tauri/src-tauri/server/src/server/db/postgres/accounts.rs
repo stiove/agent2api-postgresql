@@ -46,6 +46,20 @@ impl<'a> AccountRepository<'a> {
         .map_err(storage_error)
     }
 
+    pub(crate) async fn ordered_rows_by_provider(
+        &self,
+        provider: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        sqlx::query_as(
+            "SELECT id, data FROM agent2api.accounts WHERE provider = $1
+             ORDER BY priority, added_at, id COLLATE \"C\"",
+        )
+        .bind(provider)
+        .fetch_all(self.pool)
+        .await
+        .map_err(storage_error)
+    }
+
     pub(crate) async fn provider_state_revision(&self, provider: &str) -> Result<u64, String> {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -268,8 +282,18 @@ impl<'a> AccountRepository<'a> {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn begin_write(&self) -> Result<Transaction<'_, Postgres>, String> {
+    pub(crate) async fn begin_write(&self) -> Result<Transaction<'_, Postgres>, String> {
         self.begin_write_with_lock_timeout("5s").await
+    }
+
+    pub(crate) fn try_credential_connection(&self) -> Option<sqlx::pool::PoolConnection<Postgres>> {
+        self.pool.try_acquire()
+    }
+
+    pub(crate) async fn acquire_credential_connection(
+        &self,
+    ) -> Result<sqlx::pool::PoolConnection<Postgres>, sqlx::Error> {
+        self.pool.acquire().await
     }
 
     async fn begin_write_with_lock_timeout(

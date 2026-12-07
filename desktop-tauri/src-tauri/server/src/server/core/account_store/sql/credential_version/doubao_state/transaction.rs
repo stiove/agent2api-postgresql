@@ -19,6 +19,8 @@ impl CommitAttempt {
     }
     pub(in crate::server::core::account_store) fn entered(&self) -> bool { self.entered.load(Ordering::Acquire) }
     pub(in crate::server::core::account_store) fn attempted(&self) -> bool { self.attempted.load(Ordering::Acquire) }
+    pub(super) fn mark_entered(&self) { self.entered.store(true, Ordering::Release); }
+    pub(super) fn mark_attempted(&self) { self.attempted.store(true, Ordering::Release); }
 }
 
 pub(super) fn begin<'a, T>(conn: &'a mut Connection, attempt: &CommitAttempt) -> Result<Transaction<'a>, Outcome<T>> {
@@ -34,7 +36,7 @@ pub(super) fn begin<'a, T>(conn: &'a mut Connection, attempt: &CommitAttempt) ->
     // 从创建起即禁隐式SQL收尾；action异常由外层捕获，原Db借用隔离未结束连接。
     // 不能等finish才设置，否则read/解析异常会让Drop在Db锁内另作回滚尝试。
     tx.set_drop_behavior(DropBehavior::Ignore);
-    attempt.entered.store(true, Ordering::Release);
+    attempt.mark_entered();
     Ok(tx)
 }
 
@@ -45,7 +47,7 @@ pub(super) fn finish<T>(mut tx: Transaction<'_>, result: Result<T, StateError>, 
     let conn: &Connection = &tx;
     match result {
         Ok(value) => {
-            attempt.attempted.store(true, Ordering::Release);
+            attempt.mark_attempted();
             // 如果动作意外结束了事务，则不能把“已无事务”视为正常提交。
             if conn.is_autocommit() {
                 return Outcome::CommitUnknown {

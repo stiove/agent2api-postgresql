@@ -20,6 +20,10 @@ use crate::server::ServerState;
 
 pub const MAX_BACKUP_UPLOAD: usize = backup::MAX_BACKUP_BYTES as usize + 1024 * 1024;
 
+#[cfg(feature = "postgres-backend")]
+const POSTGRES_RESTORE_GUIDANCE: &str =
+    "请停止恢复目标网关，在空 PostgreSQL 数据库使用 agent2api-server --restore-postgres-archive 恢复加密备份。";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportOptions {
@@ -150,10 +154,7 @@ pub async fn import_backup(State(state): State<ServerState>, body: Bytes) -> Res
     );
     #[cfg(feature = "postgres-backend")]
     if state.postgres().is_some() {
-        return errors::management_error(
-            409,
-            "PostgreSQL 面板恢复尚未启用。离线恢复请使用 operator_backup.py 创建的备份包",
-        );
+        return errors::management_error(409, POSTGRES_RESTORE_GUIDANCE);
     }
     let Some(db) = state.db().cloned() else {
         return errors::management_error(500, "数据库不可用，无法恢复");
@@ -270,10 +271,7 @@ pub async fn upload_backup(
 ) -> Response {
     #[cfg(feature = "postgres-backend")]
     if state.postgres().is_some() {
-        return errors::management_error(
-            409,
-            "PostgreSQL 面板恢复尚未启用。离线恢复请使用 operator_backup.py 创建的备份包",
-        );
+        return errors::management_error(409, POSTGRES_RESTORE_GUIDANCE);
     }
     let Some(db) = state.db().cloned() else {
         return errors::management_error(500, "数据库不可用，无法恢复");

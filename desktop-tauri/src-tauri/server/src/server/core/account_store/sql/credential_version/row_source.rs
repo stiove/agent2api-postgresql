@@ -6,6 +6,9 @@ use serde_json::Value;
 use super::{row_projection::Projection, storage, Conflict, Error, StorageFailure, Version};
 use crate::server::core::account_store::{credential_version::RowProvider, state::StoredAccount};
 
+#[cfg(feature = "postgres-backend")]
+pub(in crate::server::core::account_store) mod postgres;
+
 pub(in crate::server::core::account_store) struct RowStamp {
     provider: RowProvider,
     id: String,
@@ -61,6 +64,21 @@ impl RowStamp {
             return Err(Error::UnsupportedProvider);
         }
         let epoch = storage::epoch(conn)?.ok_or(Error::Conflict(Conflict::DatabaseEpochChanged))?;
+        let (enabled, priority, added_at): (i64, i64, i64) = conn.query_row(
+            "SELECT enabled, priority, added_at FROM main.accounts WHERE id=?1 AND provider=?2",
+            rusqlite::params![self.id, self.provider.id()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(|error| storage::sql_error(error, StorageFailure::Read))?;
+        self.verify_doubao_values(&epoch, raw, plugin, public, enabled, priority, added_at)
+    }
+
+    pub(in crate::server::core::account_store::sql::credential_version) fn verify_doubao_values(
+        &self, epoch: &str, raw: &Value, plugin: Option<&Value>, public: Option<&Value>,
+        enabled: i64, priority: i64, added_at: i64,
+    ) -> Result<(), Error> {
+        if self.provider != RowProvider::DoubaoWork {
+            return Err(Error::UnsupportedProvider);
+        }
         if epoch != self.version.epoch {
             return Err(Error::Conflict(Conflict::DatabaseEpochChanged));
         }
@@ -80,11 +98,6 @@ impl RowStamp {
         {
             return Err(Error::Conflict(Conflict::VersionChanged));
         }
-        let (enabled, priority, added_at): (i64, i64, i64) = conn.query_row(
-            "SELECT enabled, priority, added_at FROM main.accounts WHERE id=?1 AND provider=?2",
-            rusqlite::params![self.id, self.provider.id()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).map_err(|error| storage::sql_error(error, StorageFailure::Read))?;
         let expected_enabled = match fields.get("enabled") {
             None | Some(Value::Bool(true)) => 1,
             Some(Value::Bool(false)) => 0,
@@ -149,31 +162,11 @@ pub(in crate::server::core::account_store) fn prepare(
         }
         let projection = Projection::read(&record, provider)?;
         let existing = storage::version(&record)?;
-        let epoch = storage::epoch(&tx)?;
-        let (version, establish) = match (existing, epoch) {
-            (Some(version), Some(epoch)) if version.epoch == epoch => (version, false),
-            (previous, epoch) => {
-                let epoch = match epoch {
-                    Some(epoch) => epoch,
-                    None => storage::establish_epoch(&tx)?,
-                };
-                let born = storage::random_id()?;
-                if previous
-                    .as_ref()
-                    .is_some_and(|version| version.born == born)
-                {
-                    return Err(Error::Storage(StorageFailure::RandomUnavailable));
-                }
-                (
-                    Version {
-                        epoch,
-                        born,
-                        revision: 1,
-                    },
-                    true,
-                )
-            }
+        let epoch = match storage::epoch(&tx)? {
+            Some(epoch) => epoch,
+            None => storage::establish_epoch(&tx)?,
         };
+        let (version, establish) = version_for_epoch(existing, epoch)?;
         if establish {
             storage::set_version(&mut record, &version);
             storage::update_existing_for(&tx, key, provider.id(), &record)?;
@@ -193,4 +186,16 @@ pub(in crate::server::core::account_store) fn prepare(
         Ok(stamp)
     })();
     super::finish(tx, result)
+}
+
+fn version_for_epoch(previous: Option<Version>, epoch: String) -> Result<(Version, bool), Error> {
+    let previous = match previous {
+        Some(version) if version.epoch == epoch => return Ok((version, false)),
+        previous => previous,
+    };
+    let born = storage::random_id()?;
+    if previous.as_ref().is_some_and(|version| version.born == born) {
+        return Err(Error::Storage(StorageFailure::RandomUnavailable));
+    }
+    Ok((Version { epoch, born, revision: 1 }, true))
 }

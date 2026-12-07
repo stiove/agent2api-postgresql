@@ -22,6 +22,8 @@
 //!
 //! ── 环境变量 ────────────────────────────────────────────────
 //!   AGENT2API_PROXY_HOME        配置/数据目录（旧名 WORKBUDDY_PROXY_HOME 兼容读）
+//!   AGENT2API_DB_BACKEND        sqlite（默认）或 postgresql
+//!   AGENT2API_DATABASE_URL     PostgreSQL 连接串
 //!   AGENT2API_HOST              监听地址，默认 0.0.0.0
 //!   AGENT2API_PROXY_PORT        监听端口（旧名 WORKBUDDY_PROXY_PORT），默认 3065
 //!   AGENT2API_PANEL_PORT        可选：面板分端口 —— 设置后管理面（界面 + /api/*）
@@ -144,6 +146,9 @@ enum GatewayEvent {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--init-postgres-schema")) {
+        return run_init_postgres_schema();
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--restore-postgres-archive")) {
         return run_restore_postgres_archive();
     }
@@ -187,6 +192,48 @@ fn main() -> ExitCode {
     };
 
     run_foreground(launch)
+}
+
+#[cfg(not(feature = "postgres-backend"))]
+fn run_init_postgres_schema() -> ExitCode {
+    eprintln!("PostgreSQL schema initialization requires the postgres-backend build.");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "postgres-backend")]
+fn run_init_postgres_schema() -> ExitCode {
+    use agent2api_server::server::db::postgres::PostgresStore;
+
+    let result = (|| {
+        if std::env::args_os().nth(2).is_some() {
+            return Err("Usage: agent2api-server --init-postgres-schema".to_owned());
+        }
+        let url = zeroize::Zeroizing::new(
+            std::env::var("AGENT2API_DATABASE_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("Set AGENT2API_DATABASE_URL to the migration database.")?,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "Could not start the PostgreSQL initialization runtime.".to_owned())?;
+        runtime.block_on(async {
+            PostgresStore::connect(&url).await?;
+            Ok::<(), String>(())
+        })
+    })();
+
+    match result {
+        Ok(()) => {
+            println!("PostgreSQL schema is ready.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(not(feature = "postgres-backend"))]

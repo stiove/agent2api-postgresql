@@ -12,6 +12,9 @@ use super::{sql, AccountStore};
 use crate::server::core::crypto::{self, SecretScope};
 use crate::server::db::{CredentialSource, CredentialSourceError, TaskTransaction, TaskTransactionError};
 
+#[cfg(feature = "postgres-backend")]
+use sql::credential_version::postgres;
+
 pub(crate) use sql::credential_version::{Conflict, Error, StorageFailure};
 
 /// 只存在于加密账号行的顶层；插件secret或公开字段中的同名项不是版本凭据。
@@ -68,7 +71,13 @@ pub(crate) fn strip_imported_row_version(record: &mut super::state::StoredAccoun
 pub(crate) struct RowSource {
     store: AccountStore,
     inner: sql::credential_version::RowStamp,
-    source: CredentialSource,
+    source: Source,
+}
+
+enum Source {
+    Sqlite(CredentialSource),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(postgres::Source),
 }
 
 pub(crate) enum RowFinalError {
@@ -119,13 +128,36 @@ pub(super) struct RowFinalRead<'a> {
 impl RowFinalRead<'_> {
     pub(super) fn with_original_store<R>(
         &self,
-        read: impl FnOnce(&AccountStore, &CredentialSource, &sql::credential_version::RowStamp, &[u8; 32]) -> R,
+        read: impl FnOnce(&AccountStore, Option<&CredentialSource>, &sql::credential_version::RowStamp, &[u8; 32]) -> R,
     ) -> R {
-        read(&self.owner.store, &self.owner.source, &self.owner.inner, &self.key)
+        read(&self.owner.store, self.owner.sqlite_source(), &self.owner.inner, &self.key)
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(super) fn verify_postgres(&self) -> Result<postgres::Lease, RowFinalError> {
+        let Source::Postgres(source) = &self.owner.source else {
+            return Err(RowFinalError::StoreUnavailable);
+        };
+        let pg = self.owner.store.postgres().ok_or(RowFinalError::StoreUnavailable)?;
+        let stamp = &self.owner.inner;
+        let key = &self.key;
+        crate::server::db::postgres::run_blocking(|| postgres::verify(pg, source, stamp, key))
+            .map_err(|error| match error {
+                postgres::FinalError::Transaction(error) => RowFinalError::Transaction(error),
+                postgres::FinalError::Read(error) => RowFinalError::Read(error),
+            })
     }
 }
 
 impl RowSource {
+    fn sqlite_source(&self) -> Option<&CredentialSource> {
+        match &self.source {
+            Source::Sqlite(source) => Some(source),
+            #[cfg(feature = "postgres-backend")]
+            Source::Postgres(_) => None,
+        }
+    }
+
     /// 同步终检只借用原来源；读取和比较成功后才在原账号/连接/IMMEDIATE门内消费。
     /// 不重新prepare、不回退无来源事务；闭包不可联网、await、spawn或反向取锁。
     pub(crate) fn try_final_check<R>(&self, consume: impl FnOnce() -> R) -> RowFinalCheck<R> {
@@ -202,8 +234,16 @@ impl RowSource {
         if self.provider() != RowProvider::DoubaoWork { return Err(Error::UnsupportedProvider); }
         let key = cached_key()?;
         let _guard = self.store.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Source::Postgres(source) = &self.source {
+            let pg = self.store.postgres().ok_or(Error::Storage(StorageFailure::Unavailable))?;
+            return crate::server::db::postgres::run_blocking(|| {
+                postgres::doubao_proxy(pg, source, &self.inner, &key)
+            });
+        }
         let db = self.store.database().ok_or(Error::Storage(StorageFailure::Unavailable))?;
-        db.commit_credential_source(&self.source, |conn| {
+        let source = self.sqlite_source().ok_or(Error::Storage(StorageFailure::Unavailable))?;
+        db.commit_credential_source(source, |conn| {
             sql::credential_version::row_egress::doubao_proxy(conn, &key, &self.inner)
         }).map_err(source_error)?
     }
@@ -228,6 +268,13 @@ impl AccountStore {
     fn prepare_row_source_inner(&self, provider: RowProvider, id: &str, account_maintenance: bool) -> Result<RowSource, Error> {
         let key = cached_key()?;
         let _guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(pg) = self.postgres() {
+            let (inner, source) = crate::server::db::postgres::run_blocking(|| {
+                postgres::prepare(pg, &key, provider, id, account_maintenance)
+            })?;
+            return Ok(RowSource { store: self.clone(), inner, source: Source::Postgres(source) });
+        }
         let db = self
             .database()
             .ok_or(Error::Storage(StorageFailure::Unavailable))?;
@@ -239,7 +286,7 @@ impl AccountStore {
         Ok(RowSource {
             store: self.clone(),
             inner,
-            source,
+            source: Source::Sqlite(source),
         })
     }
 }

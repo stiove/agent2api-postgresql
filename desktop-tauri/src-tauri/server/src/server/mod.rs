@@ -622,7 +622,15 @@ impl ServerState {
             billing.clone(),
         ));
         // 更新管理器：下载目录 `{config_dir}/updates`，与壳侧 update::download_dir() 同源
-        let update = core::update::init_global(UpdateManager::new(config_dir.clone()));
+        let allow_container_update = match &database {
+            StartupDatabase::Sqlite(_) => true,
+            #[cfg(feature = "postgres-backend")]
+            StartupDatabase::Postgres(_) => false,
+        };
+        let update = core::update::init_global(UpdateManager::with_container_update(
+            config_dir.clone(),
+            allow_container_update,
+        ));
 
         // 请求统计：本切片起数据进统一库的 `requests` / `request_daily` 两张表
         // （旧 `requests.jsonl` / `request-daily.jsonl` 由 `migrate::import_requests`

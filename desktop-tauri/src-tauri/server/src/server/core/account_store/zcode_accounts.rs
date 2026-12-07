@@ -28,7 +28,6 @@ use crate::server::core::providers::zcode;
 use crate::server::core::providers::zcode::region::Region;
 use crate::server::logging;
 
-use super::sql;
 use super::state::StoredAccount;
 use super::store::{AccountStore, AccountStoreError};
 
@@ -170,9 +169,7 @@ impl AccountStore {
             ));
         };
         let guard = self.guard();
-        let Some(mut record) = self.record_by_id(&guard, account_id) else {
-            return Err(AccountStoreError::not_found("账号不存在"));
-        };
+        let (mut record, revision) = self.load_for_edit(&guard, account_id)?;
         // 已经是这条通道（且记录里写着）时不写盘：保存设置时前端只在「真的改了」
         // 才带这个键，走到这里说明记录里本来就是目标值 —— 重写一次会让
         // `updatedAt` 无谓地跳动
@@ -187,7 +184,7 @@ impl AccountStore {
         }
         record.set_zcode_plan(plan);
         record.set_updated_at(logging::now_ms());
-        self.with_conn(&guard, |conn| sql::update_in_place(conn, &record))?;
+        self.save_account_edit(&guard, &record, revision)?;
         // 账号锁先放开再动作限额表（两把锁不嵌套，见 `remove_account` 的说明）
         drop(guard);
         // ── 换通道顺手清掉限额标记（不做这件事的后果）────────────────
@@ -229,7 +226,7 @@ impl AccountStore {
     pub fn mark_zcode_claim(&self, account_id: &str, plan_id: &str, at: i64) -> bool {
         if at <= 0 { return false; }
         let guard = self.guard();
-        let Some(mut record) = self.record_by_id(&guard, account_id) else {
+        let Ok((mut record, revision)) = self.load_for_edit(&guard, account_id) else {
             return false;
         };
         if at > record.claim_at() {
@@ -244,8 +241,7 @@ impl AccountStore {
             prune_claim_ledger(&mut ledger, logging::now_ms());
             record.set_claim_plans(ledger);
         }
-        self.with_conn(&guard, |conn| sql::update_in_place(conn, &record))
-            .is_ok()
+        self.save_account_edit(&guard, &record, revision).is_ok()
     }
 }
 

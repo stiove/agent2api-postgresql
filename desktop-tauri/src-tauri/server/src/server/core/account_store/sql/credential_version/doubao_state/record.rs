@@ -256,6 +256,21 @@ impl RawSlot {
         retained_json::check_loaded(&self.value, plugin, public)?;
         stamp.verify_doubao_loaded(conn, &self.value, plugin, public).map_err(StateError::Account)
     }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(super) fn verify_postgres(
+        &self, stamp: &RowStamp, epoch: &str, enabled: bool, priority: i64, added_at: i64,
+    ) -> Result<(), StateError> {
+        let plugin = match self.value.get("pluginSecret") {
+            Some(Value::String(_)) => Some(&self.plugin), other => other,
+        };
+        let public = match self.value.get("pluginPublic") {
+            Some(Value::String(_)) => Some(&self.public), other => other,
+        };
+        retained_json::check_loaded(&self.value, plugin, public)?;
+        stamp.verify_doubao_values(epoch, &self.value, plugin, public, i64::from(enabled), priority, added_at)
+            .map_err(StateError::Account)
+    }
 }
 
 /// 只读真实原行，部分明文/JSON/兼容解码在错误时也留在调用方锁外所有者中。
@@ -287,21 +302,7 @@ pub(super) fn load_raw_into(
         if size <= 0 { return Err(Error::InvalidRecord.into()); }
         if size > super::bounded::MAX_ROW_BYTES as i64 { return Err(Error::LimitExceeded.into()); }
         let encoded = text(0, super::bounded::MAX_ROW_BYTES)?;
-        super::envelope::open_into(encoded, key, &mut slot.envelope)?;
-        retained_json::parse_into(&slot.envelope.plaintext, &mut slot.value,
-            &mut slot.pending_key, &mut slot.displaced_key, &mut slot.decoder, super::bounded::MAX_PLAIN_BYTES)?;
-        if !slot.value.is_object() || slot.value["id"].as_str() != Some(stamp.account())
-            || slot.value["provider"].as_str() != Some(stamp.provider().id()) { return Err(Error::InvalidRecord.into()); }
-        for (name, decoded, decoder, maximum) in [
-            ("pluginSecret", &mut slot.plugin, &mut slot.plugin_decoder, super::bounded::MAX_SECRET_BYTES),
-            ("pluginPublic", &mut slot.public, &mut slot.public_decoder, super::bounded::MAX_PUBLIC_BYTES),
-        ] {
-            if let Some(Value::String(raw)) = slot.value.get(name) {
-                retained_json::parse_into(raw.as_bytes(), decoded, &mut slot.pending_key,
-                    &mut slot.displaced_key, decoder, maximum)?;
-                if !decoded.is_object() { return Err(Error::InvalidRecord.into()); }
-            }
-        }
+        decode_into(encoded, key, stamp, slot)?;
         if rows.next().map_err(|error| storage::sql_error(error, StorageFailure::Read))?.is_some() {
             return Err(Error::InvalidRecord.into());
         }
@@ -310,6 +311,27 @@ pub(super) fn load_raw_into(
     let finalized = statement.finalize().map_err(|error| storage::sql_error(error, StorageFailure::Read));
     result?;
     finalized?;
+    Ok(())
+}
+
+pub(super) fn decode_into(
+    encoded: &str, key: &[u8; 32], stamp: &RowStamp, slot: &mut RawSlot,
+) -> Result<(), StateError> {
+    super::envelope::open_into(encoded, key, &mut slot.envelope)?;
+    retained_json::parse_into(&slot.envelope.plaintext, &mut slot.value,
+        &mut slot.pending_key, &mut slot.displaced_key, &mut slot.decoder, super::bounded::MAX_PLAIN_BYTES)?;
+    if !slot.value.is_object() || slot.value["id"].as_str() != Some(stamp.account())
+        || slot.value["provider"].as_str() != Some(stamp.provider().id()) { return Err(Error::InvalidRecord.into()); }
+    for (name, decoded, decoder, maximum) in [
+        ("pluginSecret", &mut slot.plugin, &mut slot.plugin_decoder, super::bounded::MAX_SECRET_BYTES),
+        ("pluginPublic", &mut slot.public, &mut slot.public_decoder, super::bounded::MAX_PUBLIC_BYTES),
+    ] {
+        if let Some(Value::String(raw)) = slot.value.get(name) {
+            retained_json::parse_into(raw.as_bytes(), decoded, &mut slot.pending_key,
+                &mut slot.displaced_key, decoder, maximum)?;
+            if !decoded.is_object() { return Err(Error::InvalidRecord.into()); }
+        }
+    }
     Ok(())
 }
 
@@ -322,9 +344,7 @@ pub(super) fn update_raw(
         return Err(Error::InvalidRecord.into());
     }
     storage::ensure_no_triggers(conn)?;
-    retained_json::encode_into(raw, &mut output.plaintext, super::bounded::MAX_PLAIN_BYTES)?;
-    super::envelope::seal_into(key, output)?;
-    if output.encoded.len() > super::bounded::MAX_ROW_BYTES { return Err(Error::LimitExceeded.into()); }
+    encode_into(key, raw, output)?;
     let mut statement = conn.prepare("UPDATE main.accounts SET data=?3 WHERE id=?1 AND provider=?2")
         .map_err(|error| storage::sql_error(error, StorageFailure::Write))?;
     let changed = statement.execute(rusqlite::params![stamp.account(), stamp.provider().id(), output.encoded.as_str()])
@@ -332,5 +352,12 @@ pub(super) fn update_raw(
     let finalized = statement.finalize().map_err(|error| storage::sql_error(error, StorageFailure::Write));
     if changed? != 1 { return Err(Error::Conflict(super::super::Conflict::MissingAccount).into()); }
     finalized?;
+    Ok(())
+}
+
+pub(super) fn encode_into(key: &[u8; 32], raw: &Value, output: &mut Envelope) -> Result<(), StateError> {
+    retained_json::encode_into(raw, &mut output.plaintext, super::bounded::MAX_PLAIN_BYTES)?;
+    super::envelope::seal_into(key, output)?;
+    if output.encoded.len() > super::bounded::MAX_ROW_BYTES { return Err(Error::LimitExceeded.into()); }
     Ok(())
 }

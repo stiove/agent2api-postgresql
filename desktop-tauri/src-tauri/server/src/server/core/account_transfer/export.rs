@@ -37,57 +37,74 @@ pub struct AccountFiles {
     pub failed: Vec<ExportFailure>,
 }
 
+type ExportRecord = (String, Result<Option<StoredAccount>, String>);
+
 pub fn export_account_files(
     store: &AccountStore,
     selection: ExportSelection,
 ) -> Result<AccountFiles, AccountStoreError> {
     let definitions = crate::server::core::custom_providers::list();
     let stamp = crate::server::logging::now_ms();
+    let records = export_records(store, selection)?;
+    let mut result = AccountFiles {
+        total: records.len(),
+        files: Vec::new(),
+        failed: Vec::new(),
+    };
+    for (index, (id, record)) in records.into_iter().enumerate() {
+        match record {
+            Ok(Some(record)) => match account_file(&record, &definitions, stamp, index + 1) {
+                Ok(file) => result.files.push(file),
+                Err(error) => result.failed.push(ExportFailure { id, name: record.name(), error }),
+            },
+            Ok(None) => result.failed.push(ExportFailure {
+                id,
+                name: String::new(),
+                error: "账号不存在".to_string(),
+            }),
+            Err(error) => result.failed.push(ExportFailure { id, name: String::new(), error }),
+        }
+    }
+    Ok(result)
+}
+
+fn export_records(store: &AccountStore, selection: ExportSelection) -> Result<Vec<ExportRecord>, AccountStoreError> {
     store.with_lock(|guard| {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = store.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                let accounts = postgres.accounts();
+                match selection {
+                    ExportSelection::Account(id) => {
+                        let record = accounts.load(&id).await.map(|value| value.map(|row| row.record));
+                        Ok(vec![(id, record)])
+                    }
+                    ExportSelection::Provider(provider) => {
+                        let rows = accounts.ordered_rows_by_provider(&provider).await
+                            .map_err(|error| AccountStoreError::new(error, 500))?;
+                        Ok(rows.into_iter().map(|(id, data)| {
+                            let decoded = sql::decode_data(&data).map(Some).map_err(|error| error.describe().to_owned());
+                            (id, decoded)
+                        }).collect())
+                    }
+                }
+            });
+        }
         let ids = match selection {
             ExportSelection::Account(id) => vec![id],
             ExportSelection::Provider(provider) => {
                 let mut rows = store.with_conn(guard, sql::queue_rows)?;
                 rows.retain(|row| row.provider == provider);
-                rows.sort_by_key(|row| (row.priority, row.added_at, row.id.clone()));
+                rows.sort_by(|left, right| {
+                    (left.priority, left.added_at, left.id.as_str()).cmp(&(right.priority, right.added_at, right.id.as_str()))
+                });
                 rows.into_iter().map(|row| row.id).collect()
             }
         };
-        let mut result = AccountFiles {
-            total: ids.len(),
-            files: Vec::new(),
-            failed: Vec::new(),
-        };
-        for (index, id) in ids.into_iter().enumerate() {
-            let record = match store.with_conn(guard, |conn| sql::load_by_id(conn, &id)) {
-                Ok(Some(record)) => record,
-                Ok(None) => {
-                    result.failed.push(ExportFailure {
-                        id,
-                        name: String::new(),
-                        error: "账号不存在".to_string(),
-                    });
-                    continue;
-                }
-                Err(error) => {
-                    result.failed.push(ExportFailure {
-                        id,
-                        name: String::new(),
-                        error: error.message,
-                    });
-                    continue;
-                }
-            };
-            match account_file(&record, &definitions, stamp, index + 1) {
-                Ok(file) => result.files.push(file),
-                Err(error) => result.failed.push(ExportFailure {
-                    id,
-                    name: record.name(),
-                    error,
-                }),
-            }
-        }
-        Ok(result)
+        Ok(ids.into_iter().map(|id| {
+            let record = store.with_conn(guard, |conn| sql::load_by_id(conn, &id)).map_err(|error| error.message);
+            (id, record)
+        }).collect())
     })
 }
 

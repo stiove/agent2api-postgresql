@@ -76,24 +76,7 @@ pub(super) fn load_for(
     if !matches!(enabled, 0 | 1) {
         return Err(Error::InvalidRecord);
     }
-    let record = decode(raw, key)?;
-    if record.id() != column_id
-        || record.get("provider").and_then(Value::as_str) != Some(provider)
-        || record
-            .get("enabled")
-            .is_some_and(|value| !value.is_boolean())
-        || (if record.enabled() { 1 } else { 0 }) != enabled
-        || record
-            .get("priority")
-            .is_some_and(|value| value.as_i64().is_none())
-        || record.priority() != integer(row, 6)?
-        || record
-            .get("addedAt")
-            .is_some_and(|value| value.as_i64().is_none())
-        || record.added_at() != integer(row, 7)?
-    {
-        return Err(Error::InvalidRecord);
-    }
+    let record = decode_row(raw, key, id, provider, enabled == 1, integer(row, 6)?, integer(row, 7)?)?;
     if rows
         .next()
         .map_err(|error| sql_error(error, StorageFailure::Read))?
@@ -128,6 +111,24 @@ fn integer(row: &Row<'_>, column: usize) -> Result<i64, Error> {
         ValueRef::Integer(value) => Ok(value),
         _ => Err(Error::InvalidRecord),
     }
+}
+
+pub(super) fn decode_row(
+    raw: &str, key: &[u8; 32], id: &str, provider: &str, enabled: bool, priority: i64, added_at: i64,
+) -> Result<StoredAccount, Error> {
+    let record = decode(raw, key)?;
+    if record.id() != id
+        || record.get("provider").and_then(Value::as_str) != Some(provider)
+        || record.get("enabled").is_some_and(|value| !value.is_boolean())
+        || record.enabled() != enabled
+        || record.get("priority").is_some_and(|value| value.as_i64().is_none())
+        || record.priority() != priority
+        || record.get("addedAt").is_some_and(|value| value.as_i64().is_none())
+        || record.added_at() != added_at
+    {
+        return Err(Error::InvalidRecord);
+    }
+    Ok(record)
 }
 
 fn decode(raw: &str, key: &[u8; 32]) -> Result<StoredAccount, Error> {
@@ -288,15 +289,7 @@ pub(super) fn update_existing_for(
     if !super::maintained_provider(provider) || record.provider() != provider {
         return Err(Error::UnsupportedProvider);
     }
-    let bytes = Zeroizing::new(bounded::encode(
-        &record.to_value(),
-        bounded::MAX_PLAIN_BYTES,
-    )?);
-    let data = crypto::seal_with_key(&bytes, key)
-        .map_err(|_| Error::Storage(StorageFailure::Encryption))?;
-    if data.len() > bounded::MAX_ROW_BYTES {
-        return Err(Error::LimitExceeded);
-    }
+    let data = encode(record, key)?;
     // 本合同只修改data；id/provider/priority/enabled/added_at均取事务内当前行而且不变。
     // 刻意不走update_in_place：它的缺行INSERT回落不适用于条件提交。
     let changed = conn
@@ -309,4 +302,14 @@ pub(super) fn update_existing_for(
         return Err(Error::Conflict(Conflict::MissingAccount));
     }
     Ok(())
+}
+
+pub(super) fn encode(record: &StoredAccount, key: &[u8; 32]) -> Result<String, Error> {
+    let bytes = Zeroizing::new(bounded::encode(&record.to_value(), bounded::MAX_PLAIN_BYTES)?);
+    let data = crypto::seal_with_key(&bytes, key)
+        .map_err(|_| Error::Storage(StorageFailure::Encryption))?;
+    if data.len() > bounded::MAX_ROW_BYTES {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(data)
 }

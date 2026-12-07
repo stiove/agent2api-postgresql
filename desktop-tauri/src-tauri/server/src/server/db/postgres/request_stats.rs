@@ -10,6 +10,7 @@ use crate::server::request_stats::{
 mod local_direct;
 mod model_recency;
 mod panel_reads;
+mod pricing;
 mod queries;
 mod retention;
 mod usage_report;
@@ -519,12 +520,16 @@ async fn add_to_daily(conn: &mut PgConnection, entry: &RequestEntry) -> Result<(
         None => DailyEntry::new(date),
     };
     fold_request_into_day(&mut day, entry);
+    write_daily(conn, &day).await
+}
+
+async fn write_daily(conn: &mut PgConnection, day: &DailyEntry) -> Result<(), String> {
     sqlx::query(
         "INSERT INTO agent2api.request_daily (date, entry) VALUES ($1, $2)
          ON CONFLICT (date) DO UPDATE SET entry = EXCLUDED.entry",
     )
     .bind(&day.date)
-    .bind(encode(&day)?)
+    .bind(encode(day)?)
     .execute(conn)
     .await
     .map_err(storage_error)?;

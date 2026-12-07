@@ -1,0 +1,84 @@
+diff --git a/wasm/Cargo.lock b/wasm/Cargo.lock
+index 90bdcc9db0130c3905e2a38e16aa18ad1de22b5e..c93937ea973f2f65c3dd5bb4623687cb668ecdf2 100644
+--- a/wasm/Cargo.lock
++++ b/wasm/Cargo.lock
+@@ -320,5 +320,5 @@ dependencies = [
+ [[package]]
+ name = "agent2api-wasm-qoder-intl"
+-version = "0.1.1"
++version = "0.1.2-local.1"
+ dependencies = [
+  "aes",
+diff --git a/wasm/build.mjs b/wasm/build.mjs
+index 64abd3280488c9ca7e17c7aee16e8bcbcc1d22cc..04fe6d249bc13e4c0f36024459fd83aeef384aa0 100644
+--- a/wasm/build.mjs
++++ b/wasm/build.mjs
+@@ -76,5 +76,7 @@ const entry = manifest.entry?.[target]
+ if (!entry || entry.includes('..') || entry.includes(':') || entry.startsWith('/') || entry.includes('\\')) throw new Error('Wasm 入口路径无效')
+ const crate = `agent2api-wasm-${provider}`
+-execFileSync('cargo', ['build', '--manifest-path', join(root, 'Cargo.toml'), '-p', crate, '--target', target, '--release', '--locked'], { cwd: root, stdio: 'inherit' })
++if (process.env.AGENT2API_WASM_SKIP_BUILD !== '1') {
++  execFileSync('cargo', ['build', '--manifest-path', join(root, 'Cargo.toml'), '-p', crate, '--target', target, '--release', '--locked'], { cwd: root, stdio: 'inherit' })
++}
+ const buildRoot = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target')
+ const module = readFileSync(join(buildRoot, target, 'release', `${crate.replaceAll('-', '_')}.wasm`))
+diff --git a/wasm/qoder-intl/Cargo.toml b/wasm/qoder-intl/Cargo.toml
+index cb1a24e3242a0fe48a1fd0b4d83b45b99b658604..1eb055db4f27a27accd43ee401ebd05d63729821 100644
+--- a/wasm/qoder-intl/Cargo.toml
++++ b/wasm/qoder-intl/Cargo.toml
+@@ -1,5 +1,5 @@
+ [package]
+ name = "agent2api-wasm-qoder-intl"
+-version = "0.1.1"
++version = "0.1.2-local.1"
+ edition = "2021"
+ license = "AGPL-3.0-only"
+diff --git a/wasm/qoder-intl/pack.json b/wasm/qoder-intl/pack.json
+index 8faaf1fbe07000cd1fbd98fd2836f16cb05a2fe9..50794dcb5da8fff55a9f618ead274837787e0234 100644
+--- a/wasm/qoder-intl/pack.json
++++ b/wasm/qoder-intl/pack.json
+@@ -3,5 +3,5 @@
+   "name": "Qoder 国际版",
+   "description": "提供国际版对话与模型目录查询，支持设备授权与令牌导入及自动续期，可查分桶额度与福利（每日活动暂受风控限制）。",
+-  "version": "0.1.1",
++  "version": "0.1.2-local.1",
+   "protocol": 1,
+   "providers": [
+diff --git a/wasm/qoder-intl/src/output.rs b/wasm/qoder-intl/src/output.rs
+index 6cde2c3bc5c224a3f8e8463edbad83d555dd48a3..9a5e5e05e213259aee58e2f93619c78a9ef76e3a 100644
+--- a/wasm/qoder-intl/src/output.rs
++++ b/wasm/qoder-intl/src/output.rs
+@@ -36,4 +36,10 @@ pub fn parse(data: &str) -> Result<Event> {
+         Some(value) => value.clone(),
+         None if envelope.get("choices").is_some() || envelope.get("usage").is_some() => envelope,
++        // Sonus closes a successful stream with `event: finish` whose data contains
++        // timing metadata only. SseDecoder intentionally exposes just the data, so
++        // recognize the exact timing shape here as the completion marker.
++        None if envelope["firstTokenDuration"].is_number()
++            && envelope["serverDuration"].is_number()
++            && envelope["totalDuration"].is_number() => return Ok(Event::Done),
+         None if envelope["isQueued"] == false => return Ok(Event::Skip),
+         None => return Err(Error::http(502, "Qoder SSE 信封缺少 body")),
+@@ -50,4 +56,22 @@ pub fn parse(data: &str) -> Result<Event> {
+     Ok(Event::Chunk(inner))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn sonus_finish_timing_completes_the_stream() {
++        let event = parse(
++            r#"{"firstTokenDuration":123,"serverDuration":456,"totalDuration":789}"#,
++        );
++        assert!(matches!(event, Ok(Event::Done)));
++    }
++
++    #[test]
++    fn unknown_bodyless_frame_still_fails() {
++        assert!(parse(r#"{"unexpected":true}"#).is_err());
++    }
++}
+ struct Choice {
+     parser: Option<thinking::Parser>,

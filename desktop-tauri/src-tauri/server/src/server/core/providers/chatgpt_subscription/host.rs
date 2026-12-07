@@ -73,7 +73,7 @@ pub(super) fn get() -> Result<String, GatewayError> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let store = account::shared()?;
-    let path = store.file().with_file_name("chatgpt-subscription-host");
+    let path = identity_path(store.file());
     if let Some(id) = read(&path)? {
         return Ok(id);
     }
@@ -93,5 +93,25 @@ pub(super) fn get() -> Result<String, GatewayError> {
             read(&path)?.ok_or_else(|| GatewayError::new("ChatGPT 安装标识被其他进程修改，请重试"))
         }
         Err(_) => Err(GatewayError::new("无法保存 ChatGPT 安装标识")),
+    }
+}
+
+fn identity_path(configured_db: &Path) -> std::path::PathBuf {
+    if configured_db.as_os_str().is_empty() {
+        return crate::paths::config_dir().join("chatgpt-subscription-host");
+    }
+    configured_db.with_file_name("chatgpt-subscription-host")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_path_follows_the_config_directory_for_postgres() {
+        let home = crate::paths::config_dir();
+        let expected = home.join("chatgpt-subscription-host");
+        assert_eq!(identity_path(Path::new("")), expected);
+        assert_eq!(identity_path(&home.join("agent2api.db")), expected);
     }
 }

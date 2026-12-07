@@ -559,5 +559,41 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
     assert_ne!(first.account["id"], second.account["id"]);
     assert_eq!(gateway.remove_custom_accounts(custom_provider).map_err(|error| error.to_string())?, 3);
     assert!(accounts.list_by_provider(custom_provider).await?.is_empty());
+
+    let catpaw_id = "legacy-catpaw-balance-fixture";
+    let zcode_id = "zcode-plan-claim-fixture";
+    for (id, provider, priority) in [(catpaw_id, "catpaw", 700), (zcode_id, "zcode", 701)] {
+        let record = StoredAccount::from_value(json!({
+            "id": id, "provider": provider, "priority": priority,
+            "enabled": true, "updatedAt": 1, "unknown": {"keep": true},
+        })).unwrap();
+        assert!(accounts.insert(&record).await?.is_some());
+    }
+    let token = "synthetic-catpaw-balance";
+    assert_eq!(gateway.update_catpaw_balance_token(catpaw_id, &json!(format!("Bearer {token}")))
+        .map_err(|error| error.to_string())?.len(), 1);
+    let catpaw = accounts.load(catpaw_id).await?.unwrap();
+    assert_eq!(catpaw.record.to_value()["balanceToken"], token);
+    assert_eq!(catpaw.record.to_value()["unknown"]["keep"], true);
+    assert!(catpaw.record.to_value().get("pluginSecret").is_none());
+    assert!(gateway.update_catpaw_balance_token(catpaw_id, &json!(token))
+        .map_err(|error| error.to_string())?.is_empty());
+    assert_eq!(accounts.load(catpaw_id).await?.unwrap().revision, catpaw.revision);
+    gateway.update_catpaw_balance_token(catpaw_id, &serde_json::Value::Null)
+        .map_err(|error| error.to_string())?;
+    assert!(accounts.load(catpaw_id).await?.unwrap().record.to_value().get("balanceToken").is_none());
+
+    assert!(!gateway.update_zcode_plan(zcode_id, &json!("start-plan"))
+        .map_err(|error| error.to_string())?.is_empty());
+    let zcode = accounts.load(zcode_id).await?.unwrap();
+    let at = crate::server::logging::now_ms();
+    assert!(gateway.mark_zcode_claim(zcode_id, "fixture-plan", at));
+    assert!(gateway.mark_zcode_claim(zcode_id, "fixture-plan", at - 1));
+    let saved = accounts.load(zcode_id).await?.unwrap().record.to_value();
+    assert_eq!(saved["zcodePlan"], "start-plan");
+    assert_eq!(saved["claimAt"], at);
+    assert_eq!(saved["claimPlans"]["fixture-plan"], at);
+    assert_eq!(saved["updatedAt"], zcode.record.to_value()["updatedAt"]);
+    assert_eq!(saved["unknown"]["keep"], true);
     Ok(())
 }
