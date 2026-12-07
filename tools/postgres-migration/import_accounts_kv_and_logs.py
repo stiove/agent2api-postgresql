@@ -58,12 +58,21 @@ class ImportExtension:
     verify: str = ""
 
 
-def finalize(next_log_id: int, *extensions: ImportExtension) -> bytes:
+def finalize(
+    next_log_id: int, *extensions: ImportExtension, seed_conditions: dict[str, str] | None = None,
+) -> bytes:
     tables = ("kv", "accounts", "logs", *(table for extension in extensions for table in extension.tables))
     extension_inserts = "\n".join(extension.insert for extension in extensions)
     extension_verifications = "\n".join(extension.verify for extension in extensions)
     locked = ", ".join(f"agent2api.{table}" for table in tables)
-    not_empty = "\n        OR ".join(f"EXISTS (SELECT 1 FROM agent2api.{table})" for table in tables)
+    # Conditions describe rows installed by a migration on an otherwise empty target.
+    seed_conditions = seed_conditions or {}
+    not_empty = "\n        OR ".join(
+        f"EXISTS (SELECT 1 FROM agent2api.{table}"
+        + (f" WHERE NOT ({seed_conditions[table]})" if table in seed_conditions else "")
+        + ")"
+        for table in tables
+    )
     staged_counts = ",\n       ".join(
         f"(SELECT count(*) FROM pg_temp.{table}_import_stage) AS {table}_count"
         for table in tables

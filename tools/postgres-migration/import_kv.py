@@ -135,7 +135,9 @@ def read_v45_snapshot(snapshot: Path):
         raise ImportFailure(str(error)) from None
 
 
-def validate_shape(db: sqlite3.Connection, table_name: str, expected: list[tuple]):
+def validate_shape(
+    db: sqlite3.Connection, table_name: str, expected: list[tuple], *, without_rowid: bool = False,
+):
     table = db.execute(
         'SELECT type, wr FROM pragma_table_list WHERE "schema" = ? AND name = ?',
         ("main", table_name),
@@ -144,7 +146,7 @@ def validate_shape(db: sqlite3.Connection, table_name: str, expected: list[tuple
         'SELECT name, type, "notnull", pk, hidden FROM pragma_table_xinfo(?, ?) ORDER BY cid',
         (table_name, "main"),
     ).fetchall()
-    if table != ("table", 0) or schema != expected:
+    if table != ("table", int(without_rowid)) or schema != expected:
         raise ImportFailure(f"The source {table_name.upper()} table is not the reviewed v45 shape.")
 
 
@@ -228,6 +230,9 @@ def run_psql(
             b"A2K14": "PostgreSQL local-direct references differ from the source. The transaction was rolled back.",
             b"A2K15": "PostgreSQL local-direct file checkpoints differ from the source. The transaction was rolled back.",
             b"A2K16": "PostgreSQL account usage records differ from the source. The transaction was rolled back.",
+            b"A2K17": "PostgreSQL model recency differs from the source. The transaction was rolled back.",
+            b"A2K18": "PostgreSQL model recency cursor differs from the source. The transaction was rolled back.",
+            b"A2K19": "PostgreSQL model recency triggers are missing or disabled. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
         }
         raise ImportFailure(reasons.get(state, "PostgreSQL did not confirm the import. Check the connection and target schema."))
