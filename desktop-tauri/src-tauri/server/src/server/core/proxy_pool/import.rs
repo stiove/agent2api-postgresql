@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{is_manual, normalize_item, read_items, text_of, write_items};
+use super::{is_manual, normalize_item, read_items_for_write, text_of, write_items};
 
 const MAX_BATCH: usize = 500;
 
@@ -19,7 +19,7 @@ pub(super) fn create(input: &Value) -> Result<Value, String> {
         return Err(format!("每次批量添加需要 1-{MAX_BATCH} 条代理"));
     }
     let _guard = super::mutation_lock();
-    let mut items = read_items();
+    let (mut items, previous) = read_items_for_write()?;
     let mut added = Vec::new();
     let mut duplicates = Vec::new();
     let mut errors = Vec::new();
@@ -41,7 +41,7 @@ pub(super) fn create(input: &Value) -> Result<Value, String> {
     }
     if !pending.is_empty() {
         pending.append(&mut items);
-        write_items(&pending)?;
+        write_items(&pending, previous.as_deref())?;
         crate::server::logging::log("[Proxies]", &format!("✅ 批量新增 {} 条代理，跳过 {} 条重复地址", added.len(), duplicates.len()));
     }
     Ok(json!({ "added": added, "duplicates": duplicates, "errors": errors }))

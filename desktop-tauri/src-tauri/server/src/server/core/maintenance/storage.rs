@@ -5,23 +5,47 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::logging;
 
 use super::types::{self, Detail, Item, Query, Run};
 
 pub const RETENTION_DAYS: i64 = 30;
 pub const MAX_RECORDS: i64 = 2000;
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum Storage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORAGE: OnceLock<Storage> = OnceLock::new();
 const COLUMNS: &str = "id, task_id, source, retry_of, started_at, finished_at, status, refreshed, skipped, failed, total, error, metadata, duration_ms";
 
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = STORAGE.set(Storage::Sqlite(db));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(db: PostgresStore) -> Result<(), String> {
+    STORAGE
+        .set(Storage::Postgres(db))
+        .map_err(|_| "维护记录存储已初始化".to_string())
+}
+
+#[cfg(feature = "postgres-backend")]
+fn postgres() -> Option<&'static PostgresStore> {
+    match STORAGE.get()? {
+        Storage::Sqlite(_) => None,
+        Storage::Postgres(db) => Some(db),
+    }
 }
 
 fn database() -> Result<&'static Db, String> {
-    DB.get()
-        .and_then(Option::as_ref)
-        .ok_or_else(|| "维护记录数据库不可用".to_string())
+    match STORAGE.get() {
+        Some(Storage::Sqlite(Some(db))) => Ok(db),
+        _ => Err("维护记录数据库不可用".to_string()),
+    }
 }
 
 fn sql<T>(result: rusqlite::Result<T>) -> Result<T, String> {
@@ -64,24 +88,12 @@ impl Recorder {
             error: None,
             metadata: None,
         };
-        database()?.with(|conn| sql(conn.execute(
-            "INSERT INTO maintenance_runs (id, task_id, source, retry_of, started_at, heartbeat_at, status) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'running')",
-            params![run.id, run.task_id, run.source, run.retry_of, now],
-        ))).ok_or_else(|| "维护记录数据库繁忙".to_string())??;
+        start_run(&run)?;
         let run_id = run.id.clone();
         let heartbeat = crate::spawn_task(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                let Ok(db) = database() else {
-                    break;
-                };
-                let result = db.with(|conn| {
-                    conn.execute(
-                    "UPDATE maintenance_runs SET heartbeat_at=?2 WHERE id=?1 AND status='running'",
-                    params![run_id, logging::now_ms()],
-                )
-                });
-                if matches!(result, Some(Ok(0))) {
+                if !heartbeat_alive(&run_id, logging::now_ms()) {
                     break;
                 }
             }
@@ -119,24 +131,7 @@ impl Recorder {
             .map(serde_json::to_string)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
-        let result = database()?.with_mut(|conn| -> Result<(), String> {
-            let tx = sql(conn.transaction())?;
-            for (position, (item, data)) in results.iter().zip(encoded_items.iter()).enumerate() {
-                sql(tx.execute(
-                    "INSERT INTO maintenance_items (run_id, position, provider, account_id, account_name, status, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![self.run.id, position as i64, item.provider, item.account_id, item.account_name, item.status, data],
-                ))?;
-            }
-            sql(tx.execute(
-                "UPDATE maintenance_runs SET finished_at=?2, status=?3, refreshed=?4, skipped=?5, failed=?6, total=?7, metadata=?8, duration_ms=?9, error=NULL WHERE id=?1",
-                params![self.run.id, self.run.finished_at, self.run.status, refreshed as i64, skipped as i64, failed as i64, results.len() as i64, encoded_metadata, self.run.duration_ms],
-            ))?;
-            recover_interrupted(&tx)?;
-            let cutoff = logging::now_ms().saturating_sub(RETENTION_DAYS * 86_400_000);
-            sql(tx.execute("DELETE FROM maintenance_runs WHERE status != 'running' AND (started_at < ?1 OR id IN (SELECT id FROM maintenance_runs WHERE status != 'running' ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?2))", params![cutoff, MAX_RECORDS]))?;
-            sql(tx.execute("DELETE FROM maintenance_items WHERE NOT EXISTS (SELECT 1 FROM maintenance_runs r WHERE r.id = maintenance_items.run_id)", []))?;
-            sql(tx.commit())
-        }).ok_or_else(|| "维护记录数据库繁忙".to_string()).and_then(|result| result);
+        let result = finish_run(&self.run, &results, encoded_metadata.as_deref(), &encoded_items);
         if let Err(error) = result {
             let message = types::safe_message(&format!(
                 "维护已执行，但结果保存失败：{error}；请勿因记录失败反复执行"
@@ -159,16 +154,81 @@ impl Drop for Recorder {
         if self.finished {
             return;
         }
-        if let Ok(db) = database() {
-            let message = self
-                .failure
-                .as_deref()
-                .unwrap_or("执行中断，结果可能已部分生效，请先核对账号状态");
-            let _ = db.with(|conn| conn.execute(
-                "UPDATE maintenance_runs SET status='interrupted', finished_at=?2, error=?3 WHERE id=?1 AND status='running'",
-                params![self.run.id, logging::now_ms(), message],
-            ));
+        let message = self
+            .failure
+            .as_deref()
+            .unwrap_or("执行中断，结果可能已部分生效，请先核对账号状态");
+        interrupt_run(&self.run.id, message);
+    }
+}
+
+fn start_run(run: &Run) -> Result<(), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.maintenance_history().start(run).await });
+    }
+    database()?.with(|conn| sql(conn.execute(
+        "INSERT INTO maintenance_runs (id, task_id, source, retry_of, started_at, heartbeat_at, status) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'running')",
+        params![run.id, run.task_id, run.source, run.retry_of, run.started_at],
+    ))).ok_or_else(|| "维护记录数据库繁忙".to_string())??;
+    Ok(())
+}
+
+fn heartbeat_alive(id: &str, now: i64) -> bool {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.maintenance_history().heartbeat(id, now).await })
+            .unwrap_or(true);
+    }
+    let Ok(db) = database() else { return false };
+    !matches!(
+        db.with(|conn| conn.execute(
+            "UPDATE maintenance_runs SET heartbeat_at=?2 WHERE id=?1 AND status='running'",
+            params![id, now],
+        )),
+        Some(Ok(0))
+    )
+}
+
+fn finish_run(run: &Run, items: &[Item], metadata: Option<&str>, encoded: &[String]) -> Result<(), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async {
+            db.maintenance_history().finish(run, items, metadata, encoded, logging::now_ms()).await
+        });
+    }
+    database()?.with_mut(|conn| -> Result<(), String> {
+        let tx = sql(conn.transaction())?;
+        for (position, (item, data)) in items.iter().zip(encoded).enumerate() {
+            sql(tx.execute(
+                "INSERT INTO maintenance_items (run_id, position, provider, account_id, account_name, status, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![run.id, position as i64, item.provider, item.account_id, item.account_name, item.status, data],
+            ))?;
         }
+        sql(tx.execute(
+            "UPDATE maintenance_runs SET finished_at=?2, status=?3, refreshed=?4, skipped=?5, failed=?6, total=?7, metadata=?8, duration_ms=?9, error=NULL WHERE id=?1",
+            params![run.id, run.finished_at, run.status, run.refreshed as i64, run.skipped as i64, run.failed as i64, run.total as i64, metadata, run.duration_ms],
+        ))?;
+        recover_interrupted(&tx)?;
+        let cutoff = logging::now_ms().saturating_sub(RETENTION_DAYS * 86_400_000);
+        sql(tx.execute("DELETE FROM maintenance_runs WHERE status != 'running' AND (started_at < ?1 OR id IN (SELECT id FROM maintenance_runs WHERE status != 'running' ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?2))", params![cutoff, MAX_RECORDS]))?;
+        sql(tx.execute("DELETE FROM maintenance_items WHERE NOT EXISTS (SELECT 1 FROM maintenance_runs r WHERE r.id = maintenance_items.run_id)", []))?;
+        sql(tx.commit())
+    }).ok_or_else(|| "维护记录数据库繁忙".to_string())?
+}
+
+fn interrupt_run(id: &str, message: &str) {
+    let now = logging::now_ms();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        let _ = run_blocking(|| async { db.maintenance_history().interrupt(id, now, message).await });
+        return;
+    }
+    if let Ok(db) = database() {
+        let _ = db.with(|conn| conn.execute(
+            "UPDATE maintenance_runs SET status='interrupted', finished_at=?2, error=?3 WHERE id=?1 AND status='running'",
+            params![id, now, message],
+        ));
     }
 }
 
@@ -207,7 +267,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
 
 fn recover_interrupted(conn: &Connection) -> Result<(), String> {
     // 按轮次心跳恢复，不能用同类任务的新租约掩盖旧轮次中断。
-    let cutoff = logging::now_ms().saturating_sub(180_000);
+    let cutoff = interrupted_before(logging::now_ms());
     sql(conn.execute(
         "UPDATE maintenance_runs SET status='interrupted', finished_at=heartbeat_at, error='上次执行中断，没有完整结果；请核对账号状态' WHERE status='running' AND heartbeat_at < ?1",
         [cutoff],
@@ -215,7 +275,11 @@ fn recover_interrupted(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-pub fn list(query: &Query) -> Result<Value, String> {
+pub(crate) fn interrupted_before(now: i64) -> i64 {
+    now.saturating_sub(180_000)
+}
+
+pub(crate) fn history_page(query: &Query) -> (i64, i64, String) {
     let limit = if query.limit == 0 {
         20
     } else {
@@ -229,6 +293,15 @@ pub fn list(query: &Query) -> Result<Value, String> {
         .chars()
         .take(200)
         .collect::<String>();
+    (limit, offset, keyword)
+}
+
+pub fn list(query: &Query) -> Result<Value, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.maintenance_history().list(query, logging::now_ms()).await });
+    }
+    let (limit, offset, keyword) = history_page(query);
     database()?.with(|conn| -> Result<Value, String> {
         recover_interrupted(conn)?;
         let clause = "(?1='' OR r.task_id=?1) AND (?2='' OR (?2='automatic' AND r.source IN ('automatic','passive')) OR (?2='manual' AND r.source='manual')) AND (?3='' OR (?3='failed' AND r.status IN ('partial','failed','interrupted')) OR (?3='success' AND r.status IN ('completed','skipped'))) AND (?4='' OR EXISTS (SELECT 1 FROM maintenance_items i WHERE i.run_id=r.id AND (instr(lower(i.provider),?4)>0 OR instr(lower(coalesce(i.account_name,'')),?4)>0 OR instr(lower(coalesce(i.account_id,'')),?4)>0 OR instr(lower(i.data),?4)>0)))";
@@ -242,6 +315,10 @@ pub fn list(query: &Query) -> Result<Value, String> {
 }
 
 pub fn latest() -> Result<Value, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.maintenance_history().latest().await });
+    }
     database()?.with(|conn| -> Result<Value, String> {
         let mut latest = serde_json::Map::new();
         for task_id in super::ALL_TASKS {
@@ -253,6 +330,10 @@ pub fn latest() -> Result<Value, String> {
 }
 
 pub fn detail(id: &str) -> Result<Detail, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.maintenance_history().detail(id, logging::now_ms()).await });
+    }
     database()?
         .with(|conn| -> Result<Detail, String> {
             recover_interrupted(conn)?;

@@ -12,6 +12,7 @@ mod assistant;
 mod checkin_records;
 mod config;
 mod logs;
+mod maintenance_history;
 mod migrate;
 mod request_ledgers;
 mod request_stats;
@@ -88,6 +89,39 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Save a reserved setting if the row still has the value read by the caller.
+    pub(crate) async fn compare_reserved_value(
+        &self,
+        key: &str,
+        previous: Option<&str>,
+        value: &str,
+    ) -> Result<bool, String> {
+        if !super::schema::is_reserved(key) {
+            return Err("Setting key is not reserved".to_owned());
+        }
+        let result = match previous {
+            Some(previous) => sqlx::query(
+                "UPDATE agent2api.kv SET value = $2 WHERE key = $1 AND value = $3",
+            )
+            .bind(key)
+            .bind(value)
+            .bind(previous)
+            .execute(&self.pool)
+            .await,
+            None => sqlx::query(
+                "INSERT INTO agent2api.kv (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO NOTHING",
+            )
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await,
+        };
+        result
+            .map(|write| write.rows_affected() == 1)
+            .map_err(|_| "Could not save PostgreSQL settings".to_owned())
+    }
+
     /// Connect and apply the application schema before handing out repositories.
     /// The public connection error omits the URL and driver details to protect credentials.
     pub async fn connect(database_url: &str) -> Result<Self, String> {
@@ -123,6 +157,10 @@ impl PostgresStore {
 
     pub fn logs(&self) -> LogRepository<'_> {
         LogRepository::new(&self.pool)
+    }
+
+    pub(crate) fn maintenance_history(&self) -> maintenance_history::MaintenanceHistory<'_> {
+        maintenance_history::MaintenanceHistory::new(&self.pool)
     }
 
     pub fn request_stats(&self) -> RequestStatsRepository<'_> {
