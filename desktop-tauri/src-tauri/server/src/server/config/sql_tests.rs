@@ -10,7 +10,9 @@ fn database() -> Connection {
 #[test]
 fn saving_settings_removes_deleted_settings_but_preserves_reserved_state() {
     let conn = database();
-    for key in schema::RESERVED_KV_KEYS {
+    let docs_cache_key = format!("{}en", schema::DOCS_BUNDLE_CACHE_KEY_PREFIX);
+    let reserved = || schema::RESERVED_KV_KEYS.iter().copied().chain([docs_cache_key.as_str()]);
+    for key in reserved() {
         conn.execute("INSERT INTO kv(key,value) VALUES (?1,'\"keep\"')", [key])
             .unwrap();
     }
@@ -22,7 +24,7 @@ fn saving_settings_removes_deleted_settings_but_preserves_reserved_state() {
     let raw = json!({"new-setting":42}).as_object().unwrap().clone();
     write_conn(&conn, &raw).unwrap();
     assert_eq!(read_conn(&conn).unwrap(), raw);
-    for key in schema::RESERVED_KV_KEYS {
+    for key in reserved() {
         let value: String = conn
             .query_row("SELECT value FROM kv WHERE key=?1", [key], |row| row.get(0))
             .unwrap();

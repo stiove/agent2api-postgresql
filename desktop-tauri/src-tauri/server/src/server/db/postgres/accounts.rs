@@ -5,6 +5,7 @@ use crate::server::core::account_store::sql::{
 };
 use crate::server::core::account_store::state::StoredAccount;
 
+mod batch;
 mod queue;
 
 pub struct AccountRepository<'a> {
@@ -130,26 +131,36 @@ impl<'a> AccountRepository<'a> {
         expected_revision: i64,
     ) -> Result<Option<i64>, String> {
         let mut tx = self.begin_write().await?;
+        let revision = Self::update_in(&mut tx, record, expected_revision).await?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(revision)
+    }
+
+    async fn update_in(
+        conn: &mut PgConnection,
+        record: &StoredAccount,
+        expected_revision: i64,
+    ) -> Result<Option<i64>, String> {
         let original: Option<(String, String, i64)> = sqlx::query_as(
             "SELECT data, provider, priority FROM agent2api.accounts
              WHERE id = $1 AND revision = $2 FOR UPDATE",
         )
         .bind(record.id())
         .bind(expected_revision)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_error)?;
         let Some((data, provider, priority)) = original else { return Ok(None) };
         let epoch: Option<String> = sqlx::query_scalar(
             "SELECT value FROM agent2api.kv WHERE key = 'accountCredentialEpoch' FOR SHARE",
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_error)?;
-        let triggers = external_triggers(&mut tx).await?;
+        let triggers = external_triggers(conn).await?;
         let prepared = prepare_postgres_write(record, Some((&data, &provider)), epoch, triggers, false)?;
         let row = EncodedAccountRow::from_record(&prepared)?;
-        let revision = sqlx::query_scalar(
+        sqlx::query_scalar(
             "UPDATE agent2api.accounts SET provider = $2, priority = $3,
                 enabled = $4, added_at = $5, data = $6,
                 revision = nextval('agent2api.account_revision')
@@ -168,11 +179,9 @@ impl<'a> AccountRepository<'a> {
         .bind(row.data)
         .bind(expected_revision)
         .bind(priority)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
-        .map_err(storage_error)?;
-        tx.commit().await.map_err(storage_error)?;
-        Ok(revision)
+        .map_err(storage_error)
     }
 
     pub async fn delete_if_current(&self, id: &str, expected_revision: i64) -> Result<bool, String> {
@@ -185,25 +194,34 @@ impl<'a> AccountRepository<'a> {
 
     async fn delete_inner(&self, id: &str, expected_revision: Option<i64>) -> Result<bool, String> {
         let mut tx = self.begin_write().await?;
+        let removed = Self::delete_in(&mut tx, id, expected_revision).await?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(removed)
+    }
+
+    async fn delete_in(
+        conn: &mut PgConnection,
+        id: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<bool, String> {
         let provider: Option<String> = sqlx::query_scalar(
             "SELECT provider FROM agent2api.accounts
              WHERE id = $1 AND ($2::bigint IS NULL OR revision = $2) FOR UPDATE",
         )
         .bind(id)
         .bind(expected_revision)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_error)?;
         let Some(provider) = provider else { return Ok(false) };
-        if maintains_credential_version(&provider) && external_triggers(&mut tx).await? {
+        if maintains_credential_version(&provider) && external_triggers(conn).await? {
             return Err("账号凭据版本维护无法在外部触发器启用时执行".to_owned());
         }
         let result = sqlx::query("DELETE FROM agent2api.accounts WHERE id = $1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .map_err(storage_error)?;
-        tx.commit().await.map_err(storage_error)?;
         Ok(result.rows_affected() == 1)
     }
 

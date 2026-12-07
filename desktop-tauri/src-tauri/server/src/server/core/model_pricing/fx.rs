@@ -2,11 +2,11 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::server::core::egress;
+use crate::server::core::kv_cache::CacheStorage;
 use crate::server::db::Db;
 use crate::server::logging;
 
@@ -46,12 +46,16 @@ struct FxState {
     failed_at: i64,
 }
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+static DB: OnceLock<CacheStorage> = OnceLock::new();
 static STATE: OnceLock<Mutex<FxState>> = OnceLock::new();
 
 pub fn install(db: Option<Db>) {
-    let loaded = db.as_ref().and_then(read_db_cache_from);
-    let _ = DB.set(db);
+    install_storage(db.into());
+}
+
+pub(super) fn install_storage(storage: CacheStorage) {
+    let loaded = read_db_cache_from(&storage);
+    let _ = DB.set(storage);
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
     guard.db_loaded = true;
     if let Some(snapshot) = loaded {
@@ -63,30 +67,16 @@ fn state() -> &'static Mutex<FxState> {
     STATE.get_or_init(|| Mutex::new(FxState::default()))
 }
 
-fn read_db_cache_from(db: &Db) -> Option<FxRateSnapshot> {
-    let raw: Option<String> = db.with(|conn: &Connection| {
-        conn.query_row(
-            "SELECT value FROM kv WHERE key = ?1",
-            params![FX_CACHE_KV_KEY],
-            |row| row.get(0),
-        )
-        .ok()
-    })?;
-    let parsed: FxRateSnapshot = serde_json::from_str(&raw?).ok()?;
+fn read_db_cache_from(storage: &CacheStorage) -> Option<FxRateSnapshot> {
+    let raw = storage.load(FX_CACHE_KV_KEY)?;
+    let parsed: FxRateSnapshot = serde_json::from_str(&raw).ok()?;
     (parsed.rate.is_finite() && parsed.rate > 0.0).then_some(parsed)
 }
 
 fn write_db_cache(snapshot: &FxRateSnapshot) {
-    let Some(Some(db)) = DB.get() else { return };
+    let Some(storage) = DB.get() else { return };
     let Ok(encoded) = serde_json::to_string(snapshot) else { return };
-    let _ = db.with(|conn: &Connection| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![FX_CACHE_KV_KEY, encoded],
-        )
-        .is_ok()
-    });
+    storage.save(FX_CACHE_KV_KEY, &encoded);
 }
 
 /// 立即返回当前可用的汇率，并在过期且未处于失败冷却期时后台异步刷新。

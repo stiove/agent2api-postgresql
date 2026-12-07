@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::server::core::model_meta::snapshot;
+use crate::server::core::kv_cache::CacheStorage;
 use crate::server::core::update::website as official;
 use crate::server::db::Db;
 use crate::server::logging;
@@ -49,13 +49,18 @@ struct RefreshGuard {
     failed_at: i64,
 }
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+static DB: OnceLock<CacheStorage> = OnceLock::new();
 static INDEX: OnceLock<RwLock<Arc<BuiltCatalogIndex>>> = OnceLock::new();
 static REFRESH: OnceLock<Mutex<RefreshGuard>> = OnceLock::new();
 
 pub fn install(db: Option<Db>) {
-    let loaded = db.as_ref().and_then(read_db_catalog_from);
-    let _ = DB.set(db);
+    install_storage(db.into());
+}
+
+pub(super) fn install_storage(storage: CacheStorage) {
+    let loaded = storage.load(PROVIDER_PRICES_KV_KEY)
+        .and_then(|raw| serde_json::from_str::<CachedProviderPrices>(&raw).ok());
+    let _ = DB.set(storage);
     {
         let mut guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
         guard.db_loaded = true;
@@ -113,29 +118,10 @@ fn ensure_loaded() -> Arc<BuiltCatalogIndex> {
         .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
 }
 
-fn read_db_catalog_from(db: &Db) -> Option<CachedProviderPrices> {
-    let raw: Option<String> = db.with(|conn: &Connection| {
-        conn.query_row(
-            "SELECT value FROM kv WHERE key = ?1",
-            params![PROVIDER_PRICES_KV_KEY],
-            |row| row.get(0),
-        )
-        .ok()
-    })?;
-    serde_json::from_str(&raw?).ok()
-}
-
 fn write_db_catalog(cached: &CachedProviderPrices) {
-    let Some(Some(db)) = DB.get() else { return };
+    let Some(storage) = DB.get() else { return };
     let Ok(text) = serde_json::to_string(cached) else { return };
-    let _ = db.with(|conn: &Connection| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![PROVIDER_PRICES_KV_KEY, text],
-        )
-        .is_ok()
-    });
+    storage.save(PROVIDER_PRICES_KV_KEY, &text);
 }
 
 async fn refresh_live() {

@@ -9,6 +9,47 @@ fn config(value: Value) -> Map<String, Value> {
 
 #[test]
 #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
+fn model_caches_restore_and_keep_independent_catalog_entries() {
+    use crate::server::core::{model_meta::snapshot, model_pricing, providers::catalog_cache};
+
+    let name = "AGENT2API_TEST_POSTGRES_URL";
+    let url = std::env::var(name).expect("start the disposable PostgreSQL fixture");
+    crate::test_support::isolated_with_env(
+        concat!(module_path!(), "::model_caches_restore_and_keep_independent_catalog_entries"),
+        &[(name, &url)],
+        || {
+            let store = run_blocking(|| PostgresStore::connect(&url)).expect("connect to fixture");
+            let now = crate::server::logging::now_ms();
+            let fx = json!({"rate": 6.25, "updatedAt": now});
+            run_blocking(|| async {
+                store.set_reserved_value(model_pricing::fx::FX_CACHE_KV_KEY, &fx.to_string()).await
+            }).expect("seed exchange rate");
+            model_pricing::install_postgres(store.clone());
+            assert_eq!(model_pricing::fx::current_rate_soon().rate, 6.25);
+
+            snapshot::install_postgres(store.clone());
+            snapshot::write_cache(r#"{"models":[]}"#);
+            let saved = run_blocking(|| store.reserved_value(snapshot::KV_KEY)).expect("read metadata");
+            assert_eq!(saved.as_deref(), Some(r#"{"models":[]}"#));
+
+            catalog_cache::install_postgres(store);
+            std::thread::scope(|scope| {
+                scope.spawn(|| catalog_cache::save("fixture-a", &[json!({"id": "first-model"})], 42));
+                scope.spawn(|| catalog_cache::save("fixture-b", &[json!({"id": "second-model"})], 43));
+            });
+            assert_eq!(catalog_cache::load("fixture-a").expect("first provider").fetched_at, 42);
+            assert_eq!(catalog_cache::load("fixture-b").expect("second provider").fetched_at, 43);
+            let retained = catalog_cache::save_migrated("fixture-a", catalog_cache::CachedCatalog {
+                models: vec![json!({"id": "legacy-model"})],
+                fetched_at: 1,
+            }).expect("keep current cache");
+            assert_eq!(retained.models[0]["id"], "first-model");
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
 fn config_replacement_preserves_reserved_state_and_is_atomic() {
     let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
         .expect("start the disposable PostgreSQL fixture");
@@ -298,5 +339,54 @@ async fn check_account_updates(url: &str) -> Result<(), String> {
     let after = accounts.raw_by_provider("workbuddy").await?;
     assert_eq!(after.iter().map(|row| row.0).collect::<Vec<_>>(),
         before.iter().map(|row| row.0).collect::<Vec<_>>());
+
+    let selected = [imported.id(), wb_second, "missing\0account"].map(str::to_owned);
+    let invalid = gateway.batch_update(&selected, &json!({"maxConcurrent": 1000}));
+    assert_eq!(invalid.unwrap_err().status_code, 400);
+
+    // Failure on the second row rolls back the first row's encrypted update.
+    let before_batch = accounts.load(imported.id()).await?.unwrap();
+    sqlx::query(
+        "ALTER TABLE agent2api.accounts ADD CONSTRAINT fixture_batch_update
+         CHECK (id <> 'user-pg-queue-second' OR enabled)",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(|_| "install fixture batch update constraint")?;
+    let disable = json!({"enabled": false});
+    let failed = gateway.batch_update(&selected, &disable);
+    sqlx::query("ALTER TABLE agent2api.accounts DROP CONSTRAINT fixture_batch_update")
+        .execute(&store.pool)
+        .await
+        .map_err(|_| "remove fixture batch update constraint")?;
+    assert_eq!(failed.unwrap_err().status_code, 500);
+    let restored = accounts.load(imported.id()).await?.unwrap();
+    assert_eq!(restored.revision, before_batch.revision);
+    assert!(restored.record.enabled());
+
+    let changed = gateway.batch_update(&selected, &disable).map_err(|error| error.to_string())?;
+    assert_eq!(changed["ok"].as_array().unwrap().len(), 2);
+    assert_eq!(changed["failed"][0]["id"], selected[2]);
+    assert_eq!(changed["skipped"], json!([]));
+    let current = accounts.load(imported.id()).await?.unwrap();
+    assert!(!current.record.enabled());
+    assert_eq!(current.record.to_value()["_hostCredentialVersion"], version);
+    assert_eq!(current.record.access_token(), "synthetic-new-token");
+    let no_op = gateway.batch_update(&selected[..2], &disable).map_err(|error| error.to_string())?;
+    assert_eq!(no_op["ok"][0]["changes"], json!([]));
+    assert_eq!(accounts.load(imported.id()).await?.unwrap().revision, current.revision);
+
+    let stale = accounts.delete_batch(&[
+        (wb_second, accounts.load(wb_second).await?.unwrap().revision),
+        (imported.id(), before_batch.revision),
+    ]).await;
+    assert_eq!(stale.unwrap_err().status_code, 409);
+    assert!(accounts.load(wb_second).await?.is_some());
+    let deleted = gateway.batch_remove(&selected).map_err(|error| error.to_string())?;
+    assert_eq!(deleted["removed"].as_array().unwrap().len(), 2);
+    assert_eq!(deleted["failed"][0]["id"], selected[2]);
+    assert!(accounts.load(wb_second).await?.is_none());
+    assert!(accounts.load(imported.id()).await?.is_none());
+    assert!(accounts.load(wb_intl).await?.is_some());
     Ok(())
 }

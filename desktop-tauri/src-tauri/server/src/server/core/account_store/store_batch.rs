@@ -14,6 +14,9 @@
 //! **注意**：受保护判定必须在取账号锁之前做完（`protected_from_removal`
 //! 自己取锁，`std::sync::Mutex` 不可重入，持锁再调会当场死锁）。
 
+use std::collections::HashMap;
+use std::sync::MutexGuard;
+
 use serde_json::{json, Map, Value};
 
 use crate::server::core::account_store::sql;
@@ -182,6 +185,7 @@ impl AccountStore {
             || (limiter_mode.is_some_and(BatchLimiterMode::needs_rules)
                 && (group_needs_usage || incoming_rules.iter().any(|rule| rule.kind == limiter::LimiterKind::Balance)));
         let _guard = self.guard();
+        let selected = self.load_batch_records(&_guard, ids)?;
         // 批量操作按语义要遍历**选中的那些账号**（逐条 apply_patch、逐条记
         // ok/failed），所以这里是「按需取那几条」而不是读全量：ids 里的每一项
         // 走一次主键查询。选中 3 个账号时只读 3 行，而不是把 20 条记录的 JSON
@@ -192,13 +196,13 @@ impl AccountStore {
         // 要写的行（在内存里改好，最后一次性进事务）：只有改动过的才写，于是
         // 「批量点了确定但没有任何字段真的变化」不会产生任何写入
         // （旧实现在那种情况仍会整份重写文件）。
-        let mut dirty: Vec<StoredAccount> = Vec::new();
+        let mut dirty = Vec::new();
         // 被禁用的 CatPaw 账号 (id, provider)：批量的「禁用」与单账号同语义 ——
         // 它们的会话映射必须作废（见 `store_crud::update_account` 的说明）。
         // 收集起来在写库、放锁之后再动作注册表（两把锁不嵌套）。
         let mut disabled_catpaw: Vec<(String, String)> = Vec::new();
         for id in ids {
-            let Some(mut record) = self.record_by_id(&_guard, id) else {
+            let Some((mut record, revision)) = selected.get(id).cloned() else {
                 failed.push(json!({ "id": id, "error": "账号不存在" }));
                 continue;
             };
@@ -265,7 +269,7 @@ impl AccountStore {
                         if was_enabled && !record.enabled() {
                             disabled_catpaw.push((id.clone(), provider));
                         }
-                        dirty.push(record);
+                        dirty.push((record, revision));
                     }
                     ok.push(json!({ "id": id, "name": name, "changes": changes }));
                 }
@@ -278,16 +282,10 @@ impl AccountStore {
             // 整批一个事务：要么全成、要么全不成。批量改代理 / 启用状态时
             // 中途失败会留下「前几个改好了、后面没改」的中间态，用户看到的
             // 是「点了一次批量，只生效了一半」—— 事务把这种可能消掉。
-            self.with_conn_mut(&_guard, |conn| {
-                let tx = conn.transaction()?;
-                for record in &dirty {
-                    sql::update_in_place(&tx, record)?;
-                }
-                tx.commit()
-            })?;
+            self.write_batch_records(&_guard, &dirty)?;
         }
         if allowed.contains_key("proxy") || allowed.contains_key("usageQuery") {
-            for record in &dirty {
+            for (record, _) in &dirty {
                 crate::server::core::usage_query::jobs::invalidate_changed(record.id(), &crate::server::core::usage_query::config::fingerprint(record));
             }
         }
@@ -397,13 +395,14 @@ impl AccountStore {
             })
             .collect();
         let _guard = self.guard();
+        let selected = self.load_batch_records(&_guard, ids)?;
         let mut removed: Vec<Value> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
         // (账号 id, provider)：注册表作废要用的身份（记录删掉后就查不到了）
         let mut removed_owners: Vec<(String, String)> = Vec::new();
         // 待删的 id：先逐条校验（受保护 / 不存在），全部通过后一次性进事务。
         // 「存在性」用主键查询判（不再读全量），选中几个就查几行。
-        let mut targets: Vec<String> = Vec::new();
+        let mut targets = Vec::new();
         for id in ids {
             // 受保护的账号（三家桌面端实时登录态）与「不存在」一样记入 failed，
             // 但不中断整批 —— 与 remove_account 的拒绝口径一致
@@ -411,11 +410,11 @@ impl AccountStore {
                 failed.push(json!({ "id": id, "error": reason }));
                 continue;
             }
-            match self.record_by_id(&_guard, id) {
-                Some(record) => {
+            match selected.get(id) {
+                Some((record, revision)) => {
                     removed.push(json!({ "id": id, "name": record.name() }));
                     removed_owners.push((id.clone(), record.provider()));
-                    targets.push(id.clone());
+                    targets.push((id.as_str(), *revision));
                 }
                 None => failed.push(json!({ "id": id, "error": "账号不存在" })),
             }
@@ -426,13 +425,7 @@ impl AccountStore {
             return Ok(json!({ "removed": removed, "failed": failed, "list": self.snapshot(&state, Visibility::UserFacing) }));
         }
         // 整批一个事务：删除要么全生效、要么一条都不删
-        self.with_conn_mut(&_guard, |conn| {
-            let tx = conn.transaction()?;
-            for id in &targets {
-                sql::delete(&tx, id)?;
-            }
-            tx.commit()
-        })?;
+        self.delete_batch_records(&_guard, &targets)?;
         let state = self.load(&_guard);
         let snapshot = self.snapshot(&state, Visibility::UserFacing);
         let names: String = removed
@@ -462,6 +455,72 @@ impl AccountStore {
         Ok(json!({ "removed": removed, "failed": failed, "list": snapshot }))
     }
 
+    fn load_batch_records(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        ids: &[String],
+    ) -> Result<HashMap<String, (StoredAccount, Option<i64>)>, AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let rows = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().load_batch(ids).await
+            })?;
+            return Ok(rows.into_iter().map(|(id, row)| {
+                (id, (row.record, Some(row.revision)))
+            }).collect());
+        }
+        Ok(ids.iter().filter_map(|id| {
+            let record = self.record_by_id(guard, id)?;
+            Some((id.clone(), (record, None)))
+        }).collect())
+    }
+
+    fn write_batch_records(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        records: &[(StoredAccount, Option<i64>)],
+    ) -> Result<(), AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let records = records.iter().map(|(record, revision)| {
+                Ok((record, batch_revision(*revision)?))
+            }).collect::<Result<Vec<_>, AccountStoreError>>()?;
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().update_batch(&records).await
+            });
+        }
+        self.with_conn_mut(guard, |conn| {
+            let tx = conn.transaction()?;
+            for (record, _) in records {
+                sql::update_in_place(&tx, record)?;
+            }
+            tx.commit()
+        })
+    }
+
+    fn delete_batch_records(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        records: &[(&str, Option<i64>)],
+    ) -> Result<(), AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let records = records.iter().map(|&(id, revision)| {
+                Ok((id, batch_revision(revision)?))
+            }).collect::<Result<Vec<_>, AccountStoreError>>()?;
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().delete_batch(&records).await
+            });
+        }
+        self.with_conn_mut(guard, |conn| {
+            let tx = conn.transaction()?;
+            for &(id, _) in records {
+                sql::delete(&tx, id)?;
+            }
+            tx.commit()
+        })
+    }
+
     /// 清理已由内置 API 模板替代的旧提供商残留账号（由用户在界面明确确认后触发）。
     pub fn remove_retired_provider(&self, provider: &str) -> Result<Value, AccountStoreError> {
         let ids: Vec<String> = self
@@ -476,4 +535,9 @@ impl AccountStore {
         }
         self.batch_remove(&ids)
     }
+}
+
+#[cfg(feature = "postgres-backend")]
+fn batch_revision(revision: Option<i64>) -> Result<i64, AccountStoreError> {
+    revision.ok_or_else(|| AccountStoreError::new("批量操作缺少账号记录版本", 500))
 }

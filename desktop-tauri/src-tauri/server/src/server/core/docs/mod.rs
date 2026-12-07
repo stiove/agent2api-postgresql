@@ -2,11 +2,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::server::{db::Db, logging};
+use crate::server::db::schema::DOCS_BUNDLE_CACHE_KEY_PREFIX;
+use crate::server::{core::kv_cache::CacheStorage, db::Db, logging};
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::PostgresStore;
 
 mod network;
 
@@ -14,7 +16,6 @@ const BUILTIN_MANIFEST_RAW: &str = include_str!("../../../../assets/docs/manifes
 const BUILTIN_ZH_CN_RAW: &str = include_str!("../../../../assets/docs/zh-CN.json");
 const BUILTIN_EN_RAW: &str = include_str!("../../../../assets/docs/en.json");
 
-const CACHE_KEY_PREFIX: &str = "docsBundleCache:v1:";
 const SYNC_INTERVAL_SECS: u64 = 12 * 60 * 60;
 const RETRY_BACKOFF_SECS: &[u64] = &[60, 300, 900, 3600];
 
@@ -192,18 +193,9 @@ fn builtin_for(locale: &str) -> (&'static DocsBundle, bool) {
     }
 }
 
-fn load_cached_from_db(db: &Option<Db>, locale: &str) -> Option<StoredBundle> {
-    let key = format!("{CACHE_KEY_PREFIX}{locale}");
-    let raw = db.as_ref().and_then(|db| {
-        db.with(|conn| {
-            conn.query_row("SELECT value FROM kv WHERE key = ?1", [&key], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()
-            .ok()
-            .flatten()
-        })
-    })??;
+fn load_cached_from_db(storage: &CacheStorage, locale: &str) -> Option<StoredBundle> {
+    let key = format!("{DOCS_BUNDLE_CACHE_KEY_PREFIX}{locale}");
+    let raw = storage.load(&key)?;
     if raw.len() > network::MAX_DOCS_BYTES {
         return None;
     }
@@ -212,16 +204,10 @@ fn load_cached_from_db(db: &Option<Db>, locale: &str) -> Option<StoredBundle> {
     Some(stored)
 }
 
-fn save_cached_to_db(db: &Option<Db>, locale: &str, stored: &StoredBundle) {
-    let Some(db) = db.as_ref() else { return };
+fn save_cached_to_db(storage: &CacheStorage, locale: &str, stored: &StoredBundle) {
     let Ok(text) = serde_json::to_string(stored) else { return };
-    let key = format!("{CACHE_KEY_PREFIX}{locale}");
-    let _ = db.with(|conn| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![key, text],
-        )
-    });
+    let key = format!("{DOCS_BUNDLE_CACHE_KEY_PREFIX}{locale}");
+    storage.save(&key, &text);
 }
 
 #[derive(Clone)]
@@ -230,18 +216,27 @@ pub struct DocsCache {
 }
 
 struct Inner {
-    db: Option<Db>,
+    storage: CacheStorage,
     state: Mutex<State>,
 }
 
 impl DocsCache {
     pub fn new(db: Option<Db>) -> Self {
+        Self::with_storage(CacheStorage::from(db))
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn new_postgres(db: PostgresStore) -> Self {
+        Self::with_storage(CacheStorage::Postgres(db))
+    }
+
+    fn with_storage(storage: CacheStorage) -> Self {
         let builtin = builtin_docs();
         let mut known: Vec<String> = builtin.manifest.locales.keys().cloned().collect();
         known.sort();
         let mut locales = HashMap::new();
         for code in ["zh-CN", "en", "zh-Hant", "ja", "ko", "pt-BR"] {
-            if let Some(stored) = load_cached_from_db(&db, code) {
+            if let Some(stored) = load_cached_from_db(&storage, code) {
                 locales.insert(
                     code.to_string(),
                     LocaleState {
@@ -254,7 +249,7 @@ impl DocsCache {
         }
         Self {
             inner: Arc::new(Inner {
-                db,
+                storage,
                 state: Mutex::new(State {
                     locales,
                     manifest_etag: None,
@@ -479,7 +474,7 @@ impl DocsCache {
                         synced_at: now_ms,
                         checked_at: now_ms,
                     };
-                    save_cached_to_db(&self.inner.db, locale, &stored);
+                    save_cached_to_db(&self.inner.storage, locale, &stored);
                     if let Ok(mut state) = self.inner.state.lock() {
                         let entry = state.locales.entry(locale.to_string()).or_default();
                         entry.cached = Some(stored);

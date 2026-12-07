@@ -50,6 +50,8 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::logging;
 
 /// `kv` 表里的键名（保留键，见 `db::schema::RESERVED_KV_KEYS`）。
@@ -103,6 +105,8 @@ pub struct CachedCatalog {
 
 /// 进程级库句柄（与 `config` / `core::debug_traffic` 同一模式）
 static DB: OnceLock<Option<Db>> = OnceLock::new();
+#[cfg(feature = "postgres-backend")]
+static POSTGRES: OnceLock<PostgresStore> = OnceLock::new();
 
 /// 装入库句柄。`bootstrap` 里 `Db` 就绪后调用一次；重复调用忽略（`OnceLock`）。
 ///
@@ -110,6 +114,11 @@ static DB: OnceLock<Option<Db>> = OnceLock::new();
 /// 时也照常调用，缓存整项降级为「不读也不写」，其余功能不受影响。
 pub fn install(db: Option<Db>) {
     let _ = DB.set(db);
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: PostgresStore) {
+    let _ = POSTGRES.set(store);
 }
 
 fn db() -> Option<Db> {
@@ -122,8 +131,7 @@ fn db() -> Option<Db> {
 /// 兜底清单，与改造前一致）。**不返回 `Err`**：缓存读不到不是需要调用方分支
 /// 处理的异常，它只有「有」与「没有」两种结果。
 pub fn load(scope: &str) -> Option<CachedCatalog> {
-    let db = db()?;
-    let all = db.with(read_all).flatten()?;
+    let all = read_catalogs()?;
     let entry = all.get(scope)?;
     let models = entry.get("models").and_then(Value::as_array).cloned()?;
     // 空清单不算缓存：它表达的是「这次没拉到东西」，装回去等于把目录清空
@@ -143,6 +151,13 @@ pub fn save(scope: &str, models: &[Value], fetched_at: i64) {
     if models.is_empty() {
         return;
     }
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = POSTGRES.get() {
+        if update_postgres(store, scope, models, fetched_at, false).is_none() {
+            log_write_failure(scope);
+        }
+        return;
+    }
     let Some(db) = db() else { return };
     let written = db
         .with(|conn| {
@@ -155,11 +170,15 @@ pub fn save(scope: &str, models: &[Value], fetched_at: i64) {
         })
         .unwrap_or(false);
     if !written {
-        logging::verbose(
-            "[Models]",
-            &format!("模型清单缓存写入失败（{scope}）：下次启动可能回落到内置清单"),
-        );
+        log_write_failure(scope);
     }
+}
+
+fn log_write_failure(scope: &str) {
+    logging::verbose(
+        "[Models]",
+        &format!("模型清单缓存写入失败（{scope}）：下次启动可能回落到内置清单"),
+    );
 }
 
 pub fn load_legacy(provider: &str) -> Option<CachedCatalog> {
@@ -167,20 +186,19 @@ pub fn load_legacy(provider: &str) -> Option<CachedCatalog> {
 }
 
 pub fn save_migrated(scope: &str, cached: CachedCatalog) -> Option<CachedCatalog> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = POSTGRES.get() {
+        return update_postgres(store, scope, &cached.models, cached.fetched_at, true)
+            .or_else(|| {
+                logging::verbose("[Models]", &format!("旧模型清单迁移写入失败（{scope}）：本次仍沿用旧缓存"));
+                Some(cached)
+            });
+    }
     let Some(db) = db() else { return Some(cached) };
     let (catalog, written) = db.with(|conn| {
         let mut all = read_all(conn).unwrap_or_default();
-        if let Some(entry) = all.get(scope) {
-            if let Some(models) = entry.get("models").and_then(Value::as_array) {
-                if models.iter().any(|model| model.get("id").and_then(Value::as_str)
-                    .is_some_and(|id| !id.trim().is_empty()))
-                {
-                    return (CachedCatalog {
-                        models: models.clone(),
-                        fetched_at: entry.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0),
-                    }, true);
-                }
-            }
+        if let Some(existing) = migrated_existing(&all, scope) {
+            return (existing, true);
         }
         all.insert(scope.to_string(), json!({ "models": cached.models, "fetchedAt": cached.fetched_at }));
         let written = write_all(conn, &all);
@@ -194,8 +212,7 @@ pub fn save_migrated(scope: &str, cached: CachedCatalog) -> Option<CachedCatalog
 
 /// 库里存在的非空缓存及拉取时刻；不代表该目录已装入当前插件。
 pub fn cached_scopes() -> Vec<(String, i64)> {
-    let Some(db) = db() else { return Vec::new() };
-    let Some(all) = db.with(read_all).flatten() else { return Vec::new() };
+    let Some(all) = read_catalogs() else { return Vec::new() };
     all.iter()
         .filter_map(|(scope, entry)| {
             let models = entry.get("models").and_then(Value::as_array)?;
@@ -206,6 +223,57 @@ pub fn cached_scopes() -> Vec<(String, i64)> {
             Some((scope.clone(), at))
         })
         .collect()
+}
+
+fn read_catalogs() -> Option<Map<String, Value>> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = POSTGRES.get() {
+        let text = run_blocking(|| store.reserved_value(KV_KEY)).ok().flatten()?;
+        return serde_json::from_str(&text).ok();
+    }
+    db()?.with(read_all).flatten()
+}
+
+fn migrated_existing(all: &Map<String, Value>, scope: &str) -> Option<CachedCatalog> {
+    let entry = all.get(scope)?;
+    let models = entry.get("models")?.as_array()?;
+    models.iter()
+        .any(|model| model.get("id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty()))
+        .then(|| CachedCatalog {
+            models: models.clone(),
+            fetched_at: entry.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0),
+        })
+}
+
+#[cfg(feature = "postgres-backend")]
+fn update_postgres(
+    store: &PostgresStore,
+    scope: &str,
+    models: &[Value],
+    fetched_at: i64,
+    keep_existing: bool,
+) -> Option<CachedCatalog> {
+    run_blocking(|| async {
+        // Other providers can refresh concurrently. Retry on a changed row
+        // so each refresh replaces only its provider's catalog.
+        for _ in 0..8 {
+            let current = store.reserved_value(KV_KEY).await.ok()?;
+            let mut all = current.as_deref()
+                .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
+                .unwrap_or_default();
+            if keep_existing {
+                if let Some(existing) = migrated_existing(&all, scope) {
+                    return Some(existing);
+                }
+            }
+            all.insert(scope.to_owned(), json!({ "models": models, "fetchedAt": fetched_at }));
+            let text = serde_json::to_string(&all).ok()?;
+            if store.compare_reserved_value(KV_KEY, current.as_deref(), &text).await.ok()? {
+                return Some(CachedCatalog { models: models.to_vec(), fetched_at });
+            }
+        }
+        None
+    })
 }
 
 /// 拉取时刻 → 「多久之前」的粗粒度文案（日志用）。
