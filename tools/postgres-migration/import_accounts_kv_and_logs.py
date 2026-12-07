@@ -58,8 +58,10 @@ class ImportExtension:
     verify: str = ""
 
 
-def finalize(next_log_id: int, extension: ImportExtension = ImportExtension()) -> bytes:
-    tables = ("kv", "accounts", "logs", *extension.tables)
+def finalize(next_log_id: int, *extensions: ImportExtension) -> bytes:
+    tables = ("kv", "accounts", "logs", *(table for extension in extensions for table in extension.tables))
+    extension_inserts = "\n".join(extension.insert for extension in extensions)
+    extension_verifications = "\n".join(extension.verify for extension in extensions)
     locked = ", ".join(f"agent2api.{table}" for table in tables)
     not_empty = "\n        OR ".join(f"EXISTS (SELECT 1 FROM agent2api.{table})" for table in tables)
     staged_counts = ",\n       ".join(
@@ -91,7 +93,7 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE = 'A2K01', MESSAGE = 'Log identity is missing';
         END IF;
         EXECUTE format('ALTER SEQUENCE %s RESTART WITH %s', identity_sequence, {next_log_id});
-{extension.insert}
+{extension_inserts}
     END IF;
 {VERIFY_ACCOUNTS_AND_KV}
     IF EXISTS (
@@ -106,7 +108,7 @@ BEGIN
     ) THEN
         RAISE EXCEPTION USING ERRCODE = 'A2K04', MESSAGE = 'The target logs do not match the source';
     END IF;
-{extension.verify}
+{extension_verifications}
     PERFORM set_config('agent2api_import.outcome',
         CASE WHEN target_has_rows THEN 'already_identical' ELSE 'imported' END, true);
 END

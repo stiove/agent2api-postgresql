@@ -636,7 +636,7 @@ impl NewRequestEntry {
     /// 时间补全与数值夹取都集中在这里，于是 `record` 只处理「已合法」的数据。
     ///
     /// 普通失败沿用清零口径；辅助识图保留已报告的消耗，因为识读不完整不代表上游未计费。
-    pub(super) fn normalize(self) -> RequestEntry {
+    pub(crate) fn normalize(self) -> RequestEntry {
         let ts = self.ts.unwrap_or_else(super::clock::now_ms);
         // 「失败」= 非 2xx **或**带了错误摘要（与 `RequestEntry::is_success` 同一
         // 口径）：流式请求的 HTTP 200 在响应头阶段就发出去了，之后的上游断流/
@@ -1044,7 +1044,7 @@ pub struct DailyEntry {
 
 impl DailyEntry {
     /// 空格子（新建某一天时用）
-    pub(super) fn new(date: String) -> Self {
+    pub(crate) fn new(date: String) -> Self {
         Self {
             date,
             requests: 0,

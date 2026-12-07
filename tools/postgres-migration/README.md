@@ -45,15 +45,34 @@ python tools/postgres-migration/import_assistant_snapshot.py /path/to/stopped-sn
 
 This importer preserves the original message JSON text, title flag, nullable model and reasoning fields, timestamps, and attachment bytes. It encodes reviewed SQLite text fields as UTF-8 bytes for the v4 columns that allow embedded zero bytes. A raw zero byte in a field that must stay PostgreSQL TEXT is rejected. Sessions are inserted before their images under the target foreign key. Orphaned source images prevent import. Both tables participate in existing-target checks and exact comparison before the transaction commits.
 
-Reports include scope, status and verified counts only. These slices still leave other Agent2API tables for subsequent migrations.
+Initialized PostgreSQL schema v6 adds request details, historical daily statistics, upstream debug traffic and downstream raw request bodies to the same transaction. Use Python 3.10 or later and the matching agent2api-server executable built with the postgres-backend feature. Run the importer while the target gateway is stopped.
+
+~~~sh
+python tools/postgres-migration/import_snapshot_v6.py /path/to/stopped-snapshot.db \
+  --stats-extractor /path/to/agent2api-server --check-source
+python tools/postgres-migration/import_snapshot_v6.py /path/to/stopped-snapshot.db \
+  --stats-extractor /path/to/agent2api-server --database agent2api_migration_fixture
+~~~
+
+The server executable runs a read-only SQLite decoder in a subprocess. The importer sends decoded rows through pipes and keeps them out of progress reports. Request history keeps its original row IDs, including duplicate request correlation IDs. New request IDs continue above the SQLite automatic sequence watermark. Daily rows retain stored totals and per-dimension data even when older detail rows have expired. Traffic keeps the original content bytes, stored sizes, optional response fields and row IDs for sorting same-time entries. Those two PostgreSQL identities continue above their largest surviving SQLite row IDs.
+
+The importer compares all nine tables before committing. An identical retry is a no-op, and a conflicting target causes the transaction to roll back. The earlier entry points remain specific to initialized PostgreSQL schema versions v1 through v4. The v6 entry point covers the nine tables described above. The source auditor also inventories tables scheduled for subsequent migration slices.
+
+Reports include scope, status and verified counts only.
 
 The v4 test suite also dumps the imported PostgreSQL schema with `pg_dump -Fc` and restores it into an empty fixture database with `pg_restore --single-transaction`. It verifies the restored rows against the SQLite snapshot and compares all three account and log sequence states. Application files and keys are outside this database archive.
-
-The raw-traffic staging module reads `debug_traffic` and `request_raw` from the same v45 SQLite snapshot. It preserves the original bytes, nullable response fields and row order, validates target rows, and reseeds both identities in the import transaction. Use of this module awaits the combined importer for PostgreSQL schema v6.
 
 Run the synthetic tests from the repository root:
 
 ```sh
 python -m unittest discover -s tools/postgres-migration
 python tests/postgres/with_postgres.py --container-only -- python -m unittest discover -s tools/postgres-migration
+```
+
+Set `AGENT2API_TEST_OFFLINE_STATS_BIN` to the matching native executable to include the v6 end-to-end restore test. For a Linux debug build in the Docker volume `a2api-pg-dev-target`, use this PowerShell command. The extractor container sees only the read-only build volume and the synthetic snapshot. The test restores the archive into a fresh database in the disposable PostgreSQL container and verifies all nine tables and six sequences.
+
+```powershell
+$env:AGENT2API_TEST_OFFLINE_STATS_DOCKER_VOLUME = 'a2api-pg-dev-target'
+python -B tests/postgres/with_postgres.py --container-only -- python -B -m unittest discover -s tools/postgres-migration -p test_import_snapshot_v6_acceptance.py -v
+Remove-Item Env:AGENT2API_TEST_OFFLINE_STATS_DOCKER_VOLUME
 ```

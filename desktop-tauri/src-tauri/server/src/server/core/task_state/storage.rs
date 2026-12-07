@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::snapshot::{States, StoredStates, KV_KEY, RECOVERY_KEY};
-use super::{database, TaskState};
+use super::TaskState;
+use crate::server::db::Db;
 use crate::server::logging;
 
 struct CachedStates {
@@ -85,8 +86,7 @@ fn log_recovery(message: Option<String>) {
     }
 }
 
-pub(super) fn read_all_shared() -> Result<Arc<States>, String> {
-    let db = database()?;
+pub(super) fn read_all_shared(db: &Db) -> Result<Arc<States>, String> {
     let file = db.file().to_path_buf();
     enum ReadOutcome {
         Hit(Arc<States>),
@@ -135,10 +135,10 @@ pub(super) fn read_all_shared() -> Result<Arc<States>, String> {
 }
 
 pub(super) fn change(
+    db: &Db,
     key: &str,
     mutate: impl FnOnce(&mut TaskState),
 ) -> Result<TaskState, String> {
-    let db = database()?;
     let file = db.file().to_path_buf();
     let (result, recovered) = db
         .with_mut(|conn| {

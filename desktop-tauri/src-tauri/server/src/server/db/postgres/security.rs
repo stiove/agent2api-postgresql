@@ -1,25 +1,19 @@
 //! The panel's persisted security state uses the same KV encoding on both backends.
 //! This repository accepts hashed credentials and persists only token digests.
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Serialize;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
-const ADMIN_KEY: &str = "panelAdmin";
-const ACCESS_KEY: &str = "panelAccessSessions";
-const REFRESH_KEY: &str = "panelTokens";
+use crate::server::access::sha256_hex as digest;
+use crate::server::access::storage::{AccessRecord, RefreshRecord, ACCESS_KEY, ADMIN_KEY, REFRESH_KEY};
+pub use crate::server::access::storage::PanelAdministrator;
+
 const ALTCHA_KEY: &str = "panelAltchaSecret";
 // A fixed lock identifier for the panel's multi-key state transitions.
 const PANEL_LOCK_ID: i64 = i64::from_be_bytes(*b"a2ipanel");
 
 pub struct SecurityRepository<'a> {
     pool: &'a PgPool,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PanelAdministrator {
-    pub username: String,
-    pub hash: String,
 }
 
 pub struct PanelTokenPair {
@@ -52,23 +46,6 @@ pub enum RefreshOutcome {
     Issued,
     Invalid,
     ReplayRevoked,
-}
-
-#[derive(Serialize, Deserialize)]
-struct AccessRecord {
-    hash: String,
-    session: String,
-    expires_at: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RefreshRecord {
-    hash: String,
-    session: String,
-    expires_at: i64,
-    rotated: bool,
-    #[serde(default)]
-    rotated_at: i64,
 }
 
 #[derive(Default)]
@@ -410,10 +387,6 @@ async fn write_value(
 
 fn encode(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|_| "Could not serialize panel security state".to_owned())
-}
-
-fn digest(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
 fn digests(candidates: &[&str]) -> Vec<String> {

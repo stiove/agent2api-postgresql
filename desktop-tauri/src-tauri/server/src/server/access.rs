@@ -44,6 +44,9 @@ use crate::server::logging;
 pub(crate) mod diagnostics;
 pub mod local_session;
 pub(crate) mod login_source;
+pub(crate) mod storage;
+
+use storage::{AccessRecord, PanelAdministrator, RefreshRecord, SqliteSecurityStore};
 
 /// 会话 cookie 名：**一枚装两段**（`agent2api-panel=<access>.<refresh>`）。
 ///
@@ -107,25 +110,19 @@ const ROTATION_GRACE_MS: i64 = 60_000;
 const LOCKOUT_THRESHOLD: u32 = 5;
 const LOCKOUT_DURATION: Duration = Duration::from_secs(300);
 
-const KV_ADMIN_KEY: &str = "panelAdmin";
-const KV_TOKENS_KEY: &str = "panelTokens";
-/// access 会话表（只存 sha256，见 `AccessRecord`）。⚠️ 新增键必须同时登记进
-/// `db::schema::RESERVED_KV_KEYS`，否则用户改一次配置就把它静默删掉。
-const KV_ACCESS_KEY: &str = "panelAccessSessions";
-
 // ── 数据库句柄（启动时注入；kv 读写都走它）────────────────────
 
-static STORE_DB: OnceLock<Option<Db>> = OnceLock::new();
+static STORE: OnceLock<Option<SqliteSecurityStore>> = OnceLock::new();
 
 /// 把库句柄交给本模块（`ServerState::bootstrap` 完成后调用一次）。
 /// `None` = 库不可用：注册与刷新令牌的落盘能力随之降级
 /// （环境变量预置的管理员仍可登录，但会话只存在于内存里）。
 pub fn attach_db(db: Option<Db>) {
-    STORE_DB.set(db).ok();
+    STORE.set(db.map(SqliteSecurityStore::new)).ok();
 }
 
-fn db() -> Option<&'static Db> {
-    STORE_DB.get().and_then(|slot| slot.as_ref())
+fn store() -> Option<&'static SqliteSecurityStore> {
+    STORE.get().and_then(Option::as_ref)
 }
 
 fn now_ms() -> i64 {
@@ -135,7 +132,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn sha256_hex(value: &str) -> String {
+pub(crate) fn sha256_hex(value: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
@@ -199,23 +196,8 @@ fn env_admin() -> Option<&'static (String, String)> {
 }
 
 /// 库里的注册记录（`kv` 的 `panelAdmin`：{username, hash}）。
-fn store_admin() -> Option<(String, String)> {
-    let db = db()?;
-    db.with(|conn| {
-        conn.query_row(
-            "SELECT value FROM kv WHERE key = ?1",
-            rusqlite::params![KV_ADMIN_KEY],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-    })
-    .flatten()
-    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    .and_then(|object| {
-        let username = object.get("username")?.as_str()?.to_string();
-        let hash = object.get("hash")?.as_str()?.to_string();
-        Some((username, hash))
-    })
+fn store_admin() -> Option<PanelAdministrator> {
+    store()?.administrator()
 }
 
 /// 面板认证是否启用（注册过或预置过管理员）。
@@ -245,31 +227,18 @@ pub fn setup_admin(username: &str, password_hash: &str) -> Result<bool, String> 
     if panel_auth_enabled() {
         return Ok(false);
     }
-    let Some(db) = db() else {
+    let Some(store) = store() else {
         return Err("数据库不可用，无法保存管理员账号".to_string());
     };
-    let payload = serde_json::json!({ "username": username, "hash": password_hash });
-    // ON CONFLICT DO **NOTHING**（不是 DO UPDATE）：面板注册是**竞争面** ——
-    // 两个请求同时闯过上面的 panel_auth_enabled() 检查时，DO UPDATE 会让
-    // 后写者覆盖先写者（先注册的管理员被凭空换人）。DO NOTHING 让竞态下
-    // 只有一个写入者生效，后到者拿到 changed=0 → Ok(false) → 409。
-    // （env 预置管理员的覆盖式落库走 `sync_env_admin_to_store`，与本函数无关。）
-    let changed = db
-        .with_mut(|conn| {
-            conn.execute(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO NOTHING",
-                rusqlite::params![KV_ADMIN_KEY, payload.to_string()],
-            )
-        })
-        .and_then(|result| result.ok())
-        .ok_or_else(|| "写入管理员账号失败".to_string())?;
-    Ok(changed > 0)
+    store.setup_administrator(&PanelAdministrator {
+        username: username.to_owned(),
+        hash: password_hash.to_owned(),
+    })
 }
 
 /// 面板当前登录的管理员用户名（未注册返回 None）。
 pub fn admin_username() -> Option<String> {
-    store_admin().map(|(username, _)| username)
+    store_admin().map(|admin| admin.username)
 }
 
 /// 改密码：校验旧密码 → 写入新哈希 → **撤销除当前会话外的所有会话链**。
@@ -285,26 +254,19 @@ pub fn change_password(
     old_password: &str,
     new_password_hash: &str,
 ) -> Result<bool, String> {
-    let Some((username, _)) = store_admin() else {
+    let Some(PanelAdministrator { username, .. }) = store_admin() else {
         return Err("尚未注册管理员账号".to_string());
     };
     if !verify_login(&username, old_password) {
         return Ok(false);
     }
-    let Some(db) = db() else {
+    let Some(store) = store() else {
         return Err("数据库不可用，无法保存新密码".to_string());
     };
-    let payload = serde_json::json!({ "username": username, "hash": new_password_hash });
-    db.with_mut(|conn| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![KV_ADMIN_KEY, payload.to_string()],
-        )
-    })
-    .and_then(|result| result.ok())
-    .filter(|changed| *changed > 0)
-    .ok_or_else(|| "写入新密码失败".to_string())?;
+    store.replace_administrator(&PanelAdministrator {
+        username,
+        hash: new_password_hash.to_owned(),
+    })?;
 
     revoke_other_sessions(headers);
     Ok(true)
@@ -365,21 +327,11 @@ pub fn sync_env_admin_to_store() {
     let Some((user, hash)) = env_admin() else {
         return;
     };
-    let Some(db) = db() else {
+    let Some(store) = store() else {
         return;
     };
-    let payload = serde_json::json!({ "username": user, "hash": hash });
-    let changed = db
-        .with_mut(|conn| {
-            conn.execute(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO NOTHING",
-                rusqlite::params![KV_ADMIN_KEY, payload.to_string()],
-            )
-        })
-        .and_then(|result| result.ok())
-        .unwrap_or(0);
-    if changed > 0 {
+    let admin = PanelAdministrator { username: user.clone(), hash: hash.clone() };
+    if store.setup_administrator(&admin).unwrap_or(false) {
         logging::log(
             "[Security]",
             "✅ 已用环境变量播种面板管理员（此后以库为准，改密码请用设置页）",
@@ -388,8 +340,13 @@ pub fn sync_env_admin_to_store() {
 }
 
 /// 校验账号密码。bcrypt 哈希兼容 `htpasswd -nBC` 的输出格式。
-fn verify_credentials(username: &str, password: &str, expected: &(String, String)) -> bool {    let user_ok = constant_time_eq(username.as_bytes(), expected.0.as_bytes());
-    let pass_ok = bcrypt::verify(password, &expected.1).unwrap_or(false);
+pub(crate) fn verify_credentials(
+    username: &str,
+    password: &str,
+    expected: &PanelAdministrator,
+) -> bool {
+    let user_ok = constant_time_eq(username.as_bytes(), expected.username.as_bytes());
+    let pass_ok = bcrypt::verify(password, &expected.hash).unwrap_or(false);
     // 两个都算完再返回，避免「用户名对不对」的时序差异
     user_ok && pass_ok
 }
@@ -409,25 +366,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 // ── access token（短效，库里只存 sha256）──────────────────────
 
-/// access token 的一条记录。**库里和内存里都以 sha256(token) 为键** ——
-/// 原先键是裸令牌、表只在内存里，于是「重启」等价于「把所有活会话打成无效」：
-/// 浏览器罐子里那枚 cookie 还在、还在每次开页时被带回来，服务端却不认了
-/// （生产一手读数：`面板会话无效` 里 51 次是同一把早已对不上任何登录的指纹，
-/// 时间点与 12:26 那次容器重启之后逐台吻合）。
-///
-/// 现在照 `panelTokens` 那条已经跑通的做法落库：只存哈希，启动时载回。
-/// 安全性不降级 —— 库里那条哈希本来就够冒充（refresh 同形），而拿不到库的
-/// 攻击者既拿不到旧版的内存表、也拿不到新版这条。
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct AccessRecord {
-    /// sha256(token)
-    hash: String,
-    /// 会话链 id：同一登录签发的 access 共享，撤销按链整条作废
-    session: String,
-    /// 过期时刻（毫秒，墙钟 —— 内存里的 `Instant` 跨不了进程）
-    expires_at: i64,
-}
-
+/// 库里和内存里都以 sha256(token) 为键，启动时恢复尚未过期的会话。
 type AccessTable = HashMap<String, (String, i64)>;
 
 static ACCESS_TOKENS: OnceLock<Mutex<AccessTable>> = OnceLock::new();
@@ -445,50 +384,18 @@ pub fn random_hex(bytes: usize) -> String {
 
 /// 读一个 kv 固定键（altcha 密钥等零散状态用；不存在返回 None）。
 pub fn kv_get(key: &str) -> Option<String> {
-    let db = db()?;
-    db.with(|conn| {
-        conn.query_row(
-            "SELECT value FROM kv WHERE key = ?1",
-            rusqlite::params![key],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-    })
-    .flatten()
+    store()?.get(key)
 }
 
 /// 写一个 kv 固定键（upsert）。调用方只传「RESERVED_KV_KEYS 里登记过的
 /// 固定名」—— 配置写入按那个集合排除，这里写错键会被一次配置改动删掉。
 pub fn kv_put(key: &str, value: &str) {
-    let Some(db) = db() else { return };
-    let _ = db.with_mut(|conn| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![key, value],
-        )
-    });
+    if let Some(store) = store() {
+        let _ = store.put(key, value);
+    }
 }
 
 // ── refresh token（长效，库里只存 sha256）─────────────────────
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct RefreshRecord {
-    /// sha256(token)
-    hash: String,
-    /// 会话链 id：同一登录的轮换链共享，撤销按链整条作废
-    session: String,
-    /// 过期时刻（毫秒）
-    expires_at: i64,
-    /// 已被轮换（旧令牌不能再换；再次出现 = 泄露，整链作废）
-    rotated: bool,
-    /// 轮换发生时刻（毫秒；0 = 从未轮换）。并发续期的宽限判据要用它
-    /// （见 `rotate_session`）。`#[serde(default)]`：升级前落库的记录没有
-    /// 这个字段，反序列化按「从未轮换」处理 —— 旧记录一旦已轮换就永远在
-    /// 宽限窗之外，重放判据与旧版一致。
-    #[serde(default)]
-    rotated_at: i64,
-}
 
 static REFRESH_TOKENS: OnceLock<Mutex<Vec<RefreshRecord>>> = OnceLock::new();
 
@@ -513,8 +420,7 @@ pub fn clear_access_tokens() {
 
 /// 启动时把库里的 access 会话载入内存（与 `load_refresh_tokens` 同时调用）。
 pub fn load_access_tokens() {
-    let Some(loaded) = kv_get(KV_ACCESS_KEY) else { return };
-    let Ok(records) = serde_json::from_str::<Vec<AccessRecord>>(&loaded) else { return };
+    let Some(records) = store().and_then(SqliteSecurityStore::read_access) else { return };
     let table = access_table_from(records, now_ms());
     match access_tokens().lock() {
         Ok(mut current) => *current = table,
@@ -546,30 +452,15 @@ fn access_records(table: &AccessTable, now: i64) -> Vec<AccessRecord> {
 }
 
 fn persist_access_tokens(table: &mut AccessTable) {
-    let records = access_records(table, now_ms());
-    let payload = serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_string());
-    kv_put(KV_ACCESS_KEY, &payload);
+    if let Some(store) = store() {
+        store.write_access(&access_records(table, now_ms()));
+    }
 }
 
 /// 启动时把库里的刷新令牌载入内存（`bootstrap` 完成后调用一次；
 /// 整库恢复后由 `db::backup::import_from_file` 再调一次完成重装）。
 pub fn load_refresh_tokens() {
-    let Some(loaded) = db().and_then(|db| {
-        db.with(|conn| {
-            conn.query_row(
-                "SELECT value FROM kv WHERE key = ?1",
-                rusqlite::params![KV_TOKENS_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-        })
-        .flatten()
-    }) else {
-        return;
-    };
-    let Ok(records) = serde_json::from_str::<Vec<RefreshRecord>>(&loaded) else {
-        return;
-    };
+    let Some(records) = store().and_then(SqliteSecurityStore::read_refresh) else { return };
     match refresh_tokens().lock() {
         Ok(mut table) => *table = records,
         Err(poisoned) => *poisoned.into_inner() = records,
@@ -580,15 +471,8 @@ fn persist_refresh_tokens(table: &mut Vec<RefreshRecord>) {
     // 过期条目顺手清掉（条目量级：每设备一条活链 + 若干轮换遗留）
     let now = now_ms();
     table.retain(|record| record.expires_at > now);
-    if let Some(db) = db() {
-        let payload = serde_json::to_string(&*table).unwrap_or_else(|_| "[]".to_string());
-        let _ = db.with_mut(|conn| {
-            conn.execute(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![KV_TOKENS_KEY, payload],
-            )
-        });
+    if let Some(store) = store() {
+        store.write_refresh(table);
     }
 }
 

@@ -12,8 +12,10 @@ mod assistant;
 mod config;
 mod logs;
 mod migrate;
+mod request_stats;
 mod security;
 mod tasks;
+mod traffic;
 
 #[cfg(test)]
 mod tests;
@@ -22,8 +24,34 @@ pub use accounts::{AccountRepository, StoredAccountVersion};
 pub use assistant::AssistantRepository;
 pub use config::ConfigRepository;
 pub use logs::{LogOrder, LogPage, LogRepository, LogRetention};
+pub(crate) use request_stats::encode_request_projection;
+pub use request_stats::{RecordOutcome, RequestRecord, RequestStatsRepository};
 pub use security::{PanelAdministrator, PanelTokenPair, RefreshOutcome, SecurityRepository};
 pub use tasks::{TaskClaim, TaskRepository};
+pub use traffic::{DownstreamBody, TrafficCounts, TrafficRepository};
+
+/// Run storage operations for synchronous callers on a runtime that remains
+/// live during the call. Create pools used by these callers with this entry
+/// point as well, so their sockets do not depend on the caller's runtime.
+pub(crate) fn run_blocking<F>(operation: impl FnOnce() -> F + Send) -> F::Output
+where
+    F: std::future::Future,
+    F::Output: Send,
+{
+    let runtime = crate::global_runtime();
+    let current_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
+    if current_thread {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| runtime.block_on(operation()))
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    } else {
+        crate::server::core::blocking::in_place(|| runtime.block_on(operation()))
+    }
+}
 
 /// A PostgreSQL connection pool with the application schema initialized.
 #[derive(Clone)]
@@ -65,11 +93,19 @@ impl PostgresStore {
         LogRepository::new(&self.pool)
     }
 
+    pub fn request_stats(&self) -> RequestStatsRepository<'_> {
+        RequestStatsRepository::new(&self.pool)
+    }
+
     pub fn security(&self) -> SecurityRepository<'_> {
         SecurityRepository::new(&self.pool)
     }
 
     pub fn tasks(&self) -> TaskRepository<'_> {
         TaskRepository::new(&self.pool)
+    }
+
+    pub fn traffic(&self) -> TrafficRepository<'_> {
+        TrafficRepository::new(&self.pool)
     }
 }

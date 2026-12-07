@@ -147,25 +147,29 @@ def image_rows(db: sqlite3.Connection):
         yield image_id, session_id, mime, image, created_at
 
 
+def assistant_chunks(db: sqlite3.Connection, counts: AssistantCounts, check_source: bool):
+    validate_assistant_source(db)
+    if not check_source:
+        yield SESSION_STAGE
+    for session_id, title, messages, model, reasoning, created_at, updated_at, generated in session_rows(db):
+        counts.assistant_sessions += 1
+        if not check_source:
+            yield copy_row(
+                bytea_field(session_id), bytea_field(title), messages, bytea_field(model),
+                bytea_field(reasoning), str(created_at), str(updated_at), "t" if generated else "f",
+            )
+    if not check_source:
+        yield IMAGE_STAGE
+    for image_id, session_id, mime, image, created_at in image_rows(db):
+        counts.assistant_images += 1
+        if not check_source:
+            yield copy_row(image_id, bytea_field(session_id), bytea_field(mime), bytea_field(image), str(created_at))
+
+
 def script_chunks(snapshot: Path, counts: AssistantCounts, check_source: bool):
     with read_v45_snapshot(snapshot) as db:
-        validate_assistant_source(db)
         next_log_id = yield from core_chunks(db, counts, check_source, POSTGRES_SCHEMA_VERSION)
-        if not check_source:
-            yield SESSION_STAGE
-        for session_id, title, messages, model, reasoning, created_at, updated_at, generated in session_rows(db):
-            counts.assistant_sessions += 1
-            if not check_source:
-                yield copy_row(
-                    bytea_field(session_id), bytea_field(title), messages, bytea_field(model),
-                    bytea_field(reasoning), str(created_at), str(updated_at), "t" if generated else "f",
-                )
-        if not check_source:
-            yield IMAGE_STAGE
-        for image_id, session_id, mime, image, created_at in image_rows(db):
-            counts.assistant_images += 1
-            if not check_source:
-                yield copy_row(image_id, bytea_field(session_id), bytea_field(mime), bytea_field(image), str(created_at))
+        yield from assistant_chunks(db, counts, check_source)
     if not check_source:
         yield finalize(next_log_id, ASSISTANT)
 

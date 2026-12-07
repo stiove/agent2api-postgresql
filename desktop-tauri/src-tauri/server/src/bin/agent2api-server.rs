@@ -144,6 +144,9 @@ enum GatewayEvent {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--offline-stats-v45")) {
+        return run_offline_stats();
+    }
     if std::env::args_os().nth(1).is_some_and(|arg| {
         arg == agent2api_server::server::core::plugin_host::ANTIGRAVITY_MCP_BRIDGE_ARG
     }) {
@@ -181,6 +184,37 @@ fn main() -> ExitCode {
     };
 
     run_foreground(launch)
+}
+
+#[cfg(not(feature = "postgres-backend"))]
+fn run_offline_stats() -> ExitCode {
+    eprintln!("Offline statistics extraction requires the postgres-backend build.");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "postgres-backend")]
+fn run_offline_stats() -> ExitCode {
+    use std::io::{self, BufWriter, IsTerminal};
+
+    let mut args = std::env::args_os().skip(2);
+    let snapshot = args.next().map(PathBuf::from);
+    let stdout = io::stdout();
+    let result = match (snapshot, args.next()) {
+        (Some(snapshot), None) if !stdout.is_terminal() => {
+            agent2api_server::server::request_stats::write_offline_stats(
+                &snapshot,
+                BufWriter::new(stdout.lock()),
+            )
+        }
+        _ => Err("Use the PostgreSQL offline importer to extract request statistics."),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// 前台形态：信号先于bootstrap监听，启动期间收到停止也继承同一请求。

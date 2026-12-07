@@ -24,7 +24,7 @@ use super::source::{ApiKeyAccum, ClientAccum};
 
 /// `request_daily` 的列顺序（所有 SELECT 都按这个顺序取，`decode_daily`
 /// 依赖它；不写 `SELECT *` 的理由同 `sql::REQUEST_COLUMNS`）
-const DAILY_COLUMNS: &str = "date, requests, successful, tokens, cache_hit_tokens, \
+pub(super) const DAILY_COLUMNS: &str = "date, requests, successful, tokens, cache_hit_tokens, \
      cache_input_tokens, model_tokens, provider_stats, account_stats, client_stats, api_key_stats, \
      source_stats_version, cost_usd, unpriced_requests";
 
@@ -44,7 +44,7 @@ fn encode_accum<T: serde::Serialize>(items: &[T]) -> String {
 }
 
 /// 行 → `DailyEntry`
-fn decode_daily(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyEntry> {
+pub(super) fn decode_daily(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyEntry> {
     let model_tokens: String = row.get(6)?;
     let provider_stats: String = row.get(7)?;
     let account_stats: String = row.get(8)?;

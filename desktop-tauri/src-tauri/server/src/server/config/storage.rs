@@ -4,6 +4,8 @@
 use serde_json::{Map, Value};
 
 use super::sql;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::db::{schema, Db};
 
 /// The old-file migration is complete when this reserved key is present.
@@ -40,25 +42,37 @@ impl ConfigSnapshot {
     }
 }
 
-/// The synchronous adapter used by current gateway configuration entry points.
-pub(super) struct SqliteConfigStore(Db);
+/// Configuration storage selected during bootstrap.
+pub(super) enum ConfigStore {
+    Sqlite(Db),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
 
-impl SqliteConfigStore {
-    pub(super) fn new(db: Db) -> Self {
-        Self(db)
+impl ConfigStore {
+    pub(super) fn uses_legacy_file(&self) -> bool {
+        matches!(self, Self::Sqlite(_))
     }
 
     pub(super) fn read_snapshot(&self) -> Result<ConfigSnapshot, String> {
-        self.0
-            .with(sql::read_snapshot_conn)
-            .ok_or_else(|| "数据库不可用".to_string())?
-            .map_err(|error| format!("读取配置快照失败: {error}"))
+        match self {
+            Self::Sqlite(db) => db
+                .with(sql::read_snapshot_conn)
+                .ok_or_else(|| "数据库不可用".to_string())?
+                .map_err(|error| format!("读取配置快照失败: {error}")),
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => run_blocking(|| async { store.config().read_snapshot().await }),
+        }
     }
 
     pub(super) fn replace(&self, raw: &Map<String, Value>) -> Result<(), String> {
-        self.0
-            .with(|conn| sql::write_conn(conn, raw))
-            .ok_or_else(|| "数据库不可用".to_string())?
+        match self {
+            Self::Sqlite(db) => db
+                .with(|conn| sql::write_conn(conn, raw))
+                .ok_or_else(|| "数据库不可用".to_string())?,
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => run_blocking(|| async { store.config().replace(raw).await }),
+        }
     }
 }
 

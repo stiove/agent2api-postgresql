@@ -73,5 +73,32 @@ async fn task_snapshots_recover_and_concurrent_claims_are_exclusive() -> Result<
         acquired.last_attempt_at
     );
     assert_eq!(second.read("left").await?.value, Some(json!("written")));
+
+    // Exercise the same scheduler entry points that maintain the heartbeat
+    // and release the lease after success or cancellation.
+    let runtime_store = super::super::run_blocking(|| PostgresStore::connect(&url))?;
+    task_state::install_postgres(runtime_store)?;
+    let key = "postgres-scheduler-entry-point";
+    let task_state::Claim::Acquired(guard) =
+        task_state::claim(key, 60_000, true, ManualBackoff::Respect, 0)?
+    else {
+        panic!("fresh task should be claimable");
+    };
+    assert!(second.read(key).await?.running());
+    assert!(matches!(
+        task_state::claim(key, 60_000, true, ManualBackoff::Bypass, 0)?,
+        task_state::Claim::Deferred(_)
+    ));
+    guard.finish(true, "success".to_owned(), Some(json!("persisted")), 0, 60_000)?;
+    let finished = second.read(key).await?;
+    assert!(!finished.running());
+    assert_eq!(finished.value, Some(json!("persisted")));
+    let task_state::Claim::Acquired(cancelled) =
+        task_state::claim(key, 60_000, true, ManualBackoff::Respect, 0)?
+    else {
+        panic!("manual trigger should skip the normal schedule");
+    };
+    drop(cancelled);
+    assert!(!second.read(key).await?.running());
     Ok(())
 }

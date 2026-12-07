@@ -71,6 +71,10 @@ pub(crate) mod legacy;
 mod aggregate;
 mod daily;
 mod maintenance;
+#[cfg(any(feature = "postgres-backend", test))]
+mod offline_snapshot;
+#[cfg(feature = "postgres-backend")]
+pub use offline_snapshot::write_offline_stats;
 mod record;
 // 报表计算层（纯函数）与「模型请求日志」的查询实现。
 //
@@ -227,10 +231,20 @@ use report::{entry_json, list_entry_json, provider_label, CACHE_WINDOWS};
 use maintenance::VacuumStatus;
 pub use maintenance::CompactStart;
 pub use record::{
-    AttemptDetail, NewRequestEntry, PrivacyHit, RequestEntry, RequestQuery, RetryEvent,
+    AttemptDetail, DailyEntry, NewRequestEntry, PrivacyHit, RequestEntry, RequestQuery, RetryEvent,
     RunningProgress, SensitiveHit, SummaryMode, DEFAULT_LIMIT, MAX_LIMIT, MAX_MODEL_CHARS,
     MAX_RAW_ROWS,
 };
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn request_day_key(ts: i64) -> String {
+    clock::date_key(clock::day_of(ts))
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn fold_request_into_day(day: &mut DailyEntry, entry: &RequestEntry) {
+    fold_into_daily(day, entry);
+}
 
 /// 报表的**明细窗口**：从明细读行时按它下界，不必把整张明细表读回内存。
 ///

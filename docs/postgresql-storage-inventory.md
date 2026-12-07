@@ -4,10 +4,10 @@ This inventory follows the persistence paths in Agent2API `v3.6.3` (`8711222031b
 
 ## Current implementation
 
-- The PostgreSQL pool and migrations through version 4 support configuration, account rows, panel administrator and session state, event log pagination and retention, assistant sessions and images, and background task snapshots and claims. The gateway bootstrap currently uses SQLite. See the [PostgreSQL repositories](../desktop-tauri/src-tauri/server/src/server/db/postgres) and [isolated tests](../tests/postgres/README.md).
+- The PostgreSQL pool and migrations through version 6 cover configuration, account rows, panel administrator and session state, event logs, assistant sessions and images, background task state, request history and daily totals, and upstream and downstream raw traffic. The gateway bootstrap currently uses SQLite. See the [PostgreSQL repositories](../desktop-tauri/src-tauri/server/src/server/db/postgres) and [isolated tests](../tests/postgres/README.md).
 - [`config/storage.rs`](../desktop-tauri/src-tauri/server/src/server/config/storage.rs) shares the typed configuration snapshot and reserved-key rules across storage adapters. Gateway configuration startup, reload and save use the SQLite adapter. Both adapters read the config and migration marker from the same snapshot. The SQLite config write and JSON import retain their respective replacement and upsert semantics.
 - [`core/account_store/sql.rs`](../desktop-tauri/src-tauri/server/src/server/core/account_store/sql.rs) exposes the typed durable row and shares the accounts-scoped encryption and decode path. The SQLite account transactions still control credential version checks and queue order.
-- The combined v4 importer verifies KV, accounts, logs, assistant sessions and images in one transaction. Its source is a standalone SQLite v45 snapshot. Its tests restore a PostgreSQL dump into an empty database and verify row and sequence parity using synthetic data. See the [migration tools](../tools/postgres-migration/README.md).
+- The v6 importer adds request details, authoritative daily totals and both raw traffic tables to the v4 transaction. Its source is a standalone SQLite v45 snapshot. The v4 restore test compares restored rows and sequences. The v6 transaction tests use a synthetic extractor subprocess while the Rust extractor awaits end-to-end testing. See the [migration tools](../tools/postgres-migration/README.md).
 
 ## Runtime domains
 

@@ -57,8 +57,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use self::storage::change;
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::logging;
 
 /// 执行占位的租约时长：心跳每 30 秒续一次，留三倍余量。
@@ -71,7 +72,13 @@ const LEASE_MS: i64 = 90_000;
 /// 失败退避的上限（一天）：上游长期不可用时也要保证每天试一次，
 /// 否则「上游恢复了我却还在等」会变成需要重启才能恢复的故障。
 const MAX_BACKOFF_MS: i64 = 24 * 60 * 60_000;
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum TaskStateStore {
+    Sqlite(Db),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORE: OnceLock<Option<TaskStateStore>> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -197,11 +204,18 @@ pub(crate) fn new_owner(now: i64) -> String {
 }
 
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = STORE.set(db.map(TaskStateStore::Sqlite));
 }
 
-fn database() -> Result<&'static Db, String> {
-    DB.get()
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: PostgresStore) -> Result<(), String> {
+    STORE
+        .set(Some(TaskStateStore::Postgres(store)))
+        .map_err(|_| "任务状态数据库已初始化".to_string())
+}
+
+fn database() -> Result<&'static TaskStateStore, String> {
+    STORE.get()
         .and_then(Option::as_ref)
         .ok_or_else(|| "任务状态数据库不可用，未发送后台请求".to_string())
 }
@@ -215,14 +229,28 @@ pub fn read_all() -> Result<HashMap<String, TaskState>, String> {
 }
 
 pub fn read_all_shared() -> Result<std::sync::Arc<HashMap<String, TaskState>>, String> {
-    storage::read_all_shared()
+    match database()? {
+        TaskStateStore::Sqlite(db) => storage::read_all_shared(db),
+        #[cfg(feature = "postgres-backend")]
+        TaskStateStore::Postgres(db) => {
+            run_blocking(|| async { db.tasks().read_all().await }).map(std::sync::Arc::new)
+        }
+    }
+}
+
+fn change(key: &str, mutate: impl FnOnce(&mut TaskState) + Send) -> Result<TaskState, String> {
+    match database()? {
+        TaskStateStore::Sqlite(db) => storage::change(db, key, mutate),
+        #[cfg(feature = "postgres-backend")]
+        TaskStateStore::Postgres(db) => run_blocking(|| async { db.tasks().update(key, mutate).await }),
+    }
 }
 
 pub fn store_value(key: &str, value: Value) -> Result<(), String> {
     change(key, |state| state.value = Some(value)).map(|_| ())
 }
 
-pub(crate) fn update_value(key: &str, update: impl FnOnce(&mut Value)) -> Result<Value, String> {
+pub(crate) fn update_value(key: &str, update: impl FnOnce(&mut Value) + Send) -> Result<Value, String> {
     change(key, |state| update(state.value.get_or_insert(Value::Null)))
         .map(|state| state.value.unwrap_or(Value::Null))
 }

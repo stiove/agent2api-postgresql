@@ -1,19 +1,67 @@
 use serde_json::{json, Map, Value};
 
-use super::PostgresStore;
+use super::{run_blocking, PostgresStore};
 use crate::server::core::account_store::state::StoredAccount;
 
 fn config(value: Value) -> Map<String, Value> {
     value.as_object().expect("config fixture is an object").clone()
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
-async fn config_replacement_preserves_reserved_state_and_is_atomic() -> Result<(), String> {
+fn config_replacement_preserves_reserved_state_and_is_atomic() {
     let url = std::env::var("AGENT2API_TEST_POSTGRES_URL")
         .expect("start the disposable PostgreSQL fixture");
+    crate::test_support::isolated_with_env(
+        concat!(module_path!(), "::config_replacement_preserves_reserved_state_and_is_atomic"),
+        &[("AGENT2API_TEST_POSTGRES_URL", url.as_str())],
+        || config_replacement_and_runtime(&url).expect("validate PostgreSQL configuration"),
+    );
+}
+
+fn config_replacement_and_runtime(url: &str) -> Result<(), String> {
+    use crate::server::config as gateway;
+
+    let runtime = run_blocking(|| PostgresStore::connect(url))?;
+    let unavailable = run_blocking(|| PostgresStore::connect(url))?;
+    run_blocking(|| unavailable.pool.close());
+    assert!(gateway::init_postgres(unavailable).is_err());
+    run_blocking(|| async { verify_repository_config(url).await })?;
+
+    std::fs::write(gateway::config_file(), r#"{"debugMode":true,"onlyInLegacyFile":1}"#)
+        .expect("write legacy configuration in the isolated fixture directory");
+    // Simulate a new PostgreSQL database which has no SQLite migration marker.
+    run_blocking(|| async {
+        sqlx::query("DELETE FROM agent2api.kv WHERE key = 'configMigrated'")
+            .execute(&runtime.pool)
+            .await
+    }).expect("remove fixture's legacy migration marker");
+    let boot = gateway::init_postgres(runtime.clone())?;
+    assert!(!boot.debug_mode());
+    assert!(!boot.raw().contains_key("onlyInLegacyFile"));
+    assert!(gateway::set_debug_mode(true));
+    assert!(gateway::debug_mode_enabled());
+    let stored = run_blocking(|| async { runtime.config().load().await })?;
+    assert_eq!(stored["debugMode"], json!(true));
+    assert!(!stored.contains_key("onlyInLegacyFile"));
+
+    run_blocking(|| async {
+        let mut changed = stored;
+        changed.insert("debugMode".to_owned(), json!(false));
+        runtime.config().replace(&changed).await
+    })?;
+    assert!(!gateway::reload().debug_mode());
+    run_blocking(|| runtime.pool.close());
+    assert!(!gateway::reload().debug_mode());
+    assert!(!gateway::try_reload_from_db());
+    assert!(!gateway::set_debug_mode(true));
+    assert!(!gateway::debug_mode_enabled());
+    Ok(())
+}
+
+async fn verify_repository_config(url: &str) -> Result<(), String> {
     let (first, second) =
-        tokio::try_join!(PostgresStore::connect(&url), PostgresStore::connect(&url))?;
+        tokio::try_join!(PostgresStore::connect(url), PostgresStore::connect(url))?;
 
     sqlx::query("INSERT INTO agent2api.kv (key, value) VALUES ($1, $2)")
         .bind("configMigrated")

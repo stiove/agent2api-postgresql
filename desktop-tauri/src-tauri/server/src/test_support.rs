@@ -68,6 +68,10 @@ pub(crate) fn try_cached_key(name: &'static str) -> Option<[u8; 32]> {
 
 // 配置快照、会话表和数据库句柄是进程级状态，只能在独立进程里重置。
 pub(crate) fn isolated(test: &str, run: impl FnOnce()) {
+    isolated_with_env(test, &[], run);
+}
+
+pub(crate) fn isolated_with_env(test: &str, environment: &[(&str, &str)], run: impl FnOnce()) {
     let test = test.strip_prefix("agent2api_server::").unwrap_or(test);
     let marker = format!("isolated-test-started:{test}");
     if std::env::var(CHILD).as_deref() == Ok(test) {
@@ -82,7 +86,7 @@ pub(crate) fn isolated(test: &str, run: impl FnOnce()) {
     let stdout = tempfile::tempfile().unwrap();
     let stderr = tempfile::tempfile().unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", test, "--nocapture", "--test-threads=1"]);
+    command.args(["--exact", test, "--include-ignored", "--nocapture", "--test-threads=1"]);
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy();
         if name.starts_with("AGENT2API_") || name.starts_with("WORKBUDDY_") {
@@ -90,6 +94,7 @@ pub(crate) fn isolated(test: &str, run: impl FnOnce()) {
         }
     }
     command
+        .envs(environment.iter().copied())
         .env(CHILD, test)
         .env("AGENT2API_PROXY_HOME", home.path())
         .env("NO_PROXY", "localhost,127.0.0.1,::1")

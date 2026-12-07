@@ -198,6 +198,8 @@ def run_psql(
             b"A2K04": "PostgreSQL logs differ from the source. The transaction was rolled back.",
             b"A2K05": "PostgreSQL assistant sessions differ from the source. The transaction was rolled back.",
             b"A2K06": "PostgreSQL assistant images differ from the source. The transaction was rolled back.",
+            b"A2K07": "PostgreSQL request details differ from the source. The transaction was rolled back.",
+            b"A2K08": "PostgreSQL request daily statistics differ from the source. The transaction was rolled back.",
             b"A2K09": "PostgreSQL upstream debug traffic differs from the source. The transaction was rolled back.",
             b"A2K10": "PostgreSQL downstream request bodies differ from the source. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
@@ -215,11 +217,16 @@ def import_into_postgres(extracted: ExtractedKv, psql: list[str], env: dict[str,
     return {"scope": "kv_only", "status": result[1].decode("ascii"), "verified_rows": extracted.rows}
 
 
-def parse_cli(description: str, scope: str) -> argparse.Namespace:
+def parse_cli(description: str, scope: str, *, stats_extractor: bool = False) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("snapshot", type=Path, help="A standalone, consistent SQLite v45 backup file.")
     parser.add_argument("--database", help="The name of an initialized, isolated PostgreSQL database.")
     parser.add_argument("--check-source", action="store_true", help=f"Verify source {scope} without connecting to PostgreSQL.")
+    if stats_extractor:
+        parser.add_argument(
+            "--stats-extractor", type=Path, required=True,
+            help="The matching agent2api-server binary built with postgres-backend.",
+        )
     parsed = parser.parse_args()
     if parsed.check_source == bool(parsed.database):
         parser.error("Choose either --database or --check-source.")

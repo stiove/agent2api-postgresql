@@ -118,7 +118,7 @@ pub use update_policy::{
 pub(crate) use update_policy::{sync_installed_update_channel, KEY_INSTALLED_UPDATE_VERSION};
 
 use parse::*;
-use storage::{ConfigSnapshot, SqliteConfigStore};
+use storage::{ConfigSnapshot, ConfigStore};
 
 /// 运行期生效的配置快照。
 ///
@@ -536,7 +536,13 @@ fn number_u32(value: &Value) -> Option<u32> {
 /// 标记键与迁移数据在同一个事务里落（见 `sql::import_conn`），所以「标记在」
 /// 等价于「这份旧文件已经完整导入过」，是唯一可靠的判据。
 fn read_raw() -> Map<String, Value> {
-    snapshot_from_db().unwrap_or_else(read_legacy_file)
+    snapshot_from_db().unwrap_or_else(|| {
+        if allows_legacy_file() {
+            read_legacy_file()
+        } else {
+            current().raw
+        }
+    })
 }
 
 /// 读旧 `{config_dir}/config.json`（缺失 / 损坏 / 类型不符都当空对象，
@@ -979,9 +985,32 @@ pub fn init(db: Option<Db>) -> RuntimeConfig {
     // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
     model_key_source::before_reload();
     plugin_task_grants::before_reload();
-    let _ = CONFIG_STORE.set(db.map(SqliteConfigStore::new));
+    let _ = CONFIG_STORE.set(db.map(ConfigStore::Sqlite));
     let (snapshot, _) = publish_reload_locked(read_raw(), true);
     snapshot
+}
+
+/// Install the PostgreSQL configuration adapter after a successful initial read.
+/// The existing SQLite bootstrap does not call this entry point.
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn init_postgres(
+    store: crate::server::db::postgres::PostgresStore,
+) -> Result<RuntimeConfig, String> {
+    let _update = plugin_task_grants::update_lock();
+    if CONFIG_STORE.get().is_some() {
+        return Err("Configuration storage is already initialized".to_owned());
+    }
+    let store = ConfigStore::Postgres(store);
+    let ConfigSnapshot { raw, .. } = store.read_snapshot()?;
+    CONFIG_STORE
+        .set(Some(store))
+        .map_err(|_| "Configuration storage is already initialized".to_owned())?;
+    let (snapshot, published) = publish_reload_locked(raw, true);
+    if published {
+        Ok(snapshot)
+    } else {
+        Err("Could not publish the PostgreSQL configuration".to_owned())
+    }
 }
 
 /// 重读配置并替换内存快照（迁移跑完之后由调用点补一次）。
@@ -996,7 +1025,15 @@ pub fn init(db: Option<Db>) -> RuntimeConfig {
 /// 没有任何旧文件时不必多读一次库。
 pub fn reload() -> RuntimeConfig {
     let _update = plugin_task_grants::update_lock();
-    let (snapshot, _) = publish_reload_locked(read_raw(), true);
+    let raw = match snapshot_from_db() {
+        Some(raw) => raw,
+        None if allows_legacy_file() => read_legacy_file(),
+        None => {
+            crate::server::logging::log("[Config]", "PostgreSQL 配置重载失败，保留上次已加载的配置");
+            return current();
+        }
+    };
+    let (snapshot, _) = publish_reload_locked(raw, true);
     snapshot
 }
 
@@ -1012,8 +1049,13 @@ pub(crate) fn try_reload_from_db() -> bool {
 }
 
 fn snapshot_from_db() -> Option<Map<String, Value>> {
-    let ConfigSnapshot { raw, migrated } = config_store()?.read_snapshot().ok()?;
-    Some(if migrated { raw } else { merge_legacy(raw) })
+    let store = config_store()?;
+    let ConfigSnapshot { raw, migrated } = store.read_snapshot().ok()?;
+    Some(if migrated || !store.uses_legacy_file() {
+        raw
+    } else {
+        merge_legacy(raw)
+    })
 }
 
 fn publish_reload_locked(
@@ -1053,10 +1095,14 @@ pub(super) fn write_snapshot_or_recover() -> Option<RuntimeConfig> {
 }
 
 /// 初始化时记录配置存储。SQLite 打开失败时仍允许内存配置。
-static CONFIG_STORE: std::sync::OnceLock<Option<SqliteConfigStore>> = std::sync::OnceLock::new();
+static CONFIG_STORE: std::sync::OnceLock<Option<ConfigStore>> = std::sync::OnceLock::new();
 
-fn config_store() -> Option<&'static SqliteConfigStore> {
+fn config_store() -> Option<&'static ConfigStore> {
     CONFIG_STORE.get().and_then(Option::as_ref)
+}
+
+fn allows_legacy_file() -> bool {
+    config_store().is_none_or(ConfigStore::uses_legacy_file)
 }
 
 /// 读取当前生效配置的克隆。
@@ -1367,6 +1413,9 @@ where
         );
     }
     let saved = save_raw(&next.raw);
+    if !saved && !allows_legacy_file() {
+        return false;
+    }
     // 先算改动后的指纹再交出所有权：`next` 要移进内存快照
     let changed = before != synced_fingerprint(&next.raw);
     let catalog_changed = crate::server::core::providers::catalog::config_changed(&previous, &next);
@@ -1427,11 +1476,8 @@ fn synced_fingerprint(raw: &Map<String, Value>) -> String {
 /// 配置存储在同一个事务里做「逐键 UPSERT + 删掉不在 `raw` 里的配置键」，
 /// 删除范围**排除** `db::schema::RESERVED_KV_KEYS`（那些是别的模块的状态）。
 ///
-/// ── 为什么成功与否都要让内存快照生效 ────────────────────────
-/// 本函数只负责落库；内存快照由调用方（`update`）在之后统一刷新。写失败
-/// （库不可用、事务回滚）返回 `false`，但**本次运行内的改动仍然生效** ——
-/// 与改造前「写文件失败只打日志、不中断请求」一致：失败影响的只是
-/// 「重启后还在不在」，不该让正在跑的请求或被改的配置报错。
+/// 本函数只负责落库，由调用方在成功提交后发布内存快照。SQLite 的普通配置
+/// setter 仍保留原先的降级行为，写入失败时允许本次进程内生效。
 ///
 /// ── 日志为什么在配置存储事务之外打 ──────────────
 /// `Db::with` 持的是**全局唯一那把连接锁**，而 `logging::log` 的入库那一路
@@ -1454,6 +1500,12 @@ pub fn save_raw(raw: &Map<String, Value>) -> bool {
     match store.replace(raw) {
         Ok(()) => true,
         Err(error) => {
+            if !store.uses_legacy_file() {
+                // The commit result may be uncertain. Only a confirmed read
+                // may reopen the key authority; previous approvals are stale.
+                model_key_source::fail_closed();
+                plugin_task_grants::before_reload();
+            }
             crate::server::logging::log("[Config]", &format!("❌ 保存失败: {error}"));
             false
         }

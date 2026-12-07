@@ -19,7 +19,7 @@
 //! `"zh-CN"`），与 `config.json` 里的写法一一对应 —— 排障时把库里的值直接
 //! 贴进配置文件就能比对（约定见 `db::schema` 模块头）。
 //!
-//! 运行期通过 `storage::SqliteConfigStore` 取连接锁；旧文件迁移由
+//! 运行期通过 `storage::ConfigStore` 的 SQLite 适配器取连接锁；旧文件迁移由
 //! `db::migrate::config` 持有连接。配置值的映射与保留键规则由 `storage` 统一。
 //!
 //! ── 「删除多余键」为什么只在 `write_conn` 里 ──────────────────

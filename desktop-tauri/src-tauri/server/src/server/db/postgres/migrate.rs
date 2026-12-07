@@ -7,6 +7,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/002_accounts.sql"),
     include_str!("migrations/003_logs.sql"),
     include_str!("migrations/004_assistant.sql"),
+    include_str!("migrations/005_request_stats.sql"),
+    include_str!("migrations/006_traffic.sql"),
 ];
 
 pub(super) async fn apply(pool: &PgPool) -> Result<(), String> {
@@ -53,5 +55,8 @@ pub(super) async fn apply(pool: &PgPool) -> Result<(), String> {
 }
 
 fn migration_error(error: sqlx::Error) -> String {
-    format!("Could not apply the PostgreSQL schema: {error}")
+    match error.as_database_error().and_then(|error| error.code()) {
+        Some(code) => format!("Could not apply the PostgreSQL schema (SQLSTATE {code})"),
+        None => "Could not apply the PostgreSQL schema".to_owned(),
+    }
 }

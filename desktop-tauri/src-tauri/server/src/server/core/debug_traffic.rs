@@ -186,7 +186,7 @@ pub fn count() -> usize {
 
 /// 落一条完整报文；同 id 覆盖，失败只打日志，不影响转发。
 pub fn record(mut entry: TrafficEntry) {
-    redact::entry(&mut entry);
+    entry.redact_for_storage();
     super::blocking::in_place(|| record_sync(entry));
 }
 
@@ -260,6 +260,12 @@ pub struct TrafficEntry {
     /// 历史记录的截断标记；新采集的正文不截断。
     #[serde(default)]
     pub truncated: bool,
+}
+
+impl TrafficEntry {
+    pub(crate) fn redact_for_storage(&mut self) {
+        redact::entry(self);
+    }
 }
 
 pub(crate) fn redact_url(raw: &str) -> String { redact::url(raw) }
