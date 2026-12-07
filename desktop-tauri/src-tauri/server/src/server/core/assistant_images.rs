@@ -1,14 +1,14 @@
 //! 助手图片附件独立保存，消息历史只存 ID；删除会话时由外键一起删除图片。
 
-use std::sync::OnceLock;
-
 use rusqlite::{params, OptionalExtension};
 
+use super::assistant_sessions;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::run_blocking;
 use crate::server::db::Db;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
 pub(crate) const MAX_STORAGE_BYTES: i64 = 512 * 1024 * 1024;
 
 pub(crate) fn generate_image_id() -> Option<String> {
@@ -22,16 +22,19 @@ pub(crate) fn valid_image_id(id: &str) -> bool {
 }
 
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    assistant_sessions::install(db);
 }
 
 fn database() -> Result<&'static Db, GatewayError> {
-    DB.get()
-        .and_then(Option::as_ref)
+    assistant_sessions::database()
         .ok_or_else(|| GatewayError::with_status(503, "助手图片存储不可用"))
 }
 
 pub fn available() -> Result<(), GatewayError> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = assistant_sessions::postgres() {
+        return run_blocking(|| async { db.assistant().images_available().await });
+    }
     let used = database()?
         .with(|conn| {
             conn.query_row(
@@ -52,6 +55,10 @@ pub fn available() -> Result<(), GatewayError> {
 }
 
 pub fn store(session: &str, images: Vec<(Vec<u8>, String)>) -> Result<Vec<String>, GatewayError> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = assistant_sessions::postgres() {
+        return run_blocking(|| async { db.assistant().store_images(session, images).await });
+    }
     let mut entries = Vec::with_capacity(images.len());
     for (bytes, mime) in images {
         let id = generate_image_id().ok_or_else(|| GatewayError::new("无法生成助手图片 ID"))?;
@@ -79,6 +86,10 @@ pub fn store(session: &str, images: Vec<(Vec<u8>, String)>) -> Result<Vec<String
 pub fn read(id: &str, session: Option<&str>) -> Option<(Vec<u8>, String)> {
     if !valid_image_id(id) {
         return None;
+    }
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = assistant_sessions::postgres() {
+        return run_blocking(|| async { db.assistant().read_image(id, session).await }).ok().flatten();
     }
     database().ok()?.with(|conn| conn.query_row(
         "SELECT bytes, mime FROM assistant_images WHERE id = ?1 AND (?2 IS NULL OR session_id = ?2)",

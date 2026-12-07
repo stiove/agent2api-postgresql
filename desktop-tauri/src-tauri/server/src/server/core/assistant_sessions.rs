@@ -7,16 +7,48 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::server::core::assistant_images::{generate_image_id, MAX_STORAGE_BYTES};
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::db::Db;
 use crate::server::logging;
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum AssistantStorage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORAGE: OnceLock<AssistantStorage> = OnceLock::new();
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_ID_CHARS: usize = 128;
 const MAX_MESSAGES_CHARS: usize = 8 * 1024 * 1024;
 
-pub fn install(db: Option<Db>) { let _ = DB.set(db); }
-fn database() -> Option<&'static Db> { DB.get().and_then(Option::as_ref) }
+pub fn install(db: Option<Db>) {
+    let _ = STORAGE.set(AssistantStorage::Sqlite(db));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(db: PostgresStore) -> Result<(), String> {
+    STORAGE.set(AssistantStorage::Postgres(db))
+        .map_err(|_| "助手存储已初始化".to_string())
+}
+
+pub(super) fn database() -> Option<&'static Db> {
+    match STORAGE.get()? {
+        AssistantStorage::Sqlite(db) => db.as_ref(),
+        #[cfg(feature = "postgres-backend")]
+        AssistantStorage::Postgres(_) => None,
+    }
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(super) fn postgres() -> Option<&'static PostgresStore> {
+    match STORAGE.get()? {
+        AssistantStorage::Sqlite(_) => None,
+        AssistantStorage::Postgres(db) => Some(db),
+    }
+}
+
 fn field<'a>(value: &'a Value, key: &str) -> &'a str { value.get(key).and_then(Value::as_str).unwrap_or("").trim() }
 
 pub(crate) fn truncate_title(text: &str) -> String {
@@ -33,6 +65,10 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 pub fn list() -> Vec<Value> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().list().await }).unwrap_or_default();
+    }
     let Some(db) = database() else { return Vec::new() };
     db.with(|conn| {
         let mut statement = conn.prepare("SELECT id, title, model, reasoning, created_at, updated_at, title_generated FROM assistant_sessions ORDER BY updated_at DESC")?;
@@ -42,6 +78,10 @@ pub fn list() -> Vec<Value> {
 }
 
 pub fn get_summary(id: &str) -> Option<Value> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().get_summary(id).await }).ok().flatten();
+    }
     let db = database()?;
     db.with(|conn| conn.query_row(
         "SELECT id, title, model, reasoning, created_at, updated_at, title_generated FROM assistant_sessions WHERE id = ?1",
@@ -50,6 +90,10 @@ pub fn get_summary(id: &str) -> Option<Value> {
 }
 
 pub fn exists(id: &str) -> bool {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().exists(id).await }).unwrap_or(false);
+    }
     database().and_then(|db| db.with(|conn| conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id = ?1)",
         params![id.trim()], |row| row.get::<_, bool>(0),
@@ -57,6 +101,10 @@ pub fn exists(id: &str) -> bool {
 }
 
 pub fn get(id: &str) -> Option<Value> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().get(id).await }).ok().flatten();
+    }
     let db = database()?;
     db.with(|conn| conn.query_row(
         "SELECT id, title, model, reasoning, created_at, updated_at, title_generated, messages FROM assistant_sessions WHERE id = ?1",
@@ -90,6 +138,10 @@ pub(crate) fn prepare_save(payload: &Value) -> Result<SessionWrite<'_>, String> 
 }
 
 pub fn save(payload: &Value) -> Result<Value, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().save(payload).await });
+    }
     let SessionWrite { id, title, messages, model, reasoning } = prepare_save(payload)?;
     let now = logging::now_ms();
     let db = database().ok_or("会话存储不可用")?;
@@ -106,6 +158,12 @@ pub fn save(payload: &Value) -> Result<Value, String> {
 }
 
 pub fn set_title(id: &str, expected_messages: &Value, title: &str) -> Result<Value, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async {
+            db.assistant().set_title(id, expected_messages, title).await
+        });
+    }
     let db = database().ok_or("会话存储不可用")?;
     let expected = serde_json::to_string(expected_messages).map_err(|error| error.to_string())?;
     db.with(|conn| conn.execute(
@@ -143,6 +201,10 @@ pub(crate) fn prepare_fork_messages(raw: &str, message_id: &str) -> Result<Value
 }
 
 pub fn fork(id: &str, new_id: &str, message_id: &str) -> Result<Value, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().fork(id, new_id, message_id).await });
+    }
     validate_fork_id(id, new_id)?;
     let db = database().ok_or("会话存储不可用")?;
     db.with_mut(|conn| -> Result<(), String> {
@@ -197,16 +259,29 @@ pub(crate) fn replace_image_ids(value: &mut Value, ids: &HashMap<String, String>
 }
 
 pub fn remove(id: &str) -> bool {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().remove(id).await }).unwrap_or(false);
+    }
     database().and_then(|db| db.with(|conn| conn.execute("DELETE FROM assistant_sessions WHERE id = ?1", params![id.trim()]).map(|count| count > 0).unwrap_or(false))).unwrap_or(false)
 }
 
 pub fn clear() -> usize {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().clear().await }).unwrap_or(0);
+    }
     database().and_then(|db| db.with(|conn| conn.execute("DELETE FROM assistant_sessions", []).unwrap_or(0))).unwrap_or(0)
 }
 
 /// 启动期后缀迁移：把历史会话上记录的模型名改成原始 ID。
 /// 只改显示/续聊用的名字，不碰消息正文；返回被改动的行数。
 pub fn migrate_model_ids(mapping: &HashMap<String, String>) -> usize {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.assistant().migrate_model_ids(mapping).await })
+            .unwrap_or_default();
+    }
     let Some(db) = database() else { return 0 };
     let mut changed = 0;
     for (old, new) in mapping {

@@ -291,6 +291,9 @@ impl<'a> AssistantRepository<'a> {
 
     async fn begin_write(&self) -> Result<Transaction<'a, Postgres>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SET LOCAL lock_timeout = '5s'")
             .execute(&mut *tx)
             .await?;
@@ -399,7 +402,8 @@ fn image_write_error(_error: sqlx::Error) -> GatewayError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::db::postgres::PostgresStore;
+    use crate::server::core::{assistant_images as images, assistant_sessions as sessions};
+    use crate::server::db::postgres::{run_blocking, PostgresStore};
 
     #[tokio::test]
     #[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
@@ -471,6 +475,49 @@ mod tests {
             _ => panic!("only one concurrent write should fit the quota"),
         }
         assert!(assistant.remove(quota).await?);
+        verify_runtime_assistant(&url)?;
+        Ok(())
+    }
+
+    fn verify_runtime_assistant(url: &str) -> Result<(), String> {
+        let store = run_blocking(|| PostgresStore::connect(url))?;
+        sessions::install_postgres(store)?;
+
+        let source = "assistant-runtime-source";
+        let target = "assistant-runtime-fork";
+        sessions::save(&json!({
+            "id": source, "title": "Runtime", "model": "Original-Model",
+        }))?;
+        assert!(sessions::exists(source));
+        assert_eq!(sessions::list()[0]["id"], source);
+        let mut mapping = HashMap::new();
+        mapping.insert("original-model".to_string(), "Migrated-Model".to_string());
+        assert_eq!(sessions::migrate_model_ids(&mapping), 1);
+        assert_eq!(sessions::get_summary(source).unwrap()["model"], "Migrated-Model");
+
+        images::available().map_err(|error| error.message)?;
+        let image = (vec![0, 127, 255], "image/png".to_string());
+        let image_id = images::store(source, vec![image.clone()])
+            .map_err(|error| error.message)?
+            .remove(0);
+        assert_eq!(images::read(&image_id, Some(source)), Some(image.clone()));
+        assert_eq!(images::read(&image_id, Some(target)), None);
+        let messages = json!([
+            {"id": "u", "role": "user", "image": {"id": image_id, "mime": "image/png"}},
+            {"id": "a", "role": "assistant", "content": "answer"},
+        ]);
+        sessions::save(&json!({"id": source, "title": "Runtime", "messages": messages}))?;
+        assert_eq!(sessions::get(source).unwrap()["messages"], messages);
+        assert_eq!(sessions::set_title(source, &messages, "Generated")?["title"], "Generated");
+        let fork = sessions::fork(source, target, "a")?;
+        let copied_id = fork["messages"][0]["image"]["id"].as_str().unwrap();
+        assert_ne!(copied_id, image_id);
+        assert_eq!(images::read(copied_id, Some(target)), Some(image.clone()));
+        assert!(sessions::remove(source));
+        assert_eq!(images::read(&image_id, None), None);
+        assert_eq!(images::read(copied_id, Some(target)), Some(image));
+        assert_eq!(sessions::clear(), 1);
+        assert_eq!(images::read(copied_id, None), None);
         Ok(())
     }
 }
