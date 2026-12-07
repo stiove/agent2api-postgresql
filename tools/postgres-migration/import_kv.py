@@ -227,6 +227,7 @@ def run_psql(
             b"A2K13": "PostgreSQL check-in records differ from the source. The transaction was rolled back.",
             b"A2K14": "PostgreSQL local-direct references differ from the source. The transaction was rolled back.",
             b"A2K15": "PostgreSQL local-direct file checkpoints differ from the source. The transaction was rolled back.",
+            b"A2K16": "PostgreSQL account usage records differ from the source. The transaction was rolled back.",
             b"55P03": "PostgreSQL import could not obtain its lock. Stop target writers and retry.",
         }
         raise ImportFailure(reasons.get(state, "PostgreSQL did not confirm the import. Check the connection and target schema."))
