@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use crate::server::core::proxies::{resolve_account_proxy, ProxyResolution};
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::logging;
 
 pub mod usage;
@@ -23,6 +25,8 @@ const MAX_NAME_LENGTH: usize = 60;
 const MAX_LABEL_LENGTH: usize = 100;
 
 static DB: OnceLock<Option<Db>> = OnceLock::new();
+#[cfg(feature = "postgres-backend")]
+static POSTGRES: OnceLock<PostgresStore> = OnceLock::new();
 static MUTATIONS: Mutex<()> = Mutex::new(());
 
 fn mutation_lock() -> MutexGuard<'static, ()> {
@@ -33,6 +37,16 @@ pub fn install(db: Option<Db>) {
     let _ = DB.set(db);
 }
 
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: PostgresStore) -> Result<(), String> {
+    POSTGRES.set(store).map_err(|_| "代理存储已经初始化".to_owned())
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(super) fn postgres() -> Option<&'static PostgresStore> {
+    POSTGRES.get()
+}
+
 fn database() -> Result<&'static Db, String> {
     DB.get()
         .and_then(Option::as_ref)
@@ -40,19 +54,63 @@ fn database() -> Result<&'static Db, String> {
 }
 
 fn read_items() -> Vec<Value> {
-    let Some(db) = DB.get().and_then(Option::as_ref) else {
-        return Vec::new();
-    };
-    db.with(|conn| {
+    read_items_for_write().map(|(items, _)| items).unwrap_or_default()
+}
+
+#[cfg(all(test, feature = "postgres-backend"))]
+#[test]
+#[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
+fn postgres_proxy_settings_and_pool_use_committed_values() {
+    use crate::server::core::proxy_settings;
+    use crate::test_support;
+    const URL_ENV: &str = "AGENT2API_TEST_POSTGRES_URL";
+    let url = std::env::var(URL_ENV).expect("start the disposable PostgreSQL fixture");
+    test_support::isolated_with_env(
+        concat!(module_path!(), "::postgres_proxy_settings_and_pool_use_committed_values"),
+        &[(URL_ENV, &url)],
+        || {
+            let store = run_blocking(|| PostgresStore::connect(&url)).expect("connect to fixture");
+            install_postgres(store.clone()).expect("initialize proxy storage");
+            let input = json!({"name": "PG fixture", "protocol": "http", "host": "127.0.0.1", "port": 18081});
+            create(&input).expect("save proxy");
+            let id = raw_items()[0]["id"].as_str().expect("stored proxy id").to_owned();
+
+            let (items, previous) = read_items_for_write().expect("load proxy snapshot");
+            set_enabled(&id, false).expect("disable proxy");
+            assert!(!is_enabled(&raw_items()[0]));
+            assert!(write_items(&items, previous.as_deref()).is_err());
+            assert!(!is_enabled(&raw_items()[0]));
+
+            let next = json!({"testUrl": "https://example.invalid/path"});
+            proxy_settings::save(&next).expect("save proxy settings");
+            let persisted = run_blocking(|| store.reserved_value(proxy_settings::KV_KEY))
+                .expect("read PostgreSQL settings")
+                .expect("persisted settings");
+            assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), next);
+            assert_eq!(proxy_settings::test_url().as_deref(), Some("https://example.invalid/path"));
+        },
+    );
+}
+
+fn read_items_for_write() -> Result<(Vec<Value>, Option<String>), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        let text = run_blocking(|| store.reserved_value(KV_KEY))?;
+        return Ok((decode_items(text.as_deref()), text));
+    }
+    let text = DB.get().and_then(Option::as_ref).and_then(|db| db.with(|conn| {
         conn.query_row("SELECT value FROM kv WHERE key = ?1", [KV_KEY], |row| {
             row.get::<_, String>(0)
         })
         .ok()
-    })
-    .flatten()
-    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    .and_then(|value| value.get("items").and_then(Value::as_array).cloned())
-    .unwrap_or_default()
+    })).flatten();
+    Ok((decode_items(text.as_deref()), text))
+}
+
+fn decode_items(text: Option<&str>) -> Vec<Value> {
+    text.and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|value| value.get("items").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
 }
 
 fn is_manual(item: &Value) -> bool {
@@ -71,12 +129,23 @@ pub(crate) fn raw_items() -> Vec<Value> {
     read_items().into_iter().filter(is_supported).collect()
 }
 
-fn write_items(items: &[Value]) -> Result<(), String> {
+fn write_items(items: &[Value], previous: Option<&str>) -> Result<(), String> {
     let _usage_guard = crate::server::core::usage_query::config::lock();
-    let db = database()?;
     let text = serde_json::to_string(&json!({ "items": items }))
         .map_err(|error| format!("编码代理池失败: {error}"))?;
-    let written = db
+    write_items_sql(&text, previous)?;
+    crate::server::core::panel_events::notify(crate::server::core::panel_events::Change::Proxies);
+    crate::server::core::cloud_sync::auto_sync::notify_change();
+    Ok(())
+}
+
+fn write_items_sql(text: &str, _previous: Option<&str>) -> Result<(), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres() {
+        let written = run_blocking(|| store.compare_reserved_value(KV_KEY, _previous, text))?;
+        return written.then_some(()).ok_or_else(|| "代理池已变更，请刷新后重试".to_owned());
+    }
+    database()?
         .with(|conn| {
             conn.execute(
                 "INSERT INTO kv (key, value) VALUES (?1, ?2)
@@ -86,11 +155,7 @@ fn write_items(items: &[Value]) -> Result<(), String> {
             .map(|_| ())
             .map_err(|error| format!("保存代理池失败: {error}"))
         })
-        .ok_or_else(|| "代理池数据库不可用".to_string())?;
-    written?;
-    crate::server::core::panel_events::notify(crate::server::core::panel_events::Change::Proxies);
-    crate::server::core::cloud_sync::auto_sync::notify_change();
-    Ok(())
+        .ok_or_else(|| "代理池数据库不可用".to_string())?
 }
 
 fn clean_string(value: Option<&Value>, max: usize) -> String {
@@ -339,9 +404,9 @@ pub fn create_batch(input: &Value) -> Result<Value, String> {
 pub fn create(input: &Value) -> Result<(), String> {
     let _guard = mutation_lock();
     let item = normalize_item(input, None)?;
-    let mut items = read_items();
+    let (mut items, previous) = read_items_for_write()?;
     items.insert(0, item.clone());
-    write_items(&items)?;
+    write_items(&items, previous.as_deref())?;
     logging::log("[Proxies]", &format!("✅ 新增代理「{}」", text_of(&item, "name")));
     Ok(())
 }
@@ -352,11 +417,11 @@ pub fn update(input: &Value) -> Result<(), String> {
     if id.is_empty() {
         return Err("缺少代理 id".to_string());
     }
-    let mut items = read_items();
+    let (mut items, previous) = read_items_for_write()?;
     let index = writable_index(&items, &id)?;
     let next = normalize_item(input, Some(&items[index]))?;
     items[index] = next.clone();
-    write_items(&items)?;
+    write_items(&items, previous.as_deref())?;
     logging::log("[Proxies]", &format!("✅ 更新代理「{}」", text_of(&next, "name")));
     Ok(())
 }
@@ -391,7 +456,7 @@ pub struct EnabledChange {
 
 pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
     let _guard = mutation_lock();
-    let mut items = read_items();
+    let (mut items, previous) = read_items_for_write()?;
     let index = supported_index(&items, id)?;
     let name = display_name(&items[index], id);
     let clash = is_clash(&items[index]);
@@ -411,7 +476,7 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
         object.insert("enabled".to_string(), Value::Bool(enabled));
     }
     object.insert("updatedAt".to_string(), Value::from(logging::now_ms()));
-    write_items(&items)?;
+    write_items(&items, previous.as_deref())?;
     logging::log("[Proxies]", &format!("{}代理「{name}」", if enabled { "✅ 启用" } else { "⏸️ 禁用" }));
     Ok(EnabledChange { name, enabled })
 }
@@ -431,10 +496,10 @@ fn removable_index_with(
 pub fn remove(id: &str) -> Result<String, String> {
     let snapshot = crate::server::core::clash::clash_snapshot_with(true);
     let _guard = mutation_lock();
-    let mut items = read_items();
+    let (mut items, previous) = read_items_for_write()?;
     let index = removable_index_with(&items, id, &snapshot)?;
     let removed = items.remove(index);
-    write_items(&items)?;
+    write_items(&items, previous.as_deref())?;
     let name = text_of(&removed, "name");
     logging::log("[Proxies]", &format!("🗑️ 删除代理「{name}」"));
     Ok(name)
@@ -597,11 +662,14 @@ pub fn sync_clash(force: bool) -> ClashSyncReport {
         };
     }
     let _guard = mutation_lock();
-    let mut items = read_items();
+    let (mut items, previous) = match read_items_for_write() {
+        Ok(items) => items,
+        Err(error) => return ClashSyncReport { changes: 0, error: Some(error) },
+    };
     let now = logging::now_ms();
     let changes = reconcile_clash_items(&mut items, &snapshot, now, new_id);
     if changes > 0 {
-        if let Err(error) = write_items(&items) {
+        if let Err(error) = write_items(&items, previous.as_deref()) {
             return ClashSyncReport { changes: 0, error: Some(error) };
         }
         logging::log("[Proxies]", &format!("🔄 已同步 EasyClash 出口（{changes} 项变更）"));
@@ -618,7 +686,7 @@ pub struct TestOutcome {
 
 pub fn record_test(id: &str, result: &TestOutcome) -> Result<(), String> {
     let _guard = mutation_lock();
-    let mut items = read_items();
+    let (mut items, previous) = read_items_for_write()?;
     let index = supported_index(&items, id)?;
     let Some(object) = items[index].as_object_mut() else {
         return Err("代理条目形状异常".to_string());
@@ -630,7 +698,7 @@ pub fn record_test(id: &str, result: &TestOutcome) -> Result<(), String> {
         "at": logging::now_ms(),
         "error": result.error,
     }));
-    write_items(&items)?;
+    write_items(&items, previous.as_deref())?;
     Ok(())
 }
 

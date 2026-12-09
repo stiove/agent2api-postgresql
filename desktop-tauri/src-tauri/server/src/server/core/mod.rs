@@ -66,6 +66,7 @@ pub mod account_order;
 pub mod account_warmup;
 pub mod advertisements;
 pub mod docs;
+pub(crate) mod kv_cache;
 pub mod accounts_list;
 mod account_order_balance;
 pub mod account_store;

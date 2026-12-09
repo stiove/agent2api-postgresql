@@ -234,7 +234,8 @@ fn select_target_account_sync(
 
     // 限制器软跳过的候选先剔除（余额不足 / Token 限额，见 `filter_limiter_blocked`），
     // 三级选择共用
-    let (candidates, balance_blocked_ids) = filter_limiter_blocked(&accounts, keys, pinned);
+    let (candidates, balance_blocked_ids, quota_unavailable) =
+        filter_limiter_blocked(&accounts, keys, pinned);
 
     // 在途计数快照取一次（锁是纳秒级的内存操作，见 connections.rs）：
     // 第一级与第二级共用同一份，两级看到的「谁在忙」是同一时刻的事实。
@@ -377,6 +378,12 @@ fn select_target_account_sync(
         .cloned()
         .collect();
     if enabled.is_empty() {
+        if quota_unavailable {
+            return Err(GatewayError::with_status(503, "账号限流数据库暂不可用")
+                .with_code("account_quota_unavailable")
+                .with_retry_after_seconds(1)
+                .with_route_snapshot(decision.clone()));
+        }
         // 剔除后一个可试的都没有：先分辨是不是限制器拦截造成的 —— 那与「全禁用」
         // 是两件不同的事，用户要做的事也不一样（等余额回升 / 等窗口重置 / 去启用账号）。
         let enabled_total = accounts
@@ -574,7 +581,7 @@ fn plan_parallel_candidates_sync(
             decision: json!({}),
         };
     }
-    let (candidates_pool, balance_blocked_ids) = filter_limiter_blocked(&accounts, keys, None);
+    let (candidates_pool, balance_blocked_ids, _) = filter_limiter_blocked(&accounts, keys, None);
     let counts = request_connection_counts(service, excluded_ids, request_routing.group.is_some());
     let rpm_used = service.rate_limiter().used_snapshot();
     let now = logging::now_ms();
@@ -989,7 +996,7 @@ pub(super) fn pick_next_account(
     let accounts = scoped_accounts(service, providers, keys.request_model(), pinned, Some(request_routing));
     // 换号顺延与第一级选路同一份候选剔除：被限制器拦下的账号不会在 429 之后
     // 被当作「下一个」重新塞进来
-    let (candidates, balance_blocked_ids) = filter_limiter_blocked(&accounts, keys, pinned);
+    let (candidates, balance_blocked_ids, _) = filter_limiter_blocked(&accounts, keys, pinned);
     let counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
     let rpm_used = service.rate_limiter().used_snapshot();
     let now = logging::now_ms();
@@ -1090,23 +1097,34 @@ fn filter_limiter_blocked(
     accounts: &[Value],
     keys: &routing::CooldownKeys<'_>,
     pinned: Option<&str>,
-) -> (Vec<Value>, std::collections::HashSet<String>) {
+) -> (Vec<Value>, std::collections::HashSet<String>, bool) {
     if pinned.is_some() {
-        return (accounts.to_vec(), Default::default());
+        return (accounts.to_vec(), Default::default(), false);
     }
-    let facts = crate::server::core::limiter::sources::facts();
-    let counts = crate::server::core::limiter::counter::facts();
-    let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
+    use crate::server::core::limiter::{counter, evaluate, sources};
+    let facts = sources::facts();
+    let mut free_cache = evaluate::FreeModelCache::default();
     let now = logging::now_ms();
+    let loaded = counter::admission_facts(accounts, now);
+    let counts = loaded.as_ref().ok();
+    let empty_counts = counter::Facts::new();
+    let mut quota_unavailable = false;
     let blocked_ids: std::collections::HashSet<String> = accounts
         .iter()
-        .filter(|account| crate::server::core::limiter::evaluate::blocked_cached(
-            account, &keys.for_account(account), &facts, &counts, now, &mut free_cache,
-        ))
+        .filter(|account| {
+            let model = keys.for_account(account);
+            if counts.is_none() && counter::requires_local_facts(account, now) {
+                quota_unavailable |= account.get("enabled") != Some(&Value::Bool(false));
+                return true;
+            }
+            evaluate::blocked_cached(
+                account, &model, &facts, counts.unwrap_or(&empty_counts), now, &mut free_cache,
+            )
+        })
         .map(crate::server::core::routing_groups::attempt_key)
         .collect();
     if blocked_ids.is_empty() {
-        return (accounts.to_vec(), blocked_ids);
+        return (accounts.to_vec(), blocked_ids, quota_unavailable);
     }
     let candidates = accounts
         .iter()
@@ -1115,7 +1133,7 @@ fn filter_limiter_blocked(
         })
         .cloned()
         .collect();
-    (candidates, blocked_ids)
+    (candidates, blocked_ids, quota_unavailable)
 }
 
 /// 429 限额事件上报到运行日志（对照 Node 的 reportLimitEvent）。

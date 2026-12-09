@@ -22,6 +22,8 @@
 //!
 //! ── 环境变量 ────────────────────────────────────────────────
 //!   AGENT2API_PROXY_HOME        配置/数据目录（旧名 WORKBUDDY_PROXY_HOME 兼容读）
+//!   AGENT2API_DB_BACKEND        sqlite（默认）或 postgresql
+//!   AGENT2API_DATABASE_URL     PostgreSQL 连接串
 //!   AGENT2API_HOST              监听地址，默认 0.0.0.0
 //!   AGENT2API_PROXY_PORT        监听端口（旧名 WORKBUDDY_PROXY_PORT），默认 3065
 //!   AGENT2API_PANEL_PORT        可选：面板分端口 —— 设置后管理面（界面 + /api/*）
@@ -144,6 +146,15 @@ enum GatewayEvent {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--init-postgres-schema")) {
+        return run_init_postgres_schema();
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--restore-postgres-archive")) {
+        return run_restore_postgres_archive();
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--offline-stats-v45")) {
+        return run_offline_stats();
+    }
     if std::env::args_os().nth(1).is_some_and(|arg| {
         arg == agent2api_server::server::core::plugin_host::ANTIGRAVITY_MCP_BRIDGE_ARG
     }) {
@@ -186,6 +197,135 @@ fn main() -> ExitCode {
     };
 
     run_foreground(launch)
+}
+
+#[cfg(not(feature = "postgres-backend"))]
+fn run_init_postgres_schema() -> ExitCode {
+    eprintln!("PostgreSQL schema initialization requires the postgres-backend build.");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "postgres-backend")]
+fn run_init_postgres_schema() -> ExitCode {
+    use agent2api_server::server::db::postgres::PostgresStore;
+
+    let result = (|| {
+        if std::env::args_os().nth(2).is_some() {
+            return Err("Usage: agent2api-server --init-postgres-schema".to_owned());
+        }
+        let url = zeroize::Zeroizing::new(
+            std::env::var("AGENT2API_DATABASE_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("Set AGENT2API_DATABASE_URL to the migration database.")?,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "Could not start the PostgreSQL initialization runtime.".to_owned())?;
+        runtime.block_on(async {
+            PostgresStore::connect(&url).await?;
+            Ok::<(), String>(())
+        })
+    })();
+
+    match result {
+        Ok(()) => {
+            println!("PostgreSQL schema is ready.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "postgres-backend"))]
+fn run_restore_postgres_archive() -> ExitCode {
+    eprintln!("PostgreSQL restore requires the postgres-backend build.");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "postgres-backend")]
+fn run_restore_postgres_archive() -> ExitCode {
+    use std::io::Read;
+    use zeroize::Zeroizing;
+
+    fn run() -> Result<serde_json::Value, String> {
+        let mut args = std::env::args_os().skip(2);
+        let archive = args.next().map(PathBuf::from);
+        let password_path = args.next().map(PathBuf::from);
+        let (Some(archive), Some(password_path), None) = (archive, password_path, args.next()) else {
+            return Err("Usage: agent2api-server --restore-postgres-archive <archive.a2ab> <password-file>".into());
+        };
+        let database_url = Zeroizing::new(
+            std::env::var("AGENT2API_DATABASE_URL")
+                .map_err(|_| "Set AGENT2API_DATABASE_URL to the empty restore database.")?,
+        );
+        if database_url.trim().is_empty() {
+            return Err("Set AGENT2API_DATABASE_URL to the empty restore database.".into());
+        }
+        if std::env::var_os("AGENT2API_PROXY_HOME").is_none_or(|value| value.is_empty()) {
+            return Err("Set AGENT2API_PROXY_HOME to the restored gateway data directory.".into());
+        }
+        let mut password = Zeroizing::new(String::new());
+        let file = std::fs::File::open(password_path)
+            .map_err(|_| "Could not open the archive password file.")?;
+        file.take(1027).read_to_string(&mut password)
+            .map_err(|_| "Could not read the archive password file as UTF-8.")?;
+        let password = if let Some(value) = password.strip_suffix("\r\n") {
+            value
+        } else {
+            password.strip_suffix('\n').unwrap_or(&password)
+        };
+        if password.is_empty() || password.len() > 1024 {
+            return Err("The archive password file has an invalid length.".into());
+        }
+        agent2api_server::server::db::backup::restore_postgres_cold(&database_url, &archive, password)
+    }
+
+    match run() {
+        Ok(result) => {
+            println!("{result}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "postgres-backend"))]
+fn run_offline_stats() -> ExitCode {
+    eprintln!("Offline statistics extraction requires the postgres-backend build.");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "postgres-backend")]
+fn run_offline_stats() -> ExitCode {
+    use std::io::{self, BufWriter, IsTerminal};
+
+    let mut args = std::env::args_os().skip(2);
+    let snapshot = args.next().map(PathBuf::from);
+    let stdout = io::stdout();
+    let result = match (snapshot, args.next()) {
+        (Some(snapshot), None) if !stdout.is_terminal() => {
+            agent2api_server::server::request_stats::write_offline_stats(
+                &snapshot,
+                BufWriter::new(stdout.lock()),
+            )
+        }
+        _ => Err("Use the PostgreSQL offline importer to extract request statistics."),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// 前台形态：信号先于bootstrap监听，启动期间收到停止也继承同一请求。
@@ -314,7 +454,7 @@ fn start_gateway(
     }
     // bootstrap中途失败也按已尝试初始化处理，不遗漏先前已启动的插件/调度。
     running.bootstrap_started = true;
-    let mut state = ServerState::bootstrap(launch.port, launch.host)
+    let mut state = ServerState::bootstrap_headless(launch.port, launch.host)
         .map_err(|reason| format!("网关初始化失败: {reason}"))?;
     if signal.current().is_some() {
         return Err("初始化期间收到停止请求，不再启动HTTP监听".into());
@@ -336,11 +476,7 @@ fn start_gateway(
     }
 
     // 面板访问控制的库句柄与刷新令牌载入（注册 / 双令牌落盘都走它）
-    agent2api_server::server::access::attach_db(state.db().cloned());
-    agent2api_server::server::access::load_refresh_tokens();
-    agent2api_server::server::access::load_access_tokens();
-    // env 预置的管理员同步进库（明文在此前已转哈希，库里只存哈希）
-    agent2api_server::server::access::sync_env_admin_to_store();
+    state.initialize_headless_access()?;
 
     apply_security_gates();
 

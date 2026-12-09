@@ -21,6 +21,9 @@ use crate::server::db::Db;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
+#[cfg(feature = "postgres-backend")]
+mod postgres;
+
 /// 与 JS `Number.MAX_SAFE_INTEGER` 对齐的上界，避免前后端往返精度丢失。
 pub const MAX_USAGE_LIMIT: i64 = 9_007_199_254_740_991;
 
@@ -464,7 +467,14 @@ fn format_local_reset(ms: i64) -> Option<String> {
 
 // ─── 存储句柄与内存缓存 ──────────────────────────────────────
 
-static DB: RwLock<Option<Db>> = RwLock::new(None);
+#[derive(Clone)]
+enum Store {
+    Sqlite(Db),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(crate::server::db::postgres::PostgresStore),
+}
+
+static STORE: RwLock<Option<Store>> = RwLock::new(None);
 
 #[derive(Default)]
 struct CacheState {
@@ -485,18 +495,34 @@ fn lock_cache() -> std::sync::MutexGuard<'static, CacheState> {
     }
 }
 
-fn current_db() -> Option<Db> {
-    match DB.read() {
+fn current_store() -> Option<Store> {
+    match STORE.read() {
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     }
 }
 
+fn current_db() -> Option<Db> {
+    match current_store() {
+        Some(Store::Sqlite(db)) => Some(db),
+        _ => None,
+    }
+}
+
 /// 绑定统一 SQLite 句柄；同时清空旧缓存，便于重启或隔离测试。
 pub fn install(db: Option<Db>) {
-    match DB.write() {
-        Ok(mut slot) => *slot = db,
-        Err(poisoned) => *poisoned.into_inner() = db,
+    install_store(db.map(Store::Sqlite));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: crate::server::db::postgres::PostgresStore) {
+    install_store(Some(Store::Postgres(store)));
+}
+
+fn install_store(store: Option<Store>) {
+    match STORE.write() {
+        Ok(mut slot) => *slot = store,
+        Err(poisoned) => *poisoned.into_inner() = store,
     }
     invalidate();
 }
@@ -588,6 +614,10 @@ pub fn check_and_reserve(
         let mut state = lock_cache();
         return reserve_under_lock(&mut state, key_id, key_name, active_max, None);
     };
+    #[cfg(feature = "postgres-backend")]
+    if let Some(Store::Postgres(store)) = current_store() {
+        return postgres::check_and_reserve(&store, key_id, key_name, limit, active_max);
+    }
 
     let now = logging::now_ms();
     let bounds = PeriodBounds::for_now(now);
@@ -685,12 +715,17 @@ pub fn clear_key(key_id: &str) -> Result<(), String> {
     if key_id.is_empty() {
         return Ok(());
     }
-    if let Some(db) = current_db() {
-        db.with_mut(|conn| {
-            conn.execute("DELETE FROM api_key_usage_events WHERE key_id = ?1", params![key_id])
-        })
-        .ok_or_else(|| "用量数据库不可用".to_string())?
-        .map_err(|error| format!("清零用量失败：{error}"))?;
+    match current_store() {
+        Some(Store::Sqlite(db)) => {
+            db.with_mut(|conn| {
+                conn.execute("DELETE FROM api_key_usage_events WHERE key_id = ?1", params![key_id])
+            })
+            .ok_or_else(|| "用量数据库不可用".to_string())?
+            .map_err(|error| format!("清零用量失败：{error}"))?;
+        }
+        #[cfg(feature = "postgres-backend")]
+        Some(Store::Postgres(store)) => postgres::clear(&store, key_id)?,
+        None => {}
     }
     let mut state = lock_cache();
     state.generation = state.generation.wrapping_add(1);
@@ -699,16 +734,18 @@ pub fn clear_key(key_id: &str) -> Result<(), String> {
 }
 
 /// 批量读取所有 Key 的当前用量快照（供 `GET /api/keys` 单次聚合查询，零 N+1）。
-pub fn snapshots_all() -> (PeriodBounds, HashMap<String, KeyUsageSnapshot>) {
+pub fn snapshots_all() -> Result<(PeriodBounds, HashMap<String, KeyUsageSnapshot>), String> {
     let bounds = PeriodBounds::for_now(logging::now_ms());
-    let Some(db) = current_db() else {
-        return (bounds, HashMap::new());
+    let rows = match current_store() {
+        Some(Store::Sqlite(db)) => db
+            .with(|conn| query_all_conn(conn, bounds))
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        #[cfg(feature = "postgres-backend")]
+        Some(Store::Postgres(store)) => postgres::snapshots(&store, bounds)?,
+        None => HashMap::new(),
     };
-    let rows = db
-        .with(|conn| query_all_conn(conn, bounds))
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    (bounds, rows)
+    Ok((bounds, rows))
 }
 
 fn query_one(key_id: &str, bounds: PeriodBounds) -> KeyUsageSnapshot {
@@ -891,7 +928,7 @@ mod tests {
             persist_without_stats("req-1", "k1", now, 600, 1); // 重复 id 不得双计
             persist_without_stats("req-2", "k1", now, 500, 1);
 
-            let (_, all) = snapshots_all();
+            let (_, all) = snapshots_all().expect("read SQLite key usage snapshots");
             let snap = all.get("k1").expect("应查到 k1 快照");
             assert_eq!(snap.daily.requests, 2);
             assert_eq!(snap.daily.tokens, 1100);

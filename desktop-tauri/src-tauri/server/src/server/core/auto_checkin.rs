@@ -437,7 +437,7 @@ pub(crate) const CONFIG_KEY: &str = "autoCheckin";
 
 /// 配置类错误（对应 Node 版 AutoCheckinConfigError）。
 ///
-/// **注意 statusCode 是 400 而不是 409**：Node 版 `AutoCheckinConfigError`
+/// **参数错误和正在执行时返回 400**：Node 版 `AutoCheckinConfigError`
 /// 构造里写死 `statusCode = 400`，于是 server.mjs 的 `throw new
 /// AutoCheckinConfigError('签到正在执行中，请稍候')`（run 路由）经 errorPayload
 /// 得到的是 **400 + OpenAI 风格 body**，而不是 409。实测（2026-09-17）用非法
@@ -445,6 +445,7 @@ pub(crate) const CONFIG_KEY: &str = "autoCheckin";
 /// `400 {"error":{"message":"时间超出范围（00:00 - 23:59）","type":"invalid_request_error"}}`。
 /// 契约以 Node 版为准，这里保持一致（`CHECKIN_BUSY_STATUS` 单独抽出，
 /// 万一确认要用 409，改一处即可）。
+/// PostgreSQL 配置保存失败时返回 500。
 #[derive(Clone, Debug)]
 pub struct AutoCheckinConfigError {
     pub message: String,
@@ -455,10 +456,17 @@ pub struct AutoCheckinConfigError {
 pub const CHECKIN_BUSY_STATUS: i32 = 400;
 
 impl AutoCheckinConfigError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(super) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             status_code: 400,
+        }
+    }
+
+    pub(super) fn storage() -> Self {
+        Self {
+            message: "定时签到设置保存失败".to_string(),
+            status_code: 500,
         }
     }
 }
@@ -590,20 +598,22 @@ pub fn master_enabled() -> bool {
 /// 合并写回 `autoCheckin`（对应 Node 版 writeState 的 `{...current, ...patch}`）。
 /// 走 config.rs 的 `update_raw_field`，config.json 里的其它字段原样保留。
 /// `pub(crate)`：多条目配置在同一键下写回，合并逻辑只有这一份。
-pub(crate) fn write_state(patch: Value) {
+pub(crate) fn write_state(patch: Value) -> bool {
     update_state(|state| {
         if let Value::Object(patch) = patch {
             state.extend(patch);
         }
-    });
+    })
 }
 
-pub(crate) fn update_state(apply: impl FnOnce(&mut Map<String, Value>)) {
-    config::update_raw_field_with(CONFIG_KEY, |value| {
+/// 返回更新是否已生效。SQLite 保留写入失败时的内存更新，PostgreSQL 要求先提交。
+pub(crate) fn update_state(apply: impl FnOnce(&mut Map<String, Value>)) -> bool {
+    let saved = config::update_raw_field_with(CONFIG_KEY, |value| {
         let mut state = value.as_object().cloned().unwrap_or_default();
         apply(&mut state);
         *value = Value::Object(state);
     });
+    saved || config::allows_legacy_file()
 }
 
 // ─── 服务句柄 ───────────────────────────────────────────────
@@ -702,7 +712,9 @@ impl AutoCheckin {
             // Node: `enabled !== undefined` → `patch.enabled = enabled === true`，
             // 也就是说 null / 字符串 / 0 都会把开关置为 false（不是「忽略」）
             let on = payload.get("enabled") == Some(&Value::Bool(true));
-            write_state(json!({ "enabled": on }));
+            if !write_state(json!({ "enabled": on })) {
+                return Err(AutoCheckinConfigError::storage());
+            }
             logging::log(
                 "[Checkin]",
                 &format!("定时签到总开关已{}", if on { "开启" } else { "关闭" }),
@@ -787,8 +799,7 @@ impl AutoCheckin {
                 Value::from(existing.map(|schedule| schedule.label).unwrap_or_default()),
             );
             // 不带 enabled：条目自己的开关保持原样（这里只改时刻/范围）
-            checkin_schedules::upsert(&Value::Object(entry))
-                .map_err(|error| AutoCheckinConfigError::new(error))?;
+            checkin_schedules::upsert(&Value::Object(entry))?;
         }
         // 保证调度循环运行，并检查已到时的未执行账号；未来安排仍等待各自时刻。
         if master_enabled() {

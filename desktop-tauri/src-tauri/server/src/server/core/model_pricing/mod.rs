@@ -38,6 +38,13 @@ pub fn install(db: Option<Db>) {
     catalog::install(db);
 }
 
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: crate::server::db::postgres::PostgresStore) {
+    let storage = super::kv_cache::CacheStorage::Postgres(store);
+    fx::install_storage(storage.clone());
+    catalog::install_storage(storage);
+}
+
 pub fn settings() -> ModelPricingSettings {
     config::with_raw(|raw| {
         raw.get(KEY_MODEL_PRICING)

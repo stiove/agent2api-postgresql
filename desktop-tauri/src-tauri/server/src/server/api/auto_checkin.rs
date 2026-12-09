@@ -12,7 +12,7 @@
 //!   POST /api/auto-checkin {"time":"99:99"} → 400 时间超出范围（00:00 - 23:59）
 //!   POST /api/auto-checkin {}               → 400 没有需要更新的字段
 //! 所以这里用 `to_gateway_error().into_response()`，状态码取错误自带的值
-//! （AutoCheckinConfigError 固定 400，见 core::auto_checkin 的注释）。
+//! （参数错误返回 400，见 core::auto_checkin 的注释）。
 //!
 //! ── run 的响应形状 ─────────────────────────────────────────
 //! 成功：`{success:true, data:{...summary, state}}` —— summary 的字段

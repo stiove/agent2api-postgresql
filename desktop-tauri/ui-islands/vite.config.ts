@@ -1,7 +1,10 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
 /**
  * React 岛构建配置。
@@ -36,6 +39,7 @@ export default defineConfig({
    */
   define: {
     'process.env.NODE_ENV': JSON.stringify('production'),
+    __AGENT2API_DISPLAY_VERSION__: JSON.stringify(`${version}-pg-stiove0.1`),
   },
   build: {
     outDir: '../ui/islands',

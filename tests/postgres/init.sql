@@ -1,0 +1,12 @@
+CREATE ROLE agent2api_fixture LOGIN PASSWORD 'fixture-app-only';
+ALTER DATABASE agent2api_fixture OWNER TO agent2api_fixture;
+CREATE DATABASE agent2api_account_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_request_ddl_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_recency_ddl_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_cloud_sync_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_backup_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_restore_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_restore_source_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_pricing_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_row_source_fixture OWNER agent2api_fixture;
+CREATE DATABASE agent2api_doubao_state_fixture OWNER agent2api_fixture;

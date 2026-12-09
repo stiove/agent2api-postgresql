@@ -118,6 +118,7 @@ mod plugin_identity;
 mod plugin_ledger;
 mod plugin_public;
 mod plugin_state;
+pub(crate) use plugin_state::CatalogCursor;
 pub mod priority;
 pub mod qoder_accounts;
 pub mod raccoon_accounts;

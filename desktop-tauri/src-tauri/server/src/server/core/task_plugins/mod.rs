@@ -9,6 +9,8 @@ pub mod store_remote;
 pub mod types;
 
 pub use scheduler::spawn_scheduler;
+#[cfg(feature = "postgres-backend")]
+pub(crate) use scheduler::spawn_scheduler_with_recovery;
 pub use store::install;
 
 #[cfg(test)]

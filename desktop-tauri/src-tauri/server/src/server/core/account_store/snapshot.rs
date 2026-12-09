@@ -82,6 +82,21 @@ impl RoutingSnapshot {
 
 impl AccountStore {
     pub(crate) fn routing_snapshot(&self) -> Arc<RoutingSnapshot> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let Some((accounts, _)) = super::read_state::postgres_snapshot(store) else {
+                return empty();
+            };
+            let rows = accounts.into_iter().map(|(row, record)| {
+                let public = Arc::new(self.public_account(&record));
+                let ledger = super::plugin_ledger::ledger_value(&record, "onboarding");
+                (row, CachedRow {
+                    public,
+                    onboarding_settled: ledger.is_object().then(|| Arc::new(ledger)),
+                })
+            }).collect();
+            return Arc::new(RoutingSnapshot::from_rows(&rows));
+        }
         let Some(db) = self.database() else { return empty() };
         let cache = self.snapshot_cache();
         let metadata = crate::server::core::providers::catalog::generation();

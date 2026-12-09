@@ -258,6 +258,10 @@ pub(crate) async fn forward(
     quirks.apply_to(&mut headers);
     // 只有提供商允许的账号覆盖才在配套请求头之后生效。
     apply_user_agent_override(&mut headers, user_agent);
+    let capture = telemetry.capture();
+    if let Some(capture) = &capture {
+        capture.reset_request(&url, provider_id, &headers, &outbound);
+    }
 
     let outbound_model = outbound
         .get("model")
@@ -289,8 +293,11 @@ pub(crate) async fn forward(
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let headers = response.headers().clone();
-        let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
+        let detail = read_upstream_error(response, capture.as_deref()).await;
         return Err(errors::from_detail(status, &detail, &headers));
+    }
+    if let Some(capture) = &capture {
+        capture.attach_response(status, response.headers());
     }
 
     if stream {

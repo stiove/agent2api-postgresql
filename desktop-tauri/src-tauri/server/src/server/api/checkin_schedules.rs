@@ -23,12 +23,11 @@
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::Method;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::response::Response;
 use serde_json::{json, Value};
 
 use crate::server::core::checkin_schedules;
-use crate::server::errors::not_found_response;
+use crate::server::errors::{management_error, not_found_response};
 use crate::server::http::{ok_json, parse_body, MAX_BODY_SIZE};
 use crate::server::logging;
 use crate::server::ServerState;
@@ -86,7 +85,7 @@ async fn save(state: &ServerState, body: &Bytes) -> Response {
     }
     match checkin_schedules::upsert(&payload) {
         Ok(_) => ok_json(state.auto_checkin().state()),
-        Err(message) => bad_request(message),
+        Err(error) => checkin_error(error.status_code, error.message),
     }
 }
 
@@ -95,7 +94,7 @@ async fn save(state: &ServerState, body: &Bytes) -> Response {
 fn remove(_state: &ServerState, id: &str) -> Response {
     match checkin_schedules::remove(id) {
         Ok(()) => ok_json(json!({ "success": true })),
-        Err(message) => bad_request(message),
+        Err(error) => checkin_error(error.status_code, error.message),
     }
 }
 
@@ -128,13 +127,13 @@ async fn run(state: &ServerState, id: &str) -> Response {
 
 /// 管理信封的 400（`{success:false,error}`），并打一行日志（scheduled_tasks 同款）。
 fn bad_request(message: impl Into<String>) -> Response {
+    checkin_error(400, message)
+}
+
+fn checkin_error(status: i32, message: impl Into<String>) -> Response {
     let message = message.into();
     logging::log("[Checkin]", &format!("❌ {message}"));
-    (
-        axum::http::StatusCode::BAD_REQUEST,
-        Json(json!({ "success": false, "error": message })),
-    )
-        .into_response()
+    management_error(status, message)
 }
 
 /// 未命中任何一条：与全局兜底同文案（`Not found: <METHOD> <path>`）。

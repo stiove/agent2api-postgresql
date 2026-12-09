@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use agent2api_provider_protocol as proto;
 use serde_json::Value;
 
-use crate::server::core::account_store::plugin_accounts;
+use crate::server::core::account_store::{plugin_accounts, CatalogCursor};
 use crate::server::core::providers::adapter::ProviderAdapter;
 
 const KEY: &str = "host.catalog.v1";
@@ -13,7 +13,7 @@ static GATE: Mutex<()> = Mutex::new(());
 
 struct Snapshot {
     revision: u64,
-    data_version: i64,
+    cursor: CatalogCursor,
     at: Instant,
     rows: Arc<BTreeMap<i64, (String, Arc<CatalogEntry>)>>,
     accounts: Arc<BTreeMap<String, Arc<CatalogEntry>>>,
@@ -66,23 +66,25 @@ fn snapshot_with_store_at(
     now: Instant,
     force_check: bool,
 ) -> Option<Arc<Snapshot>> {
-    if !force_check {
-        let revision = store.plugin_state_revision();
-        if let Some(cached) = fresh_snapshot(slot, revision, now) {
-            return Some(cached);
+    if !force_check && store.database().is_some() {
+        if let Some(revision) = store.plugin_state_revision(provider) {
+            if let Some(cached) = fresh_snapshot(slot, revision, now) {
+                return Some(cached);
+            }
         }
     }
     crate::server::core::blocking::in_place(|| {
         // 按提供商串行化重建，并在锁内二次检查缓存，避免高并发惊群重复查库与解密。
         let _build = slot.build.lock().unwrap_or_else(|error| error.into_inner());
         if !force_check {
-            let revision = store.plugin_state_revision();
-            if let Some(cached) = fresh_snapshot(slot, revision, now) {
-                return Some(cached);
+            if let Some(revision) = store.plugin_state_revision(provider) {
+                if let Some(cached) = fresh_snapshot(slot, revision, now) {
+                    return Some(cached);
+                }
             }
         }
         let prev = slot.state.read().ok().and_then(|guard| guard.clone());
-        let previous = prev.as_ref().map(|current| (current.revision, current.data_version));
+        let previous = prev.as_ref().map(|current| &current.cursor);
         let changes = store.catalog_state_changes(provider, KEY, previous)?;
         let (rows, accounts, merged) = if !changes.replace && changes.rows.is_empty() {
             match prev.as_ref() {
@@ -111,7 +113,7 @@ fn snapshot_with_store_at(
         };
         let current = Arc::new(Snapshot {
             revision: changes.revision,
-            data_version: changes.data_version,
+            cursor: changes.cursor,
             at: now,
             rows,
             accounts,

@@ -41,6 +41,14 @@ pub(in crate::server::core::account_store) fn write(
     conn: &Connection, key: &[u8; 32], stamp: &RowStamp, expected: &Value, next: &Value, retained: &mut Retained,
 ) -> Result<(), StateError> {
     verify(conn, key, stamp, expected, retained)?;
+    prepare_write(expected, next, retained)?;
+    record::update_raw(conn, key, stamp, &retained.raw.value, &mut retained.output)?;
+    record::load_raw_into(conn, key, stamp, &mut retained.written)?;
+    retained.written.verify(conn, stamp)?;
+    verify_write(next, retained)
+}
+
+fn prepare_write(expected: &Value, next: &Value, retained: &mut Retained) -> Result<(), StateError> {
     validate(next)?;
     let before = expected.get("revision").and_then(Value::as_u64).unwrap_or(0);
     if next["revision"].as_u64() != before.checked_add(1) { return Err(state_error(StateFailure::RevisionExhausted)); }
@@ -49,13 +57,81 @@ pub(in crate::server::core::account_store) fn write(
     let fields = raw.get_mut("pluginState").and_then(Value::as_object_mut).ok_or_else(|| state_error(StateFailure::InvalidContainer))?;
     if fields.len() >= 128 && !fields.contains_key(KEY) { return Err(state_error(StateFailure::InvalidContainer)); }
     if let Some(previous) = fields.insert(KEY.to_string(), next.clone()) { retained.displaced.push(previous); }
-    record::update_raw(conn, key, stamp, &retained.raw.value, &mut retained.output)?;
-    record::load_raw_into(conn, key, stamp, &mut retained.written)?;
-    retained.written.verify(conn, stamp)?;
+    Ok(())
+}
+
+fn verify_write(next: &Value, retained: &Retained) -> Result<(), StateError> {
     if retained.written.value != retained.raw.value || memory(&retained.written.value)? != *next {
         return Err(state_error(StateFailure::StateChanged));
     }
     Ok(())
+}
+
+#[cfg(feature = "postgres-backend")]
+impl super::postgres::Original<'_> {
+    pub(in crate::server::core::account_store) async fn reward_read(
+        &self, retained: &mut Retained, attempt: &super::CommitAttempt,
+    ) -> super::Outcome<Value> {
+        let mut lease = match self.begin(attempt, super::super::postgres::Checkout::Bounded).await {
+            Ok(lease) => lease, Err(error) => return error,
+        };
+        let result = async {
+            self.load(&mut lease, &mut retained.raw).await?;
+            memory(&retained.raw.value)
+        }.await;
+        super::postgres::finish(lease, result, attempt).await
+    }
+
+    pub(in crate::server::core::account_store) async fn reward_begin(
+        &self, expected: &Value, next: &Value, retained: &mut Retained, attempt: &super::CommitAttempt,
+    ) -> super::Outcome<()> {
+        let mut lease = match self.begin(attempt, super::super::postgres::Checkout::Bounded).await {
+            Ok(lease) => lease, Err(error) => return error,
+        };
+        let result = async {
+            self.load(&mut lease, &mut retained.raw).await?;
+            if &memory(&retained.raw.value)? != expected { return Err(state_error(StateFailure::StateChanged)); }
+            self.reward_write_loaded(&mut lease, expected, next, retained).await
+        }.await;
+        super::postgres::finish(lease, result, attempt).await
+    }
+
+    pub(in crate::server::core::account_store) async fn reward_check(
+        &self, expected: &Value, retained: &mut Retained, attempt: &super::CommitAttempt,
+    ) -> Option<super::super::postgres::Lease> {
+        let mut lease = self.begin::<()>(attempt, super::super::postgres::Checkout::Immediate).await.ok()?;
+        let result = async {
+            self.load(&mut lease, &mut retained.raw).await?;
+            if &memory(&retained.raw.value)? != expected { return Err(state_error(StateFailure::StateChanged)); }
+            Ok(())
+        }.await;
+        match result {
+            Ok(()) => Some(lease),
+            Err(_) => {
+                let _closed = lease.rollback().await;
+                None
+            }
+        }
+    }
+
+    pub(in crate::server::core::account_store) async fn reward_final(
+        &self, mut lease: super::super::postgres::Lease, expected: &Value, next: Option<&Value>,
+        loaded: &mut Retained, attempt: &super::CommitAttempt,
+    ) -> bool {
+        let result = match next {
+            Some(next) => self.reward_write_loaded(&mut lease, expected, next, loaded).await,
+            None => Ok(()),
+        };
+        matches!(super::postgres::finish(lease, result, attempt).await, super::Outcome::Committed(()))
+    }
+
+    async fn reward_write_loaded(
+        &self, lease: &mut super::super::postgres::Lease, expected: &Value, next: &Value, retained: &mut Retained,
+    ) -> Result<(), StateError> {
+        prepare_write(expected, next, retained)?;
+        self.write_readback(lease, &retained.raw.value, &mut retained.output, &mut retained.written).await?;
+        verify_write(next, retained)
+    }
 }
 
 fn memory(raw: &Value) -> Result<Value, StateError> {

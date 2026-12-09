@@ -1,7 +1,7 @@
 //! 账号导入 / 导出（对照 src/workbuddy-account-transfer.mjs）。
 //!
 //! 这里是**纯逻辑模块**：不碰磁盘、不持状态，读盘/落盘/号段分配全部由 store 提供
-//! （`AccountStore` 的 load_locked / save_locked / with_lock）。
+//! （`AccountStore` 的 load_locked / merge_imported / with_lock）。
 //!
 //! 导出形态刻意保留 accessToken / refreshToken：换机器后靠它们直接沿用登录态，
 //! 不必再走一遍登录流程。反之 rateLimits 是本机的运行时限额标记、下划线开头的是
@@ -48,9 +48,11 @@ mod normalize;
 pub use export::{export_account_files, ExportSelection, ACCOUNT_FILE_FORMAT};
 pub(crate) use identity::resolve_provider;
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{json, Map, Value};
 
-use crate::server::core::account_store::state::StoredAccount;
+use crate::server::core::account_store::state::{AccountState, StoredAccount};
 use crate::server::core::account_store::store::{AccountStore, AccountStoreError};
 use crate::server::core::account_store::MAX_TOKEN_LENGTH;
 use crate::server::core::providers::kind_id;
@@ -222,7 +224,7 @@ pub fn import_accounts(store: &AccountStore, payload: &Value) -> Result<Value, A
     // 未装则无冲突预登记，确保导入后可直接通过「补全缺失的插件」一键恢复。
     let script_provider_remap = match root.get("scriptPluginIdentities") {
         Some(identities) => {
-            let imported_providers: std::collections::HashSet<String> = items
+            let imported_providers: HashSet<String> = items
                 .iter()
                 .filter_map(|item| item.get("provider").and_then(Value::as_str))
                 .map(str::trim)
@@ -235,17 +237,18 @@ pub fn import_accounts(store: &AccountStore, payload: &Value) -> Result<Value, A
             )
             .map_err(|message| AccountStoreError::new(message, 400))?
         }
-        None => std::collections::HashMap::new(),
+        None => HashMap::new(),
     };
 
-    let (result, catpaw_invalidations) = store.with_lock(|guard| {
-        let mut state = store.load_locked(guard);
+    let (stats, catpaw_invalidations) = store.merge_imported(|state, stored_priorities| {
         let mut stats = ImportStats::default();
-        let mut taken_ids: Vec<String> = state
+        let mut taken_ids: HashSet<String> = state
             .accounts
             .iter()
             .map(|item| item.id().to_string())
             .collect();
+        let mut taken_priorities = stored_priorities.to_vec();
+        taken_priorities.extend(state.accounts.iter().map(StoredAccount::priority));
         // 需要作废会话的 CatPaw 账号（锁内只收集，落盘并释放锁后再调用注册表）
         let mut catpaw_invalidations: Vec<String> = Vec::new();
 
@@ -271,9 +274,10 @@ pub fn import_accounts(store: &AccountStore, payload: &Value) -> Result<Value, A
                 item
             };
             let outcome = import_one_item(
-                &mut state,
+                state,
                 item_ref,
                 &mut taken_ids,
+                &mut taken_priorities,
                 &mut catpaw_invalidations,
             );
             match outcome {
@@ -301,45 +305,7 @@ pub fn import_accounts(store: &AccountStore, payload: &Value) -> Result<Value, A
 
         crate::server::core::account_store::codearts_accounts::migrate_limiters(&mut state.accounts);
         crate::server::core::account_store::raccoon_accounts::clean_dirty_refresh_tokens(&mut state.accounts);
-        store.save_locked(&state, guard)?;
-        let failed = stats.failures.len();
-        // errors 顺序：失败 → 跳过 → 定义警告（跳过项带 skipped 标记、定义警告带
-        // customProvider 标记，前端可区分展示）
-        let mut errors = stats.failures.clone();
-        errors.extend(stats.skipped_items.iter().cloned());
-        errors.extend(definition_warnings.iter().cloned());
-        // 级别按**结果**给，不靠文案推断：`失败 {failed} 条` 是无条件拼接的，
-        // 于是「失败 0 条」这种完全成功的导入也含「失败」二字，会被
-        // infer_level 判成 error —— 面板导航徽标只统计 error，等于每导入一次
-        // 就亮红标。（与 scheduled_tasks.rs 的凭证维护汇总同一处理。）
-        crate::server::logging::log_with_level(
-            "[Accounts]",
-            &format!(
-                "📥 账号导入完成: 共 {} 条，新增 {} 个，更新 {} 个，跳过 {} 条，失败 {failed} 条\
-                 （自定义提供商定义：新增 {} 家、更新 {} 家）",
-                items.len(),
-                stats.added,
-                stats.updated,
-                stats.skipped,
-                providers_added,
-                providers_updated,
-            ),
-            if failed > 0 { "error" } else { "info" },
-        );
-        let result = json!({
-            "total": items.len(),
-            "added": stats.added,
-            "updated": stats.updated,
-            "skipped": stats.skipped,
-            "failed": failed,
-            "errors": errors,
-            "importedIds": stats.imported_ids,
-            "customProviders": {
-                "added": providers_added,
-                "updated": providers_updated,
-            },
-        });
-        Ok::<_, AccountStoreError>((result, catpaw_invalidations))
+        (stats, catpaw_invalidations)
     })?;
 
     // 落盘已完成、账号锁已释放：再作废 CatPaw 会话映射（两把锁不嵌套，
@@ -347,7 +313,41 @@ pub fn import_accounts(store: &AccountStore, payload: &Value) -> Result<Value, A
     for id in catpaw_invalidations {
         store.invalidate_catpaw_sessions(&id, kind_id(ProviderKind::CatPaw));
     }
-    Ok(result)
+
+    let failed = stats.failures.len();
+    // errors 顺序：失败 → 跳过 → 定义警告（跳过项带 skipped 标记、定义警告带
+    // customProvider 标记，前端可区分展示）
+    let mut errors = stats.failures;
+    errors.extend(stats.skipped_items);
+    errors.extend(definition_warnings);
+    // 级别按**结果**给，避免「失败 0 条」被推断为 error。
+    crate::server::logging::log_with_level(
+        "[Accounts]",
+        &format!(
+            "📥 账号导入完成: 共 {} 条，新增 {} 个，更新 {} 个，跳过 {} 条，失败 {failed} 条\
+             （自定义提供商定义：新增 {} 家、更新 {} 家）",
+            items.len(),
+            stats.added,
+            stats.updated,
+            stats.skipped,
+            providers_added,
+            providers_updated,
+        ),
+        if failed > 0 { "error" } else { "info" },
+    );
+    Ok(json!({
+        "total": items.len(),
+        "added": stats.added,
+        "updated": stats.updated,
+        "skipped": stats.skipped,
+        "failed": failed,
+        "errors": errors,
+        "importedIds": stats.imported_ids,
+        "customProviders": {
+            "added": providers_added,
+            "updated": providers_updated,
+        },
+    }))
 }
 
 /// 失败条目回显用的标识：优先 id，其次 uid / userId
@@ -372,9 +372,10 @@ fn error_id_of(item: &Value) -> String {
 ///
 /// 返回 `Ok(Updated/Added/Skipped)` 或 `Err(原因)`（该条失败，批次继续）。
 fn import_one_item(
-    state: &mut crate::server::core::account_store::state::AccountState,
+    state: &mut AccountState,
     item: &Value,
-    taken_ids: &mut Vec<String>,
+    taken_ids: &mut HashSet<String>,
+    taken_priorities: &mut Vec<i64>,
     catpaw_invalidations: &mut Vec<String>,
 ) -> Result<ImportOutcome, String> {
     let Some(object) = item.as_object() else {
@@ -540,8 +541,7 @@ fn import_one_item(
     }
     // 本机 id 空间是**全局**的（四家共用一份列表）：导入原值被别家记录占用时，
     // 分配一个真正唯一的 id（绝不覆盖他人，也不回落成同样可能冲突的派生值）
-    let taken: std::collections::HashSet<String> = taken_ids.iter().cloned().collect();
-    let Some(new_id) = allocate_unique_id(&item_id, &taken) else {
+    let Some(new_id) = allocate_unique_id(&item_id, taken_ids) else {
         return Err("导入账号 ID 冲突，无法分配独立 ID，未覆盖原账号".to_string());
     };
 
@@ -557,8 +557,7 @@ fn import_one_item(
     // 队列（见 `priority.rs` 模块头），号段计算必须把所有账号都传进来 ——
     // 只取同 provider 的优先级会算出与别家冲突的值（转发顺序悄悄串号）。
     // 满号段明确失败（不冲突不覆盖，也不回落默认值）
-    let used: Vec<i64> = state.accounts.iter().map(StoredAccount::priority).collect();
-    let Some(priority) = allocate_priority(&used) else {
+    let Some(priority) = allocate_priority(taken_priorities) else {
         return Err("优先级号段（0-9999）已用满，无法为新账号分配优先级".to_string());
     };
     record.insert("priority".to_string(), Value::from(priority));
@@ -580,6 +579,7 @@ fn import_one_item(
     }
     state.accounts.push(saved);
     // id 记入占用集合：同批后续记录不会分到同一个 id
-    taken_ids.push(new_id.clone());
+    taken_ids.insert(new_id.clone());
+    taken_priorities.push(priority);
     Ok(ImportOutcome::Added(new_id))
 }

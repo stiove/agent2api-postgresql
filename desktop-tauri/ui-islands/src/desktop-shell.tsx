@@ -13,6 +13,8 @@ import { OnboardingWizard } from './onboarding/onboarding-wizard'
 import { OnboardingTour } from './onboarding/onboarding-tour'
 import { useOnboarding } from './onboarding/onboarding-state'
 
+declare const __AGENT2API_DISPLAY_VERSION__: string
+
 type Menu = { key: string; label: string; icon: string }
 type Group = { label: string; items: Menu[] }
 type Status = { text: string; kind?: string; dot?: boolean; optional?: boolean }
@@ -99,9 +101,12 @@ function Frame() {
     return () => window.removeEventListener('wb:navigation-close', close)
   }, [])
   const sidebar = <Sidebar className='sidebar'>
-    <SidebarHeader className='brand'>
-      <div className='brand-logo'><BrandLogo branding={branding} size={32} /></div>
-      <div className='brand-text min-w-0'><h1 className='truncate' title={branding.displayName}>{branding.displayName}</h1></div>
+    <SidebarHeader className='brand brand-with-version'>
+      <div className='brand-row'>
+        <div className='brand-logo'><BrandLogo branding={branding} size={32} /></div>
+        <div className='brand-text min-w-0'><h1 className='truncate' title={branding.displayName}>{branding.displayName}</h1></div>
+      </div>
+      <div className='brand-version'>{__AGENT2API_DISPLAY_VERSION__}</div>
     </SidebarHeader>
     <NavList render={<SidebarContent />} className='nav' id='nav' aria-label={t('主导航')} onClick={event => {
       const item = (event.target as Element).closest<HTMLElement>('.nav-item[data-page]')

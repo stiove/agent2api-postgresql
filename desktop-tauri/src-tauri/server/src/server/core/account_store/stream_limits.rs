@@ -3,14 +3,21 @@
 use std::sync::{Arc, OnceLock};
 use tokio::{sync::Semaphore, time::Instant};
 
-use super::{sql::stream_limits, AccountStore};
+use super::{sql::stream_limits::{self, LimitUpdate, WriteBoundary}, AccountStore};
 use crate::server::config::error_policy::{CooldownScope, ErrorRule};
 use crate::server::core::upstream::cancellation::CancelToken;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::run_blocking;
 
 pub(crate) struct StreamLimitSource {
     store: AccountStore,
-    stamp: stream_limits::Stamp,
-    revision: u64,
+    stamp: StreamStamp,
+}
+
+enum StreamStamp {
+    Sqlite { stamp: stream_limits::Stamp, revision: u64 },
+    #[cfg(feature = "postgres-backend")]
+    Postgres(stream_limits::PostgresStamp),
 }
 
 /// Future被外层超时或消费端丢弃时，只关闭本次本地写入资格，不启动补偿任务。
@@ -38,6 +45,15 @@ impl AccountStore {
             let _permit = permit;
             let guard = store.guard();
             if stopped(deadline, worker_cancel.as_deref(), &abandoned) { return Err(unavailable()); }
+            #[cfg(feature = "postgres-backend")]
+            if let Some(pg) = store.postgres() {
+                let stamp = run_blocking(|| async {
+                    pg.accounts().capture_workbuddy_stream_limit(&account, &model).await
+                })?;
+                if stopped(deadline, worker_cancel.as_deref(), &abandoned) { return Err(unavailable()); }
+                drop(guard);
+                return Ok(StreamLimitSource { store, stamp: StreamStamp::Postgres(stamp) });
+            }
             let db = store.database().ok_or_else(unavailable)?;
             let (stamp, revision) = store.with_conn(&guard, |conn| {
                 if stopped(deadline, worker_cancel.as_deref(), &abandoned) { return Ok(Err(unavailable())); }
@@ -48,7 +64,7 @@ impl AccountStore {
                 }))
             }).map_err(|_| unavailable())??;
             drop(guard);
-            Ok(StreamLimitSource { store, stamp, revision })
+            Ok(StreamLimitSource { store, stamp: StreamStamp::Sqlite { stamp, revision } })
         });
         let cancelled = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } };
         tokio::select! {
@@ -72,12 +88,28 @@ impl StreamLimitSource {
             let _permit = permit;
             let guard = self.store.guard();
             if stopped(deadline, worker_cancel.as_deref(), &abandoned) { return Err(unavailable()); }
-            let db = self.store.database().ok_or_else(unavailable)?;
-            self.store.with_conn_mut(&guard, |conn| Ok(stream_limits::apply(conn, self.stamp, status, code,
-                reset_at, &message, &rule, scope, floor_ms, deadline, worker_cancel.as_deref(), &abandoned, |rowid| {
-                    let changes = db.account_changes(Some(self.revision));
-                    changes.revision >= self.revision && changes.rows.is_some_and(|rows| !rows.contains(&rowid))
-                }))).map_err(|_| unavailable())?
+            let update = LimitUpdate { status, code, reset_at, message: &message, rule: &rule, scope, floor_ms };
+            let boundary = WriteBoundary { deadline, cancel: worker_cancel.as_deref(), abandoned: &abandoned };
+            match self.stamp {
+                StreamStamp::Sqlite { stamp, revision } => {
+                    let db = self.store.database().ok_or_else(unavailable)?;
+                    self.store.with_conn_mut(&guard, |conn| Ok(stream_limits::apply(
+                        conn, stamp, &update, &boundary, |rowid| {
+                            let changes = db.account_changes(Some(revision));
+                            changes.revision >= revision && changes.rows.is_some_and(|rows| !rows.contains(&rowid))
+                        },
+                    ))).map_err(|_| unavailable())?
+                }
+                #[cfg(feature = "postgres-backend")]
+                StreamStamp::Postgres(stamp) => {
+                    let pg = self.store.postgres().ok_or_else(unavailable)?;
+                    let entry = run_blocking(|| async {
+                        pg.accounts().apply_workbuddy_stream_limit(stamp, &update, &boundary).await
+                    })?;
+                    crate::server::core::panel_events::notify(crate::server::core::panel_events::Change::Accounts);
+                    Ok(entry)
+                }
+            }
         });
         let cancelled = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } };
         tokio::select! {

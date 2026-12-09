@@ -100,7 +100,7 @@ struct CheckpointCandidate {
     tail_max_ts: i64,
 }
 
-struct StreamFolder {
+pub(super) struct StreamFolder {
     offset: usize,
     limit: usize,
     grouped: usize,
@@ -114,7 +114,7 @@ struct StreamFolder {
 }
 
 impl StreamFolder {
-    fn new(offset: usize, limit: usize, checkpoint_eligible: bool) -> Self {
+    pub(super) fn new(offset: usize, limit: usize, checkpoint_eligible: bool) -> Self {
         Self {
             offset,
             limit,
@@ -218,7 +218,7 @@ impl StreamFolder {
         self.push_entry(entry);
     }
 
-    fn push_entry(&mut self, entry: LogEntry) {
+    pub(super) fn push_entry(&mut self, entry: LogEntry) {
         let entry_ts = entry.ts;
         self.record_ts(entry_ts);
         let key = group_key(&entry);
@@ -276,6 +276,11 @@ impl StreamFolder {
             }
         }
         self.prune_if_needed(entry_ts, false);
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(super) fn into_page(self) -> (usize, Vec<LogGroup>) {
+        (self.grouped, self.page)
     }
 }
 

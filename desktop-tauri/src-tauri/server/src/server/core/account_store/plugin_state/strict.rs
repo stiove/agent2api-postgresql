@@ -6,10 +6,12 @@ use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
 use super::super::{sql, state::StoredAccount, AccountStore};
+use crate::server::db::Durable;
 
 const MAX_ENTRY_BYTES: usize = 256 * 1024;
 const MAX_STATE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 128;
+const MISSING: &str = "插件状态所属账号不存在，未返回空状态";
 const INVALID: &str = "账号插件状态格式无效，未将损坏记录当作缺失或覆盖";
 const UNAVAILABLE: &str = "账号插件状态读取或保存未确认，未使用空状态继续";
 
@@ -23,12 +25,16 @@ fn target(provider: &str, id: &str, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn record(conn: &Connection, provider: &str, id: &str) -> Result<StoredAccount, String> {
-    let record = sql::load_by_id(conn, id).map_err(|_| UNAVAILABLE)?
-        .ok_or("插件状态所属账号不存在，未返回空状态")?;
+fn require_identity(record: &StoredAccount, provider: &str, id: &str) -> Result<(), String> {
     if record.id() != id || record.get("provider").and_then(Value::as_str) != Some(provider) {
         return Err("插件状态所属账号或提供商已变化".into());
     }
+    Ok(())
+}
+
+fn record(conn: &Connection, provider: &str, id: &str) -> Result<StoredAccount, String> {
+    let record = sql::load_by_id(conn, id).map_err(|_| UNAVAILABLE)?.ok_or(MISSING)?;
+    require_identity(&record, provider, id)?;
     Ok(record)
 }
 
@@ -58,23 +64,57 @@ fn entry(value: &Value) -> Result<(u64, u32), String> {
     Ok((revision, schema))
 }
 
+fn read_state(record: &StoredAccount, key: &str) -> Result<Value, String> {
+    let state = container(record)?;
+    let Some(value) = state.and_then(|state| state.get(key)) else {
+        return Ok(json!({ "present": false, "revision": 0, "schema": 1, "value": null }));
+    };
+    entry(value)?;
+    let mut result = value.clone();
+    result["present"] = json!(true);
+    Ok(result)
+}
+
+fn compare_state(
+    record: &mut StoredAccount,
+    key: &str,
+    expected: u64,
+    schema: u32,
+    value: Value,
+) -> Result<(Value, bool), String> {
+    let current = container(record)?;
+    let revision = current.and_then(|state| state.get(key)).map(entry).transpose()?
+        .map(|(revision, _)| revision).unwrap_or(0);
+    if revision != expected {
+        return Ok((json!({ "updated": false, "revision": revision }), false));
+    }
+    let mut state = current.cloned().unwrap_or_default();
+    if !state.contains_key(key) && state.len() >= MAX_ENTRIES {
+        return Err("账号插件状态条数超过上限".into());
+    }
+    let revision = revision.checked_add(1).ok_or("账号插件状态版本已耗尽")?;
+    state.insert(key.to_string(), json!({ "revision": revision, "schema": schema, "value": value }));
+    if !within_limit(&state, MAX_STATE_BYTES) {
+        return Err("账号插件状态总量超过 2 MiB".into());
+    }
+    record.set("pluginState", Value::Object(state));
+    Ok((json!({ "updated": true, "revision": revision }), true))
+}
+
 impl AccountStore {
     pub(crate) fn plugin_state_strict(&self, provider: &str, id: &str, key: &str) -> Result<Value, String> {
         target(provider, id, key)?;
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let account = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().load(id).await
+            }).map_err(|_| UNAVAILABLE)?.ok_or(MISSING)?;
+            require_identity(&account.record, provider, id)?;
+            return read_state(&account.record, key);
+        }
         self.with_conn(&guard, |conn| {
-            let result: Result<Value, String> = (|| {
-                let record = record(conn, provider, id)?;
-                let state = container(&record)?;
-                let Some(value) = state.and_then(|state| state.get(key)) else {
-                    return Ok(json!({ "present": false, "revision": 0, "schema": 1, "value": null }));
-                };
-                entry(value)?;
-                let mut result = value.clone();
-                result["present"] = json!(true);
-                Ok(result)
-            })();
-            Ok(result)
+            Ok(record(conn, provider, id).and_then(|record| read_state(&record, key)))
         }).map_err(|_| UNAVAILABLE.to_string())?
     }
 
@@ -85,33 +125,43 @@ impl AccountStore {
         if schema == 0 || !within_limit(&value, MAX_ENTRY_BYTES) {
             return Err("插件状态版本或大小无效".into());
         }
-        let db = self.database().ok_or(UNAVAILABLE)?;
         let guard = self.guard();
-        let result = db.plugin_state_transaction(|conn| {
-            let mut record = record(conn, provider, id)?;
-            let current = container(&record)?;
-            let revision = current.and_then(|state| state.get(key)).map(entry).transpose()?
-                .map(|(revision, _)| revision).unwrap_or(0);
-            if revision != expected { return Ok(json!({ "updated": false, "revision": revision })); }
-            let mut state = current.cloned().unwrap_or_default();
-            if !state.contains_key(key) && state.len() >= MAX_ENTRIES {
-                return Err("账号插件状态条数超过上限".to_string());
+        let result = {
+            #[cfg(feature = "postgres-backend")]
+            if let Some(store) = self.postgres() {
+                let result = crate::server::db::postgres::run_blocking(|| async {
+                    store.accounts().edit_strict_plugin_state(id, |record| {
+                        let record = record.ok_or(MISSING)?;
+                        require_identity(record, provider, id)?;
+                        compare_state(record, key, expected, schema, value)
+                    }).await
+                });
+                return confirmed(result);
             }
-            let revision = revision.checked_add(1).ok_or("账号插件状态版本已耗尽")?;
-            state.insert(key.to_string(), json!({ "revision": revision, "schema": schema, "value": value }));
-            if !within_limit(&state, MAX_STATE_BYTES) { return Err("账号插件状态总量超过 2 MiB".into()); }
-            record.set("pluginState", Value::Object(state));
-            sql::update_in_place(conn, &record).map_err(|_| UNAVAILABLE)?;
-            let saved = self::record(conn, provider, id)?;
-            if saved.get("pluginState") != record.get("pluginState") { return Err(UNAVAILABLE.into()); }
-            Ok(json!({ "updated": true, "revision": revision }))
-        });
+            let db = self.database().ok_or(UNAVAILABLE)?;
+            db.plugin_state_transaction(|conn| {
+                let mut record = record(conn, provider, id)?;
+                let (result, updated) = compare_state(&mut record, key, expected, schema, value)?;
+                if updated {
+                    sql::update_in_place(conn, &record).map_err(|_| UNAVAILABLE)?;
+                    let saved = self::record(conn, provider, id)?;
+                    if saved.get("pluginState") != record.get("pluginState") {
+                        return Err(UNAVAILABLE.into());
+                    }
+                }
+                Ok(result)
+            })
+        };
         drop(guard);
-        match result {
-            crate::server::db::Durable::Committed(value) => Ok(value),
-            crate::server::db::Durable::Rejected(error) => Err(error),
-            _ => Err(UNAVAILABLE.into()),
-        }
+        confirmed(result)
+    }
+}
+
+fn confirmed(result: Durable<Value, String>) -> Result<Value, String> {
+    match result {
+        Durable::Committed(value) => Ok(value),
+        Durable::Rejected(error) => Err(error),
+        Durable::Unconfirmed => Err(UNAVAILABLE.into()),
     }
 }
 

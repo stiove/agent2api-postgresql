@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{binding::{Binding, Call, Caller}, declaration, paths, proxy, storage, windows};
-use crate::server::{core::account_store::AccountStore, db::Db};
+use crate::server::core::account_store::AccountStore;
 use crate::server::core::plugin_host::Host;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -64,7 +64,7 @@ pub(super) struct Operation {
     pub id: String,
     pub manager: Caller,
     pub binding: Binding,
-    pub db: Db,
+    pub store: AccountStore,
     pub executable: PathBuf,
     pub targets: Arc<BTreeMap<String, storage::Target>>,
     pub setting: settings::Setting,
@@ -89,7 +89,7 @@ impl Operation {
         if self.cancel.is_cancelled() { return Err("本次启动已取消".into()); }
         if Instant::now() >= self.deadline { return Err("本次启动确认已过期".into()); }
         self.binding.current()?;
-        if settings::read(&self.db, &self.binding.provider, &self.binding.client.id)? != self.setting {
+        if settings::read(&self.store, &self.binding.provider, &self.binding.client.id)? != self.setting {
             return Err("本机客户端设置已变化，请重新确认".into());
         }
         paths::identity(&self.binding.client, &self.executable)
@@ -162,7 +162,7 @@ fn valid(selection: &Selection) -> Result<(), String> {
     valid_parts(&selection.provider, &selection.client, &selection.account)
 }
 
-pub async fn prepare(manager: Caller, store: AccountStore, db: Db, selection: PrepareSelection) -> Result<Value, String> {
+pub async fn prepare(manager: Caller, store: AccountStore, selection: PrepareSelection) -> Result<Value, String> {
     valid_parts(&selection.provider, &selection.client, &selection.account)?;
     let binding = Binding::capture(&store, &selection.provider, &selection.account, &selection.client)?;
     let mode = if binding.client.switch_only {
@@ -190,7 +190,7 @@ pub async fn prepare(manager: Caller, store: AccountStore, db: Db, selection: Pr
     let proxy_supported = mode != LaunchMode::SwitchOnly && binding.client.proxy_launch.is_some();
     let raw_proxy = origin.initial_proxy().clone();
     let requested_use_proxy = if mode == LaunchMode::SwitchOnly { None } else { selection.use_proxy };
-    let setting = settings::read(&db, &binding.provider, &binding.client.id)?;
+    let setting = settings::read(&store, &binding.provider, &binding.client.id)?;
     let launch_args = if binding.client.switch_only || mode == LaunchMode::SwitchOnly {
         Vec::new()
     } else {
@@ -235,7 +235,7 @@ pub async fn prepare(manager: Caller, store: AccountStore, db: Db, selection: Pr
         LaunchMode::RestartOnly => running,
     };
     let id = random_id()?;
-    let operation = Arc::new(Operation { id: id.clone(), manager, binding, db, executable, targets: Arc::new(targets), setting, launch_args,
+    let operation = Arc::new(Operation { id: id.clone(), manager, binding, store, executable, targets: Arc::new(targets), setting, launch_args,
         mode, restart, hot_switch, initial_running: running, proxy: proxy_state, pending_backup: pending, cancel: CancellationToken::new(), deadline: Instant::now() + Duration::from_secs(180),
         state: Mutex::new(State { phase: "awaiting_confirmation", message: String::new(), confirmed: false, worker: false,
             committed: false, started: false, restored: false, client_running: running, backup: None, error: false }), changed: Notify::new(),
@@ -355,11 +355,11 @@ pub fn confirm(manager: Caller, intent: &str, restart_confirmed: bool) -> Result
     Ok(operation.public())
 }
 
-pub async fn settings(manager: Caller, store: AccountStore, db: Db, selection: Selection) -> Result<Value, String> {
+pub async fn settings(manager: Caller, store: AccountStore, selection: Selection) -> Result<Value, String> {
     valid(&selection)?;
     if !manager.is_current() { return Err("本机管理会话不可用".into()); }
     let binding = Binding::capture(&store, &selection.provider, &selection.account, &selection.client)?;
-    let setting = settings::read(&db, &selection.provider, &selection.client)?;
+    let setting = settings::read(&store, &selection.provider, &selection.client)?;
     let client = binding.client.clone();
     let configured = setting.path.clone();
     let detected = crate::server::core::blocking::run(move || paths::detect(&client, &configured)).await.map_err(|_| "客户端位置检查中断")?;
@@ -373,10 +373,10 @@ pub async fn settings(manager: Caller, store: AccountStore, db: Db, selection: S
         "permission": "per_operation_confirmation" }))
 }
 
-pub async fn configure(manager: Caller, store: AccountStore, db: Db, selection: Selection, path: Option<String>, args: Option<String>, revision: &str) -> Result<Value, String> {
+pub async fn configure(manager: Caller, store: AccountStore, selection: Selection, path: Option<String>, args: Option<String>, revision: &str) -> Result<Value, String> {
     valid(&selection)?;
     let binding = Binding::capture(&store, &selection.provider, &selection.account, &selection.client)?;
-    let previous = settings::read(&db, &selection.provider, &selection.client)?;
+    let previous = settings::read(&store, &selection.provider, &selection.client)?;
     if settings::revision(&binding.package, &previous) != revision { return Err("插件或客户端设置已变化，请重新读取".into()); }
     let path_supplied = path.is_some();
     let mut next_path = path.unwrap_or_else(|| previous.path.clone());
@@ -397,8 +397,8 @@ pub async fn configure(manager: Caller, store: AccountStore, db: Db, selection: 
     }
     if !manager.is_current() { return Err("本机管理会话已变化，未保存程序路径".into()); }
     binding.current()?;
-    settings::save(&db, &selection.provider, &selection.client, settings::Setting { path: next_path, args: next_args }, &previous)?;
-    settings(manager, store, db, selection).await
+    settings::save(&store, &selection.provider, &selection.client, settings::Setting { path: next_path, args: next_args }, &previous)?;
+    settings(manager, store, selection).await
 }
 
 pub(super) fn random_id() -> Result<String, String> {

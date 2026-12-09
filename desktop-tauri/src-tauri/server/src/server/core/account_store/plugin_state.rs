@@ -1,19 +1,31 @@
 mod strict;
 
 use serde_json::{json, Value};
-use super::{read_rows, sql, AccountStore};
+use super::{read_rows, sql, state::StoredAccount, AccountStore};
+
+pub(crate) enum CatalogCursor {
+    Sqlite { revision: u64, data_version: i64 },
+    #[cfg(feature = "postgres-backend")]
+    Postgres(crate::server::db::postgres::CatalogVersions),
+}
 
 pub(crate) struct CatalogStateChanges {
     pub revision: u64,
-    pub data_version: i64,
+    pub cursor: CatalogCursor,
     pub replace: bool,
     pub has_key_error: bool,
     pub rows: Vec<(i64, Option<(String, Value)>)>,
 }
 
 impl AccountStore {
-    pub(crate) fn plugin_state_revision(&self) -> u64 {
-        self.database().map(|db| db.account_revision()).unwrap_or(0)
+    pub(crate) fn plugin_state_revision(&self, _provider: &str) -> Option<u64> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().provider_state_revision(_provider).await
+            }).ok();
+        }
+        Some(self.database().map(|db| db.account_revision()).unwrap_or(0))
     }
     pub(crate) fn plugin_state(&self, provider: &str, id: &str, key: &str) -> Result<Value, String> {
         let record = self.read_record(id).ok_or("账号不存在")?;
@@ -29,37 +41,57 @@ impl AccountStore {
             return Err("插件状态名称、版本或大小无效".into());
         }
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if self.postgres().is_some() {
+            let (mut record, revision) = self.load_for_edit(&guard, id).map_err(|error| error.message)?;
+            let result = update_state(&mut record, provider, key, expected, schema, value)?;
+            if result["updated"] == true {
+                self.save_account_edit(&guard, &record, revision).map_err(|error| error.message)?;
+            }
+            return Ok(result);
+        }
         self.with_conn_mut(&guard, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let Some(mut record) = sql::load_by_id(&tx, id)? else { return Ok(Err("账号不存在".to_string())) };
-            if record.provider() != provider { return Ok(Err("账号归属已变化".to_string())); }
-            let mut state = record.get("pluginState").and_then(Value::as_object).cloned().unwrap_or_default();
-            let revision = state.get(key).and_then(|entry| entry["revision"].as_u64()).unwrap_or(0);
-            if revision != expected { return Ok(Ok(json!({ "updated": false, "revision": revision }))); }
-            if !state.contains_key(key) && state.len() >= 128 { return Ok(Err("账号插件状态条数超过上限".into())); }
-            let revision = revision.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
-            state.insert(key.into(), json!({ "revision": revision, "schema": schema, "value": value }));
-            if serde_json::to_vec(&state).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > 2 * 1024 * 1024 {
-                return Ok(Err("账号插件状态总量超过 2 MiB".into()));
+            let result = update_state(&mut record, provider, key, expected, schema, value);
+            if result.as_ref().is_ok_and(|result| result["updated"] == true) {
+                sql::update_in_place(&tx, &record)?;
+                tx.commit()?;
             }
-            record.set("pluginState", Value::Object(state));
-            sql::update_in_place(&tx, &record)?;
-            tx.commit()?;
-            Ok(Ok(json!({ "updated": true, "revision": revision })))
+            Ok(result)
         }).map_err(|error| error.message)?
     }
 
     /// 在库锁内仅复制发生变更的密文行，锁外再解密与提取插件目录；
     /// 外部写入或变更日志溢出时退回当前提供商的全量读取。
     pub(crate) fn catalog_state_changes(
-        &self, provider: &str, key: &str, previous: Option<(u64, i64)>,
+        &self, provider: &str, key: &str, previous: Option<&CatalogCursor>,
     ) -> Option<CatalogStateChanges> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let previous = previous.and_then(|cursor| match cursor {
+                CatalogCursor::Postgres(versions) => Some(versions),
+                CatalogCursor::Sqlite { .. } => None,
+            });
+            let changes = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().catalog_changes(provider, previous).await
+            }).ok()?;
+            let rows = changes.rows.into_iter().map(|(rowid, data)| {
+                (rowid, data.map(|data| read_rows::RawAccount { rowid, data }))
+            });
+            return Some(decode_catalog_state_changes(
+                provider, key, changes.revision, CatalogCursor::Postgres(changes.versions),
+                previous.is_none(), rows,
+            ));
+        }
         let db = self.database()?;
         let (revision, data_version, replace, rows) = db.with(|conn| -> rusqlite::Result<_> {
             let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
-            let since = previous
-                .filter(|(_, version)| *version == data_version)
-                .map(|(revision, _)| revision);
+            let since = match previous {
+                Some(CatalogCursor::Sqlite { revision, data_version: previous })
+                    if *previous == data_version => Some(*revision),
+                _ => None,
+            };
             let changes = db.account_changes(since);
             let (replace, rows) = match changes.rows {
                 Some(ids) => (false, read_rows::changed(conn, &ids)?),
@@ -73,9 +105,24 @@ impl AccountStore {
             };
             Ok((changes.revision, data_version, replace, rows))
         }).and_then(Result::ok)?;
-        let mut failed = 0;
-        let mut has_key_error = false;
-        let rows = rows.into_iter().map(|(rowid, row)| {
+        Some(decode_catalog_state_changes(
+            provider, key, revision, CatalogCursor::Sqlite { revision, data_version },
+            replace, rows,
+        ))
+    }
+}
+
+fn decode_catalog_state_changes(
+    provider: &str,
+    key: &str,
+    revision: u64,
+    cursor: CatalogCursor,
+    replace: bool,
+    rows: impl IntoIterator<Item = (i64, Option<read_rows::RawAccount>)>,
+) -> CatalogStateChanges {
+    let mut failed = 0;
+    let mut has_key_error = false;
+    let rows = rows.into_iter().map(|(rowid, row)| {
             let entry = row.and_then(|row| match read_rows::decode(row) {
                 Ok(record) => Some(record),
                 Err(error) => {
@@ -102,8 +149,7 @@ impl AccountStore {
                 &format!("{failed} 条账号记录解密或解析失败，已跳过；原始数据未修改"),
             );
         }
-        Some(CatalogStateChanges { revision, data_version, replace, has_key_error, rows })
-    }
+    CatalogStateChanges { revision, cursor, replace, has_key_error, rows }
 }
 
 #[cfg(test)]
@@ -144,24 +190,24 @@ mod cpu_cache_tests {
         assert_eq!(initial.rows.len(), 2);
         one["pluginState"]["plugin:intl-chat-tracking"] = json!({"revision": 2});
         put(&db, 1, &one);
-        let changed = store.catalog_state_changes("trae", KEY, Some((initial.revision, initial.data_version))).unwrap();
+        let changed = store.catalog_state_changes("trae", KEY, Some(&initial.cursor)).unwrap();
         assert!(!changed.replace);
         assert!(!changed.has_key_error);
         assert_eq!(changed.rows.len(), 1);
         assert_eq!(changed.rows[0], initial.rows[0]);
-        let unchanged = store.catalog_state_changes("trae", KEY, Some((changed.revision, changed.data_version))).unwrap();
+        let unchanged = store.catalog_state_changes("trae", KEY, Some(&changed.cursor)).unwrap();
         assert!(unchanged.rows.is_empty());
         one["enabled"] = false.into();
         put(&db, 1, &one);
-        let disabled = store.catalog_state_changes("trae", KEY, Some((changed.revision, changed.data_version))).unwrap();
+        let disabled = store.catalog_state_changes("trae", KEY, Some(&changed.cursor)).unwrap();
         assert_eq!(disabled.rows, vec![(1, None)]);
         one["enabled"] = true.into();
         one["pluginSecret"] = Value::Null;
         put(&db, 1, &one);
-        let credentials = store.catalog_state_changes("trae", KEY, Some((disabled.revision, disabled.data_version))).unwrap();
+        let credentials = store.catalog_state_changes("trae", KEY, Some(&disabled.cursor)).unwrap();
         assert_eq!(credentials.rows, vec![(1, None)]);
         db.with(|conn| conn.execute("DELETE FROM accounts WHERE rowid=2", [])).unwrap().unwrap();
-        let deleted = store.catalog_state_changes("trae", KEY, Some((credentials.revision, credentials.data_version))).unwrap();
+        let deleted = store.catalog_state_changes("trae", KEY, Some(&credentials.cursor)).unwrap();
         assert_eq!(deleted.rows, vec![(2, None)]);
     }
 
@@ -174,7 +220,7 @@ mod cpu_cache_tests {
         let initial = store.catalog_state_changes("trae", KEY, None).unwrap();
         let external = rusqlite::Connection::open(directory.path()).unwrap();
         external.execute("DELETE FROM accounts", []).unwrap();
-        let changed = store.catalog_state_changes("trae", KEY, Some((initial.revision, initial.data_version))).unwrap();
+        let changed = store.catalog_state_changes("trae", KEY, Some(&initial.cursor)).unwrap();
         assert!(changed.replace);
         assert!(changed.rows.is_empty());
     }
@@ -191,4 +237,32 @@ mod cpu_cache_tests {
         assert!(batch.has_key_error);
         assert_eq!(batch.rows, vec![(1, None)]);
     }
+}
+
+fn update_state(
+    record: &mut StoredAccount,
+    provider: &str,
+    key: &str,
+    expected: u64,
+    schema: u32,
+    value: Value,
+) -> Result<Value, String> {
+    if record.provider() != provider {
+        return Err("账号归属已变化".into());
+    }
+    let mut state = record.get("pluginState").and_then(Value::as_object).cloned().unwrap_or_default();
+    let revision = state.get(key).and_then(|entry| entry["revision"].as_u64()).unwrap_or(0);
+    if revision != expected {
+        return Ok(json!({ "updated": false, "revision": revision }));
+    }
+    if !state.contains_key(key) && state.len() >= 128 {
+        return Err("账号插件状态条数超过上限".into());
+    }
+    let revision = revision.checked_add(1).ok_or("账号插件状态版本超出上限")?;
+    state.insert(key.into(), json!({ "revision": revision, "schema": schema, "value": value }));
+    if serde_json::to_vec(&state).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > 2 * 1024 * 1024 {
+        return Err("账号插件状态总量超过 2 MiB".into());
+    }
+    record.set("pluginState", Value::Object(state));
+    Ok(json!({ "updated": true, "revision": revision }))
 }

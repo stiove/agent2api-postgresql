@@ -44,6 +44,14 @@ use crate::server::logging;
 pub(crate) mod diagnostics;
 pub mod local_session;
 pub(crate) mod login_source;
+pub(crate) mod storage;
+#[cfg(feature = "postgres-backend")]
+mod postgres;
+
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
+
+use storage::{AccessRecord, PanelAdministrator, RefreshRecord, SqliteSecurityStore};
 
 /// 会话 cookie 名：**一枚装两段**（`agent2api-panel=<access>.<refresh>`）。
 ///
@@ -107,25 +115,47 @@ const ROTATION_GRACE_MS: i64 = 60_000;
 const LOCKOUT_THRESHOLD: u32 = 5;
 const LOCKOUT_DURATION: Duration = Duration::from_secs(300);
 
-const KV_ADMIN_KEY: &str = "panelAdmin";
-const KV_TOKENS_KEY: &str = "panelTokens";
-/// access 会话表（只存 sha256，见 `AccessRecord`）。⚠️ 新增键必须同时登记进
-/// `db::schema::RESERVED_KV_KEYS`，否则用户改一次配置就把它静默删掉。
-const KV_ACCESS_KEY: &str = "panelAccessSessions";
-
 // ── 数据库句柄（启动时注入；kv 读写都走它）────────────────────
 
-static STORE_DB: OnceLock<Option<Db>> = OnceLock::new();
+enum PanelStorage {
+    Sqlite(SqliteSecurityStore),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORE: OnceLock<Option<PanelStorage>> = OnceLock::new();
+
+#[cfg(feature = "postgres-backend")]
+fn postgres_store() -> Option<&'static PostgresStore> {
+    match STORE.get().and_then(Option::as_ref)? {
+        PanelStorage::Postgres(store) => Some(store),
+        PanelStorage::Sqlite(_) => None,
+    }
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn attach_postgres(store: PostgresStore) -> Result<(), String> {
+    if STORE.get().is_some() {
+        return Err("Panel security storage is already initialized".to_owned());
+    }
+    run_blocking(|| async { store.security().administrator().await })?;
+    STORE.set(Some(PanelStorage::Postgres(store)))
+        .map_err(|_| "Panel security storage is already initialized".to_owned())
+}
 
 /// 把库句柄交给本模块（`ServerState::bootstrap` 完成后调用一次）。
 /// `None` = 库不可用：注册与刷新令牌的落盘能力随之降级
 /// （环境变量预置的管理员仍可登录，但会话只存在于内存里）。
 pub fn attach_db(db: Option<Db>) {
-    STORE_DB.set(db).ok();
+    let _ = STORE.set(db.map(|db| PanelStorage::Sqlite(SqliteSecurityStore::new(db))));
 }
 
-fn db() -> Option<&'static Db> {
-    STORE_DB.get().and_then(|slot| slot.as_ref())
+fn store() -> Option<&'static SqliteSecurityStore> {
+    match STORE.get().and_then(Option::as_ref)? {
+        PanelStorage::Sqlite(store) => Some(store),
+        #[cfg(feature = "postgres-backend")]
+        PanelStorage::Postgres(_) => None,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -135,7 +165,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn sha256_hex(value: &str) -> String {
+pub(crate) fn sha256_hex(value: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
@@ -199,33 +229,31 @@ fn env_admin() -> Option<&'static (String, String)> {
 }
 
 /// 库里的注册记录（`kv` 的 `panelAdmin`：{username, hash}）。
-fn store_admin() -> Option<(String, String)> {
-    let db = db()?;
-    db.with(|conn| {
-        conn.query_row(
-            "SELECT value FROM kv WHERE key = ?1",
-            rusqlite::params![KV_ADMIN_KEY],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-    })
-    .flatten()
-    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    .and_then(|object| {
-        let username = object.get("username")?.as_str()?.to_string();
-        let hash = object.get("hash")?.as_str()?.to_string();
-        Some((username, hash))
-    })
+fn store_admin() -> Option<PanelAdministrator> {
+    load_admin().ok().flatten()
+}
+
+fn load_admin() -> Result<Option<PanelAdministrator>, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        return run_blocking(|| async { store.security().administrator().await });
+    }
+    Ok(store().and_then(SqliteSecurityStore::administrator))
 }
 
 /// 面板认证是否启用（注册过或预置过管理员）。
 pub fn panel_auth_enabled() -> bool {
-    env_admin().is_some() || store_admin().is_some()
+    // The middleware must keep requiring authentication if PostgreSQL is unavailable.
+    env_admin().is_some() || load_admin().map_or(true, |value| value.is_some())
 }
 
 /// 管理员是否已经存在（登录页据此显示「注册」还是「登录」）。
 pub fn admin_registered() -> bool {
     panel_auth_enabled()
+}
+
+pub(crate) fn admin_registration_state() -> Result<bool, String> {
+    load_admin().map(|admin| env_admin().is_some() || admin.is_some())
 }
 
 /// 密码 → bcrypt 哈希（成本因子 10，与 env 预置、htpasswd -nBC 的输出互通）。
@@ -242,34 +270,28 @@ pub fn hash_password(password: &str) -> Result<String, String> {
 ///
 /// 返回 Ok(false) = 已有管理员（环境变量或库），拒绝覆盖。
 pub fn setup_admin(username: &str, password_hash: &str) -> Result<bool, String> {
-    if panel_auth_enabled() {
+    if env_admin().is_some() || load_admin()?.is_some() {
         return Ok(false);
     }
-    let Some(db) = db() else {
-        return Err("数据库不可用，无法保存管理员账号".to_string());
-    };
-    let payload = serde_json::json!({ "username": username, "hash": password_hash });
-    // ON CONFLICT DO **NOTHING**（不是 DO UPDATE）：面板注册是**竞争面** ——
-    // 两个请求同时闯过上面的 panel_auth_enabled() 检查时，DO UPDATE 会让
-    // 后写者覆盖先写者（先注册的管理员被凭空换人）。DO NOTHING 让竞态下
-    // 只有一个写入者生效，后到者拿到 changed=0 → Ok(false) → 409。
-    // （env 预置管理员的覆盖式落库走 `sync_env_admin_to_store`，与本函数无关。）
-    let changed = db
-        .with_mut(|conn| {
-            conn.execute(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO NOTHING",
-                rusqlite::params![KV_ADMIN_KEY, payload.to_string()],
-            )
-        })
-        .and_then(|result| result.ok())
-        .ok_or_else(|| "写入管理员账号失败".to_string())?;
-    Ok(changed > 0)
+    save_initial_admin(&PanelAdministrator {
+        username: username.to_owned(),
+        hash: password_hash.to_owned(),
+    })
+}
+
+fn save_initial_admin(admin: &PanelAdministrator) -> Result<bool, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        return run_blocking(|| async { store.security().setup_administrator(admin).await });
+    }
+    store()
+        .ok_or_else(|| "数据库不可用，无法保存管理员账号".to_string())?
+        .setup_administrator(admin)
 }
 
 /// 面板当前登录的管理员用户名（未注册返回 None）。
 pub fn admin_username() -> Option<String> {
-    store_admin().map(|(username, _)| username)
+    store_admin().map(|admin| admin.username)
 }
 
 /// 改密码：校验旧密码 → 写入新哈希 → **撤销除当前会话外的所有会话链**。
@@ -285,26 +307,31 @@ pub fn change_password(
     old_password: &str,
     new_password_hash: &str,
 ) -> Result<bool, String> {
-    let Some((username, _)) = store_admin() else {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        let admin = load_admin()?.ok_or_else(|| "尚未注册管理员账号".to_string())?;
+        if !verify_credentials(&admin.username, old_password, &admin) {
+            return Ok(false);
+        }
+        let tokens = access_candidates(headers);
+        let candidates = tokens.iter().map(String::as_str).collect::<Vec<_>>();
+        return run_blocking(|| async {
+            store.security().replace_password(&admin, new_password_hash, &candidates, now_ms()).await
+        });
+    }
+    let Some(PanelAdministrator { username, .. }) = store_admin() else {
         return Err("尚未注册管理员账号".to_string());
     };
     if !verify_login(&username, old_password) {
         return Ok(false);
     }
-    let Some(db) = db() else {
+    let Some(store) = store() else {
         return Err("数据库不可用，无法保存新密码".to_string());
     };
-    let payload = serde_json::json!({ "username": username, "hash": new_password_hash });
-    db.with_mut(|conn| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![KV_ADMIN_KEY, payload.to_string()],
-        )
-    })
-    .and_then(|result| result.ok())
-    .filter(|changed| *changed > 0)
-    .ok_or_else(|| "写入新密码失败".to_string())?;
+    store.replace_administrator(&PanelAdministrator {
+        username,
+        hash: new_password_hash.to_owned(),
+    })?;
 
     revoke_other_sessions(headers);
     Ok(true)
@@ -362,34 +389,31 @@ fn revoke_other_sessions(headers: &HeaderMap) {
 /// 都不会出现明文密码。没配 env 则什么都不做，走面板注册路径。
 /// 启动时（`attach_db` 之后）调用一次。
 pub fn sync_env_admin_to_store() {
+    let _ = seed_env_admin();
+}
+
+pub(crate) fn seed_env_admin() -> Result<(), String> {
     let Some((user, hash)) = env_admin() else {
-        return;
+        return Ok(());
     };
-    let Some(db) = db() else {
-        return;
-    };
-    let payload = serde_json::json!({ "username": user, "hash": hash });
-    let changed = db
-        .with_mut(|conn| {
-            conn.execute(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO NOTHING",
-                rusqlite::params![KV_ADMIN_KEY, payload.to_string()],
-            )
-        })
-        .and_then(|result| result.ok())
-        .unwrap_or(0);
-    if changed > 0 {
+    let admin = PanelAdministrator { username: user.clone(), hash: hash.clone() };
+    if save_initial_admin(&admin)? {
         logging::log(
             "[Security]",
             "✅ 已用环境变量播种面板管理员（此后以库为准，改密码请用设置页）",
         );
     }
+    Ok(())
 }
 
 /// 校验账号密码。bcrypt 哈希兼容 `htpasswd -nBC` 的输出格式。
-fn verify_credentials(username: &str, password: &str, expected: &(String, String)) -> bool {    let user_ok = constant_time_eq(username.as_bytes(), expected.0.as_bytes());
-    let pass_ok = bcrypt::verify(password, &expected.1).unwrap_or(false);
+pub(crate) fn verify_credentials(
+    username: &str,
+    password: &str,
+    expected: &PanelAdministrator,
+) -> bool {
+    let user_ok = constant_time_eq(username.as_bytes(), expected.username.as_bytes());
+    let pass_ok = bcrypt::verify(password, &expected.hash).unwrap_or(false);
     // 两个都算完再返回，避免「用户名对不对」的时序差异
     user_ok && pass_ok
 }
@@ -398,6 +422,37 @@ fn verify_credentials(username: &str, password: &str, expected: &(String, String
 /// 理由见 `sync_env_admin_to_store`）。
 pub fn verify_login(username: &str, password: &str) -> bool {
     store_admin().is_some_and(|expected| verify_credentials(username, password, &expected))
+}
+
+pub(crate) fn login_session(username: &str, password: &str) -> Result<Option<IssuedSession>, String> {
+    let Some(admin) = load_admin()? else { return Ok(None) };
+    if !verify_credentials(username, password, &admin) {
+        return Ok(None);
+    }
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        return postgres::issue(store, &admin);
+    }
+    Ok(Some(IssuedSession::new_session()))
+}
+
+/// Call after setup succeeds or after the configured OAuth provider authorizes login.
+pub(crate) fn authorized_session() -> Result<IssuedSession, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        let admin = load_admin()?.ok_or_else(|| "尚未注册管理员账号".to_string())?;
+        return postgres::issue(store, &admin)?
+            .ok_or_else(|| "管理员记录已变更，请重新登录".to_string());
+    }
+    Ok(IssuedSession::new_session())
+}
+
+pub(crate) fn postgres_challenge_secret() -> Option<Result<String, String>> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        return Some(run_blocking(|| async { store.security().challenge_secret().await }));
+    }
+    None
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -409,25 +464,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 // ── access token（短效，库里只存 sha256）──────────────────────
 
-/// access token 的一条记录。**库里和内存里都以 sha256(token) 为键** ——
-/// 原先键是裸令牌、表只在内存里，于是「重启」等价于「把所有活会话打成无效」：
-/// 浏览器罐子里那枚 cookie 还在、还在每次开页时被带回来，服务端却不认了
-/// （生产一手读数：`面板会话无效` 里 51 次是同一把早已对不上任何登录的指纹，
-/// 时间点与 12:26 那次容器重启之后逐台吻合）。
-///
-/// 现在照 `panelTokens` 那条已经跑通的做法落库：只存哈希，启动时载回。
-/// 安全性不降级 —— 库里那条哈希本来就够冒充（refresh 同形），而拿不到库的
-/// 攻击者既拿不到旧版的内存表、也拿不到新版这条。
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct AccessRecord {
-    /// sha256(token)
-    hash: String,
-    /// 会话链 id：同一登录签发的 access 共享，撤销按链整条作废
-    session: String,
-    /// 过期时刻（毫秒，墙钟 —— 内存里的 `Instant` 跨不了进程）
-    expires_at: i64,
-}
-
+/// 库里和内存里都以 sha256(token) 为键，启动时恢复尚未过期的会话。
 type AccessTable = HashMap<String, (String, i64)>;
 
 static ACCESS_TOKENS: OnceLock<Mutex<AccessTable>> = OnceLock::new();
@@ -445,50 +482,29 @@ pub fn random_hex(bytes: usize) -> String {
 
 /// 读一个 kv 固定键（altcha 密钥等零散状态用；不存在返回 None）。
 pub fn kv_get(key: &str) -> Option<String> {
-    let db = db()?;
-    db.with(|conn| {
-        conn.query_row(
-            "SELECT value FROM kv WHERE key = ?1",
-            rusqlite::params![key],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-    })
-    .flatten()
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        return run_blocking(|| store.reserved_value(key)).ok().flatten();
+    }
+    store()?.get(key)
 }
 
 /// 写一个 kv 固定键（upsert）。调用方只传「RESERVED_KV_KEYS 里登记过的
 /// 固定名」—— 配置写入按那个集合排除，这里写错键会被一次配置改动删掉。
 pub fn kv_put(key: &str, value: &str) {
-    let Some(db) = db() else { return };
-    let _ = db.with_mut(|conn| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![key, value],
-        )
-    });
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        if let Err(error) = run_blocking(|| store.set_reserved_value(key, value)) {
+            eprintln!("[Storage] {error}");
+        }
+        return;
+    }
+    if let Some(store) = store() {
+        let _ = store.put(key, value);
+    }
 }
 
 // ── refresh token（长效，库里只存 sha256）─────────────────────
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct RefreshRecord {
-    /// sha256(token)
-    hash: String,
-    /// 会话链 id：同一登录的轮换链共享，撤销按链整条作废
-    session: String,
-    /// 过期时刻（毫秒）
-    expires_at: i64,
-    /// 已被轮换（旧令牌不能再换；再次出现 = 泄露，整链作废）
-    rotated: bool,
-    /// 轮换发生时刻（毫秒；0 = 从未轮换）。并发续期的宽限判据要用它
-    /// （见 `rotate_session`）。`#[serde(default)]`：升级前落库的记录没有
-    /// 这个字段，反序列化按「从未轮换」处理 —— 旧记录一旦已轮换就永远在
-    /// 宽限窗之外，重放判据与旧版一致。
-    #[serde(default)]
-    rotated_at: i64,
-}
 
 static REFRESH_TOKENS: OnceLock<Mutex<Vec<RefreshRecord>>> = OnceLock::new();
 
@@ -513,8 +529,7 @@ pub fn clear_access_tokens() {
 
 /// 启动时把库里的 access 会话载入内存（与 `load_refresh_tokens` 同时调用）。
 pub fn load_access_tokens() {
-    let Some(loaded) = kv_get(KV_ACCESS_KEY) else { return };
-    let Ok(records) = serde_json::from_str::<Vec<AccessRecord>>(&loaded) else { return };
+    let Some(records) = store().and_then(SqliteSecurityStore::read_access) else { return };
     let table = access_table_from(records, now_ms());
     match access_tokens().lock() {
         Ok(mut current) => *current = table,
@@ -546,30 +561,15 @@ fn access_records(table: &AccessTable, now: i64) -> Vec<AccessRecord> {
 }
 
 fn persist_access_tokens(table: &mut AccessTable) {
-    let records = access_records(table, now_ms());
-    let payload = serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_string());
-    kv_put(KV_ACCESS_KEY, &payload);
+    if let Some(store) = store() {
+        store.write_access(&access_records(table, now_ms()));
+    }
 }
 
 /// 启动时把库里的刷新令牌载入内存（`bootstrap` 完成后调用一次；
 /// 整库恢复后由 `db::backup::import_from_file` 再调一次完成重装）。
 pub fn load_refresh_tokens() {
-    let Some(loaded) = db().and_then(|db| {
-        db.with(|conn| {
-            conn.query_row(
-                "SELECT value FROM kv WHERE key = ?1",
-                rusqlite::params![KV_TOKENS_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-        })
-        .flatten()
-    }) else {
-        return;
-    };
-    let Ok(records) = serde_json::from_str::<Vec<RefreshRecord>>(&loaded) else {
-        return;
-    };
+    let Some(records) = store().and_then(SqliteSecurityStore::read_refresh) else { return };
     match refresh_tokens().lock() {
         Ok(mut table) => *table = records,
         Err(poisoned) => *poisoned.into_inner() = records,
@@ -580,15 +580,8 @@ fn persist_refresh_tokens(table: &mut Vec<RefreshRecord>) {
     // 过期条目顺手清掉（条目量级：每设备一条活链 + 若干轮换遗留）
     let now = now_ms();
     table.retain(|record| record.expires_at > now);
-    if let Some(db) = db() {
-        let payload = serde_json::to_string(&*table).unwrap_or_else(|_| "[]".to_string());
-        let _ = db.with_mut(|conn| {
-            conn.execute(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![KV_TOKENS_KEY, payload],
-            )
-        });
+    if let Some(store) = store() {
+        store.write_refresh(table);
     }
 }
 
@@ -670,50 +663,55 @@ fn split_session_cookie(value: &str) -> (Option<&str>, Option<&str>) {
 }
 
 impl IssuedSession {
-    fn issue(session: String) -> Self {
+    fn generate() -> Self {
         let access_token = random_hex(32);
         let refresh_token = random_hex(48);
-        let expiry = now_ms() + ACCESS_TTL.as_millis() as i64;
-        match access_tokens().lock() {
-            Ok(mut table) => {
-                table.insert(sha256_hex(&access_token), (session.clone(), expiry));
-                persist_access_tokens(&mut table);
-            }
-            Err(poisoned) => {
-                let mut table = poisoned.into_inner();
-                table.insert(sha256_hex(&access_token), (session.clone(), expiry));
-                persist_access_tokens(&mut table);
-            }
-        }
-        match refresh_tokens().lock() {
-            Ok(mut table) => {
-                table.push(RefreshRecord {
-                    hash: sha256_hex(&refresh_token),
-                    session,
-                    expires_at: now_ms() + REFRESH_TTL.as_millis() as i64,
-                    rotated: false,
-                    rotated_at: 0,
-                });
-                persist_refresh_tokens(&mut table);
-            }
-            Err(poisoned) => {
-                let mut table = poisoned.into_inner();
-                table.push(RefreshRecord {
-                    hash: sha256_hex(&refresh_token),
-                    session,
-                    expires_at: now_ms() + REFRESH_TTL.as_millis() as i64,
-                    rotated: false,
-                    rotated_at: 0,
-                });
-                persist_refresh_tokens(&mut table);
-            }
-        }
         Self {
             session_cookie: issue_cookie(&access_token, &refresh_token),
             access_token,
             refresh_token,
             expires_in: Self::access_ttl_secs(),
         }
+    }
+
+    fn issue(session: String) -> Self {
+        let issued = Self::generate();
+        let expiry = now_ms() + ACCESS_TTL.as_millis() as i64;
+        match access_tokens().lock() {
+            Ok(mut table) => {
+                table.insert(sha256_hex(&issued.access_token), (session.clone(), expiry));
+                persist_access_tokens(&mut table);
+            }
+            Err(poisoned) => {
+                let mut table = poisoned.into_inner();
+                table.insert(sha256_hex(&issued.access_token), (session.clone(), expiry));
+                persist_access_tokens(&mut table);
+            }
+        }
+        match refresh_tokens().lock() {
+            Ok(mut table) => {
+                table.push(RefreshRecord {
+                    hash: sha256_hex(&issued.refresh_token),
+                    session,
+                    expires_at: now_ms() + REFRESH_TTL.as_millis() as i64,
+                    rotated: false,
+                    rotated_at: 0,
+                });
+                persist_refresh_tokens(&mut table);
+            }
+            Err(poisoned) => {
+                let mut table = poisoned.into_inner();
+                table.push(RefreshRecord {
+                    hash: sha256_hex(&issued.refresh_token),
+                    session,
+                    expires_at: now_ms() + REFRESH_TTL.as_millis() as i64,
+                    rotated: false,
+                    rotated_at: 0,
+                });
+                persist_refresh_tokens(&mut table);
+            }
+        }
+        issued
     }
 
     /// 登录：开一条新会话链。
@@ -870,6 +868,12 @@ pub fn session_valid(headers: &HeaderMap) -> bool {
         return true;
     }
     let now = now_ms();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        let candidates = tokens.iter().map(String::as_str).collect::<Vec<_>>();
+        return run_blocking(|| async { store.security().has_live_access(&candidates, now).await })
+            .unwrap_or(false);
+    }
     let mut table = match access_tokens().lock() {
         Ok(table) => table,
         Err(poisoned) => poisoned.into_inner(),
@@ -928,6 +932,18 @@ pub fn access_fingerprints(headers: &HeaderMap) -> Vec<String> {
 /// 单飞去重只合并得了同一页面上下文内的并发，跨标签页的只能在服务端兜
 /// （见 `rotate_session` 宽限分支）。窗外的重放照旧整链作废。
 pub fn rotate_session(headers: &HeaderMap) -> Option<IssuedSession> {
+    rotate_panel_session(headers).ok().flatten()
+}
+
+pub(crate) fn rotate_panel_session(headers: &HeaderMap) -> Result<Option<IssuedSession>, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        return postgres::rotate(store, headers);
+    }
+    Ok(rotate_sqlite_session(headers))
+}
+
+fn rotate_sqlite_session(headers: &HeaderMap) -> Option<IssuedSession> {
     let candidates = refresh_candidates(headers);
     if candidates.is_empty() {
         return None;
@@ -1002,6 +1018,15 @@ pub fn rotate_session(headers: &HeaderMap) -> Option<IssuedSession> {
 /// 判据与 `rotate_session` 的「活候选」一致：候选里只要有一把命中未轮换且未过期的
 /// 记录，就说明轮换走得通，cookie 不能清。
 pub fn has_live_refresh(headers: &HeaderMap) -> bool {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        let tokens = refresh_candidates(headers);
+        let candidates = tokens.iter().map(String::as_str).collect::<Vec<_>>();
+        return !candidates.is_empty()
+            && run_blocking(|| async { store.security().has_live_refresh(&candidates, now_ms()).await })
+                // Keep the cookie so that clients can retry when storage recovers.
+                .unwrap_or(true);
+    }
     let hashes: Vec<String> = refresh_candidates(headers)
         .iter()
         .map(|token| sha256_hex(token))
@@ -1024,6 +1049,15 @@ pub fn has_live_refresh(headers: &HeaderMap) -> bool {
 
 /// 登出：按 refresh 候选找到会话链，整链撤销 + 清掉请求里能定位到的 access。
 pub fn revoke_session(headers: &HeaderMap) {
+    let _ = revoke_panel_session(headers);
+}
+
+pub(crate) fn revoke_panel_session(headers: &HeaderMap) -> Result<(), String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        local_session::revoke_any(&access_candidates(headers));
+        return postgres::revoke(store, headers);
+    }
     let hashes: Vec<String> = refresh_candidates(headers)
         .iter()
         .map(|token| sha256_hex(token))
@@ -1062,6 +1096,7 @@ pub fn revoke_session(headers: &HeaderMap) {
         table.retain(|_, (session_of, _)| session_of != session);
     }
     persist_access_tokens(&mut table);
+    Ok(())
 }
 
 /// 把某条会话链签发过的所有 access token 作废（重放检测用）。

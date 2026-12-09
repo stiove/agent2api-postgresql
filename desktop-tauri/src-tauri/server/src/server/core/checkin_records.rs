@@ -43,10 +43,18 @@ use crate::server::core::beijing;
 use crate::server::core::billing::checkin::{
     activity_report_ok, checkin_completed_today, claim_pending, web_conversation_ok,
 };
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::db::Db;
 use crate::server::logging;
 
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum Storage {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORAGE: OnceLock<Storage> = OnceLock::new();
 
 /// 结果档位（`outcome` 列的字面集合）
 pub const OUTCOME_SUCCESS: &str = "success";
@@ -56,11 +64,29 @@ pub const OUTCOME_CAPTCHA: &str = "captcha";
 pub const OUTCOME_FAILED: &str = "failed";
 
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = STORAGE.set(Storage::Sqlite(db));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(db: PostgresStore) -> Result<(), String> {
+    STORAGE.set(Storage::Postgres(db))
+        .map_err(|_| "签到记录存储已初始化".to_string())
 }
 
 fn database() -> Option<&'static Db> {
-    DB.get().and_then(Option::as_ref)
+    match STORAGE.get()? {
+        Storage::Sqlite(db) => db.as_ref(),
+        #[cfg(feature = "postgres-backend")]
+        Storage::Postgres(_) => None,
+    }
+}
+
+#[cfg(feature = "postgres-backend")]
+fn postgres() -> Option<&'static PostgresStore> {
+    match STORAGE.get()? {
+        Storage::Sqlite(_) => None,
+        Storage::Postgres(db) => Some(db),
+    }
 }
 
 // ─── 记账 ────────────────────────────────────────────────────
@@ -247,17 +273,17 @@ pub fn record_activity(row: &Value, provider: &str, mode: &str) {
 }
 
 /// 一行明细的落库形态（`insert` 的入参；字段与表列一一对应）
-struct Entry<'a> {
-    account_id: String,
-    account_name: String,
-    provider: String,
-    source: &'a str,
-    reason: &'a str,
-    outcome: &'a str,
-    ok: bool,
-    message: Option<String>,
-    error: Option<String>,
-    kept_active: bool,
+pub(crate) struct Entry<'a> {
+    pub(crate) account_id: String,
+    pub(crate) account_name: String,
+    pub(crate) provider: String,
+    pub(crate) source: &'a str,
+    pub(crate) reason: &'a str,
+    pub(crate) outcome: &'a str,
+    pub(crate) ok: bool,
+    pub(crate) message: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) kept_active: bool,
 }
 
 /// 落一行台账（一次事务）。失败打 verbose，不向上报
@@ -268,9 +294,19 @@ struct Entry<'a> {
 /// `clear_where`）。这里原本会顺带按「请求日志保留天数」裁超期行，
 /// 那套保留期已随请求日志一起移除。
 fn insert(entry: Entry<'_>) {
-    let Some(db) = database() else { return };
     let ts = logging::now_ms();
     let date = beijing::today_key();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        let written = run_blocking(|| async {
+            db.checkin_records().append(ts, &date, &entry).await
+        });
+        if written.is_err() {
+            log_write_failure();
+        }
+        return;
+    }
+    let Some(db) = database() else { return };
     let failed = db
         .with_mut(|conn| -> Result<(), rusqlite::Error> {
             conn.execute(
@@ -298,8 +334,12 @@ fn insert(entry: Entry<'_>) {
         .map(|result| result.is_err())
         .unwrap_or(true);
     if failed {
-        logging::verbose("[Checkin]", "签到记录未能落库（库不可用或写入失败）");
+        log_write_failure();
     }
+}
+
+fn log_write_failure() {
+    logging::verbose("[Checkin]", "签到记录未能落库（库不可用或写入失败）");
 }
 
 /// 结果行的字符串字段读取（非字符串给缺省）
@@ -325,51 +365,88 @@ pub struct Query {
     pub end: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Manual,
+    Schedule,
+    Makeup,
+}
+
+pub(crate) struct Filters<'a> {
+    pub(crate) outcome: Option<&'a str>,
+    pub(crate) kind: Option<Kind>,
+    pub(crate) provider: Option<&'a str>,
+    pub(crate) pattern: Option<String>,
+    pub(crate) start: Option<i64>,
+    pub(crate) end: Option<i64>,
+}
+
 impl Query {
-    /// 是否带了**进得了 WHERE** 的筛选条件（DELETE 的护栏判据：一个都没带 = 全清）。
-    ///
-    /// 直接拿 `clause` 的结果来判断，护栏与实际生效的条件不可能漂移：`kind`
-    /// 传三档之外的值（移动端下拉里就有 keepalive / travel / plugin）时 `clause`
-    /// 不认、不进 WHERE，这样的请求走 `clear_where` 就是整表删除。
+    /// 删除护栏与两个数据库后端共用生效筛选。
     pub fn has_filters(&self) -> bool {
-        !self.clause().0.is_empty()
+        !self.filters().is_empty()
+    }
+
+    pub(crate) fn filters(&self) -> Filters<'_> {
+        Filters {
+            outcome: self.outcome.as_deref().filter(|text| !text.is_empty()),
+            kind: match self.kind.as_deref().map(str::trim) {
+                Some("manual") => Some(Kind::Manual),
+                Some("schedule") => Some(Kind::Schedule),
+                Some("makeup") => Some(Kind::Makeup),
+                _ => None,
+            },
+            provider: self.provider.as_deref().filter(|text| !text.is_empty()),
+            // 保留 SQLite 的 LIKE 通配符转义行为。
+            pattern: self.keyword.as_deref().filter(|text| !text.is_empty()).map(|keyword| {
+                format!("%{}%", keyword.replace('%', "\\%").replace('_', "\\_"))
+            }),
+            start: self.start,
+            end: self.end,
+        }
+    }
+}
+
+impl Filters<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.outcome.is_none() && self.kind.is_none() && self.provider.is_none()
+            && self.pattern.is_none() && self.start.is_none() && self.end.is_none()
     }
 
     /// 拼 WHERE 子句与原生类型参数（查询与删除共用同一份过滤链 —— 「筛出什么就删什么」）
     fn clause(&self) -> (String, Vec<SqlValue>) {
         let mut conditions: Vec<String> = Vec::new();
         let mut binds: Vec<SqlValue> = Vec::new();
-        if let Some(outcome) = self.outcome.as_deref().filter(|text| !text.is_empty()) {
+        if let Some(outcome) = self.outcome {
             conditions.push("outcome = ?".to_string());
             binds.push(SqlValue::Text(outcome.to_string()));
         }
-        match self.kind.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        match self.kind {
             // 手动签到：手动批量 / 条目立即执行、单账号签到、国际版活动的手动
             // 领取与保活 —— 三者都是人在面板上点的
-            Some("manual") => conditions.push("source IN ('manual', 'single', 'activity')".to_string()),
+            Some(Kind::Manual) => conditions.push("source IN ('manual', 'single', 'activity')".to_string()),
             // 定时签到：定时条目主轮与窗口重试。补签行在 `makeup` 来源上线
             // 之前也记成 schedule，按 reason 的「补签」前缀排除掉（那条轮次
             // 的 reason 固定是「补签（条目名）」）；上线之后的新行不会命中
             // 这条兜底
-            Some("schedule") => conditions.push(
+            Some(Kind::Schedule) => conditions.push(
                 "source = 'schedule' AND reason NOT LIKE '补签%'".to_string(),
             ),
             // 定时补签：补签轮（`makeup`）与旧的启动补签（`startup`），外加
             // 按旧口径记成 schedule 的历史补签行
-            Some("makeup") => conditions.push(
+            Some(Kind::Makeup) => conditions.push(
                 "(source IN ('makeup', 'startup')
                   OR (source = 'schedule' AND reason LIKE '补签%'))"
                     .to_string(),
             ),
-            _ => {}
+            None => {}
         }
-        if let Some(provider) = self.provider.as_deref().filter(|text| !text.is_empty()) {
+        if let Some(provider) = self.provider {
             conditions.push("provider = ?".to_string());
             binds.push(SqlValue::Text(provider.to_string()));
         }
-        if let Some(keyword) = self.keyword.as_deref().filter(|text| !text.is_empty()) {
+        if let Some(pattern) = &self.pattern {
             // 关键词扫账号名 / 收益文案 / 错误原文 / 触发原因四个可读字段
-            let pattern = format!("%{}%", keyword.replace('%', "\\%").replace('_', "\\_"));
             conditions.push(
                 "(account_name LIKE ? ESCAPE '\\'
                   OR message LIKE ? ESCAPE '\\'
@@ -399,6 +476,11 @@ impl Query {
 
 /// 签到记录总条数（供签到中心统计卡直接展示总数，避免进入页面时整页查询）。
 pub fn count_all() -> i64 {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.checkin_records().count().await })
+            .unwrap_or_default();
+    }
     let Some(db) = database() else {
         return 0;
     };
@@ -407,31 +489,45 @@ pub fn count_all() -> i64 {
         .unwrap_or(0)
 }
 
-/// 查询一页明细（`offset` 真分页，`limit` 缺省 200、上限 1000）。
+pub(crate) struct RawRecord {
+    pub(crate) row_id: i64,
+    pub(crate) ts: i64,
+    pub(crate) date: String,
+    pub(crate) source: String,
+    pub(crate) reason: String,
+    pub(crate) account_id: String,
+    pub(crate) account_name: String,
+    pub(crate) provider_id: String,
+    pub(crate) outcome: String,
+    pub(crate) ok: bool,
+    pub(crate) message: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) kept_active: bool,
+}
+
+/// 查询一页明细（`offset` 真分页，`limit` 上限 1000）。
 /// 响应形状 `{records: [...], total}`：total 是**同条件**的总数（分页器用），
 /// records 按时间倒序（新的在前）。库不可用给空表（界面显示空态，不报错）。
 pub fn query(query: &Query, limit: usize, offset: usize) -> Value {
-    struct RawRecord {
-        row_id: i64,
-        ts: i64,
-        date: String,
-        source: String,
-        reason: String,
-        account_id: String,
-        account_name: String,
-        provider_id: String,
-        outcome: String,
-        ok: bool,
-        message: Option<String>,
-        error: Option<String>,
-        kept_active: bool,
+    let filters = query.filters();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        let result = run_blocking(|| async {
+            db.checkin_records().query(&filters, limit, offset).await
+        });
+        return records_json(result.unwrap_or_default());
     }
+    records_json(query_sqlite(&filters, limit, offset).unwrap_or_default())
+}
 
+fn query_sqlite(
+    filters: &Filters<'_>,
+    limit: usize,
+    offset: usize,
+) -> Option<(Vec<RawRecord>, i64)> {
     let limit = limit.clamp(1, 1000);
-    let Some(db) = database() else {
-        return json!({ "records": [], "total": 0 });
-    };
-    let (where_clause, filter_params) = query.clause();
+    let db = database()?;
+    let (where_clause, filter_params) = filters.clause();
     let sql_rows = format!(
         "SELECT row_id, ts, date, source, reason, account_id, account_name,
                 provider, outcome, ok, message, error, kept_active
@@ -440,7 +536,7 @@ pub fn query(query: &Query, limit: usize, offset: usize) -> Value {
          LIMIT {limit} OFFSET {offset}"
     );
     let sql_count = format!("SELECT COUNT(*) FROM checkin_records{where_clause}");
-    let loaded = db
+    db
         .with(|conn| -> Result<(Vec<RawRecord>, i64), rusqlite::Error> {
             let total: i64 = conn.query_row(
                 &sql_count,
@@ -471,10 +567,10 @@ pub fn query(query: &Query, limit: usize, offset: usize) -> Value {
             let records: Vec<RawRecord> = rows.filter_map(|item| item.ok()).collect();
             Ok((records, total))
         })
-        .and_then(|result| result.ok());
-    let Some((raw_rows, total)) = loaded else {
-        return json!({ "records": [], "total": 0 });
-    };
+        .and_then(|result| result.ok())
+}
+
+fn records_json((raw_rows, total): (Vec<RawRecord>, i64)) -> Value {
     let mut label_cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let records: Vec<Value> = raw_rows
         .into_iter()
@@ -512,8 +608,14 @@ pub fn query(query: &Query, limit: usize, offset: usize) -> Value {
 /// 先过显式 `all=1` 护栏（照抄 logs 的规则，理由见 api::checkin_records）。
 /// 返回删除条数；库不可用给 None（API 层给 500 信封）。
 pub fn clear_where(query: &Query) -> Option<usize> {
+    let filters = query.filters();
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.checkin_records().clear_where(&filters).await })
+            .ok();
+    }
     let db = database()?;
-    let (where_clause, filter_params) = query.clause();
+    let (where_clause, filter_params) = filters.clause();
     let sql = format!("DELETE FROM checkin_records{where_clause}");
     db.with_mut(|conn| {
         conn.execute(&sql, params_from_iter(filter_params.iter()))
@@ -524,6 +626,10 @@ pub fn clear_where(query: &Query) -> Option<usize> {
 
 /// 清空全部（API 层护栏已过）。返回删除条数。
 pub fn clear_all() -> Option<usize> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = postgres() {
+        return run_blocking(|| async { db.checkin_records().clear_all().await }).ok();
+    }
     let db = database()?;
     db.with_mut(|conn| conn.execute("DELETE FROM checkin_records", []).ok()).flatten()
 }
@@ -532,7 +638,7 @@ pub fn clear_all() -> Option<usize> {
 mod tests {
     //! `DELETE /api/checkin-records` 的护栏判据（[`Query::has_filters`]）。
     //!
-    //! 台账句柄是进程级单例（模块顶上的 `DB`），用例驱动不了 handler，所以钉在
+    //! 台账句柄是进程级单例（模块顶上的 `STORAGE`），用例驱动不了 handler，所以钉在
     //! 判据本身上。护栏与真正进 WHERE 的条件必须是同一份：凡是「带着参数却一条
     //! 都筛不掉」的请求，走 `clear_where` 就是整表删除。
 

@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 use crate::server::core::crypto::{self, SecretScope};
 use crate::server::{access, db::Db};
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 
 use super::{files, types::NativeConfig, Profile};
 
@@ -15,6 +17,8 @@ static FILE_STORE_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Copy)]
 pub enum Backend<'a> {
     Db(Option<&'a Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(&'a PostgresStore),
     File { path: &'a Path, namespace: &'a str },
 }
 
@@ -55,6 +59,8 @@ pub fn load_snapshot() -> Result<Value, String> {
 pub fn load_snapshot_with(backend: Backend<'_>) -> Result<Value, String> {
     match backend {
         Backend::Db(_) => load_snapshot(),
+        #[cfg(feature = "postgres-backend")]
+        Backend::Postgres(_) => load_snapshot(),
         Backend::File { path, namespace } => {
             let Some(bytes) = files::read(path)? else {
                 return Ok(serde_json::json!({}));
@@ -153,13 +159,20 @@ fn encode(profile: &Profile) -> Result<Value, String> {
     Ok(value)
 }
 
-pub fn save_client(
-    db: Option<&Db>,
+#[derive(Clone, Copy)]
+pub(crate) enum ProfileStorage<'a> {
+    Sqlite(Option<&'a Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(&'a PostgresStore),
+}
+
+pub(crate) fn save_client(
+    storage: ProfileStorage<'_>,
     client: &str,
     profiles: &[Profile],
     expected: &str,
 ) -> Result<(), String> {
-    save_client_with(db, client, profiles, expected, || Ok(()))
+    save_client_with(storage, client, profiles, expected, || Ok(()))
 }
 
 pub fn save_client_into(
@@ -171,15 +184,17 @@ pub fn save_client_into(
     save_client_into_with(backend, client, profiles, expected, || Ok(()))
 }
 
-pub fn save_client_into_with<T>(
+pub fn save_client_into_with<T: Send>(
     backend: Backend<'_>,
     client: &str,
     profiles: &[Profile],
     expected: &str,
-    apply: impl FnOnce() -> Result<T, String>,
+    apply: impl FnOnce() -> Result<T, String> + Send,
 ) -> Result<T, String> {
     match backend {
-        Backend::Db(db) => save_client_with(db, client, profiles, expected, apply),
+        Backend::Db(db) => save_client_with(ProfileStorage::Sqlite(db), client, profiles, expected, apply),
+        #[cfg(feature = "postgres-backend")]
+        Backend::Postgres(db) => save_client_with(ProfileStorage::Postgres(db), client, profiles, expected, apply),
         Backend::File { path, namespace } => {
             let _guard = FILE_STORE_LOCK
                 .lock()
@@ -211,36 +226,56 @@ pub fn save_client_into_with<T>(
     }
 }
 
-pub fn save_client_with<T>(
-    db: Option<&Db>,
+pub(crate) fn save_client_with<T: Send>(
+    storage: ProfileStorage<'_>,
     client: &str,
     profiles: &[Profile],
     expected: &str,
-    apply: impl FnOnce() -> Result<T, String>,
+    apply: impl FnOnce() -> Result<T, String> + Send,
 ) -> Result<T, String> {
-    let db = db.ok_or("数据库不可用，无法保存方案")?;
+    let result = save_in_storage(storage, client, profiles, expected, apply)?;
+    crate::server::core::cloud_sync::auto_sync::notify_change();
+    Ok(result)
+}
+
+fn save_in_storage<T: Send>(
+    storage: ProfileStorage<'_>,
+    client: &str,
+    profiles: &[Profile],
+    expected: &str,
+    apply: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<T, String> {
     let encoded: Vec<Value> = profiles.iter().map(encode).collect::<Result<_, _>>()?;
-    let result = db.with_mut(|connection| -> Result<T, String> {
-        let transaction = connection.transaction().map_err(|e| format!("开启方案事务失败: {e}"))?;
-        let text: Option<String> = transaction.query_row("SELECT value FROM kv WHERE key = ?1", [KEY], |row| row.get(0))
-            .optional().map_err(|e| format!("读取方案失败: {e}"))?;
+    let update = move |text: Option<&str>| {
         let mut all: Map<String, Value> = match text {
-            Some(text) => serde_json::from_str(&text).map_err(|e| format!("方案存储已损坏，拒绝覆盖: {e}"))?,
+            Some(text) => serde_json::from_str(text).map_err(|e| format!("方案存储已损坏，拒绝覆盖: {e}"))?,
             None => Map::new(),
         };
         if expected.is_empty() || client_revision(all.get(client)) != expected {
             return Err("方案列表已被其他窗口修改，请重新检测后再保存".into());
         }
         all.insert(client.into(), Value::Array(encoded));
-        let text = serde_json::to_string(&all).map_err(|e| format!("生成方案失败: {e}"))?;
+        serde_json::to_string(&all).map_err(|e| format!("生成方案失败: {e}"))
+    };
+    let db = match storage {
+        #[cfg(feature = "postgres-backend")]
+        ProfileStorage::Postgres(db) => return run_blocking(|| async {
+            db.update_reserved_with(KEY, |text| update(Some(text)), apply).await
+        }),
+        ProfileStorage::Sqlite(Some(db)) => db,
+        ProfileStorage::Sqlite(None) => return Err("数据库不可用，无法保存方案".to_string()),
+    };
+    db.with_mut(|connection| -> Result<T, String> {
+        let transaction = connection.transaction().map_err(|e| format!("开启方案事务失败: {e}"))?;
+        let text: Option<String> = transaction.query_row("SELECT value FROM kv WHERE key = ?1", [KEY], |row| row.get(0))
+            .optional().map_err(|e| format!("读取方案失败: {e}"))?;
+        let text = update(text.as_deref())?;
         transaction.execute("INSERT INTO kv(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![KEY, text])
             .map_err(|e| format!("保存方案失败: {e}"))?;
         let result = apply()?;
         transaction.commit().map_err(|e| format!("配置列表保存失败: {e}；如已写入客户端，请重新检测，原文件备份仍保留"))?;
         Ok(result)
-    }).ok_or("数据库锁不可用")??;
-    crate::server::core::cloud_sync::auto_sync::notify_change();
-    Ok(result)
+    }).ok_or("数据库锁不可用")?
 }
 
 pub fn from_request(value: &Value, old: Option<&Profile>) -> Result<Profile, String> {

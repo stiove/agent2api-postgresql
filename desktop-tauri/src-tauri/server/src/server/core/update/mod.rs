@@ -141,10 +141,15 @@ struct Inner {
 #[derive(Clone)]
 pub struct UpdateManager {
     inner: Arc<Mutex<Inner>>,
+    container_update_allowed: bool,
 }
 
 impl UpdateManager {
     pub fn new(directory: PathBuf) -> Self {
+        Self::with_container_update(directory, true)
+    }
+
+    pub(crate) fn with_container_update(directory: PathBuf, container_update_allowed: bool) -> Self {
         let app_index = index::cached();
         let repository = app_index.repo.clone();
         Self {
@@ -159,7 +164,12 @@ impl UpdateManager {
                 pending_restart: false,
                 service_update_active: false,
             })),
+            container_update_allowed,
         }
+    }
+
+    fn container_update_supported(&self) -> bool {
+        self.container_update_allowed && selfupdate::supported()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -330,7 +340,7 @@ impl UpdateManager {
             // selfUpdate 说的是「这个部署能不能原地更新」（平台 + 环境开关），
             // serverAsset 说的是「这一版有没有可下的包」—— 两者分开，面板才能
             // 区分「本部署不支持」与「该版本没提供更新包」这两种不同的提示。
-            "selfUpdate": selfupdate::supported(),
+            "selfUpdate": self.container_update_supported(),
             "serverAsset": server_asset.unwrap_or(Value::Null),
             "serverChecksumUrl": server_checksum.unwrap_or(Value::Null),
             // 「有新版但没有可下载的包」的原因（界面拼在提示里，见 update-panel
@@ -366,7 +376,13 @@ impl UpdateManager {
     /// 下载目录里的文件按**固定文件名**取（`safe_file_name(包名)`），不接受
     /// 调用方传路径 —— 少一个「把任意文件当成更新包解包替换」的入口。
     pub async fn install_downloaded(&self, ui_dir: Option<&Path>) -> Result<Value, UpdateError> {
-        if !selfupdate::supported() {
+        if !self.container_update_allowed {
+            return Err(UpdateError::with_status(
+                400,
+                "PostgreSQL 网关需要使用包含 PostgreSQL 支持的自定义镜像更新",
+            ));
+        }
+        if !self.container_update_supported() {
             return Err(UpdateError::with_status(
                 400,
                 "当前部署不支持容器内更新：需要在容器中运行并设置 AGENT2API_SELF_UPDATE=1",

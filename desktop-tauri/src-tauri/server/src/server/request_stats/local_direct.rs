@@ -7,6 +7,8 @@ use super::aggregate::fold_into_daily;
 use super::clock::{date_key, day_of};
 use super::record::{DailyEntry, NewRequestEntry, RequestEntry, ORIGIN_GATEWAY, ORIGIN_LOCAL_DIRECT};
 use super::{daily, sql, RequestStats};
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::run_blocking;
 
 /// 本机直连请求在数据库中的轻量定位索引：只存会话/步骤与本机路径指针，不存对话正文。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,16 +88,16 @@ const ZERO_TOKEN_DEDUP_WINDOW_MS: i64 = 15_000;
 /// 覆盖超长单轮生成耗时（最长 30 分钟），防止请求开始时刻与客户端日志结束时刻间隔超 3 分钟而漏过去重。
 const MAX_GATEWAY_SPAN_LOOKBACK_MS: i64 = 30 * 60 * 1000;
 
-struct GatewayCandidate {
-    ts: i64,
-    duration_ms: i64,
-    model: String,
-    upstream_model: String,
-    client_model: String,
-    prompt_tokens: i64,
-    completion_tokens: i64,
-    cache_read_tokens: i64,
-    cache_creation_tokens: i64,
+pub(crate) struct GatewayCandidate {
+    pub ts: i64,
+    pub duration_ms: i64,
+    pub model: String,
+    pub upstream_model: String,
+    pub client_model: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
 }
 
 pub(super) fn has_local_direct_requests(conn: &Connection) -> bool {
@@ -186,7 +188,7 @@ fn models_compatible(entry: &RequestEntry, cand: &GatewayCandidate) -> bool {
     local_names.iter().all(String::is_empty) || gw_names.iter().all(String::is_empty)
 }
 
-fn normalize_file_state_path(raw: &str) -> String {
+pub(crate) fn normalize_file_state_path(raw: &str) -> String {
     #[cfg(windows)]
     {
         if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
@@ -203,16 +205,61 @@ fn normalize_file_state_path(raw: &str) -> String {
     }
 }
 
-fn matches_existing_gateway(conn: &Connection, entry: &RequestEntry) -> rusqlite::Result<bool> {
+pub(crate) fn gateway_dedup_bounds(entry: &RequestEntry) -> (i64, i64) {
     let window = if entry.prompt_tokens == 0 && entry.completion_tokens == 0 {
         ZERO_TOKEN_DEDUP_WINDOW_MS
     } else {
         GATEWAY_DEDUP_WINDOW_MS
     };
-    let from_ts = entry
-        .ts
-        .saturating_sub(window.saturating_add(MAX_GATEWAY_SPAN_LOOKBACK_MS));
-    let to_ts = entry.ts.saturating_add(window);
+    (
+        entry.ts.saturating_sub(window + MAX_GATEWAY_SPAN_LOOKBACK_MS),
+        entry.ts.saturating_add(window),
+    )
+}
+
+pub(crate) fn gateway_candidate_matches(entry: &RequestEntry, cand: &GatewayCandidate) -> bool {
+    // Compare the local completion time to the gateway request's full time span.
+    let end = cand.ts.saturating_add(cand.duration_ms.clamp(0, MAX_GATEWAY_SPAN_LOOKBACK_MS));
+    let time_gap = if entry.ts < cand.ts {
+        entry.ts.abs_diff(cand.ts)
+    } else if entry.ts > end {
+        entry.ts.abs_diff(end)
+    } else {
+        0
+    };
+    let window = if entry.prompt_tokens == 0 && entry.completion_tokens == 0 {
+        ZERO_TOKEN_DEDUP_WINDOW_MS
+    } else {
+        GATEWAY_DEDUP_WINDOW_MS
+    };
+    if time_gap > window as u64 || !models_compatible(entry, cand) {
+        return false;
+    }
+    if entry.prompt_tokens == 0 && entry.completion_tokens == 0 {
+        return cand.prompt_tokens == 0 && cand.completion_tokens == 0;
+    }
+    if entry.prompt_tokens == 0 && entry.completion_tokens > 0 {
+        return time_gap <= 30_000
+            && cand.completion_tokens.abs_diff(entry.completion_tokens) <= 4;
+    }
+    if cand.completion_tokens.abs_diff(entry.completion_tokens) > 8 {
+        return false;
+    }
+    let uncached = |prompt: i64, read: i64, creation: i64| {
+        prompt.saturating_sub(read).saturating_sub(creation).max(0)
+    };
+    let local_uncached = uncached(entry.prompt_tokens, entry.cache_read_tokens, entry.cache_creation_tokens);
+    let cand_uncached = uncached(cand.prompt_tokens, cand.cache_read_tokens, cand.cache_creation_tokens);
+    let prompt_matches = cand.prompt_tokens.abs_diff(entry.prompt_tokens) <= 32
+        || cand_uncached.abs_diff(local_uncached) <= 32;
+    let cache_matches = cand.cache_read_tokens.abs_diff(entry.cache_read_tokens) <= 32
+        || cand.cache_read_tokens == 0
+        || entry.cache_read_tokens == 0;
+    prompt_matches && cache_matches
+}
+
+fn matches_existing_gateway(conn: &Connection, entry: &RequestEntry) -> rusqlite::Result<bool> {
+    let (from_ts, to_ts) = gateway_dedup_bounds(entry);
     let mut stmt = conn.prepare_cached(
         "SELECT ts, duration_ms, model, upstream_model, client_model, prompt_tokens, completion_tokens, \
          cache_read_tokens, cache_creation_tokens \
@@ -220,11 +267,10 @@ fn matches_existing_gateway(conn: &Connection, entry: &RequestEntry) -> rusqlite
          WHERE origin = ?1 AND ts >= ?2 AND ts <= ?3 AND status <> 0 AND is_test = 0",
     )?;
     let mut rows = stmt.query(params![ORIGIN_GATEWAY, from_ts, to_ts])?;
-    let local_uncached = (entry.prompt_tokens - entry.cache_read_tokens - entry.cache_creation_tokens).max(0);
     while let Some(row) = rows.next()? {
         let cand = GatewayCandidate {
             ts: row.get(0)?,
-            duration_ms: row.get::<_, i64>(1)?.clamp(0, MAX_GATEWAY_SPAN_LOOKBACK_MS),
+            duration_ms: row.get(1)?,
             model: row.get(2)?,
             upstream_model: row.get(3)?,
             client_model: row.get(4)?,
@@ -233,48 +279,7 @@ fn matches_existing_gateway(conn: &Connection, entry: &RequestEntry) -> rusqlite
             cache_read_tokens: row.get(7)?,
             cache_creation_tokens: row.get(8)?,
         };
-        // 将本机日志时刻与网关请求的 [开始时刻, 结束时刻] 区间求距离，避免超长单轮生成躲过去重。
-        let cand_end = cand.ts.saturating_add(cand.duration_ms);
-        let time_gap = if entry.ts < cand.ts {
-            cand.ts - entry.ts
-        } else if entry.ts > cand_end {
-            entry.ts - cand_end
-        } else {
-            0
-        };
-        if time_gap > window {
-            continue;
-        }
-        if !models_compatible(entry, &cand) {
-            continue;
-        }
-        if entry.prompt_tokens == 0 && entry.completion_tokens == 0 {
-            if cand.prompt_tokens == 0 && cand.completion_tokens == 0 {
-                return Ok(true);
-            }
-            continue;
-        }
-        if entry.prompt_tokens == 0 && entry.completion_tokens > 0 {
-            if time_gap <= 30_000
-                && cand.completion_tokens.abs_diff(entry.completion_tokens) <= 4
-            {
-                return Ok(true);
-            }
-            continue;
-        }
-        if cand.completion_tokens.abs_diff(entry.completion_tokens) > 8 {
-            continue;
-        }
-        let cand_uncached = (cand.prompt_tokens - cand.cache_read_tokens - cand.cache_creation_tokens).max(0);
-        let prompt_matches = cand.prompt_tokens.abs_diff(entry.prompt_tokens) <= 32
-            || cand_uncached.abs_diff(local_uncached) <= 32;
-        if !prompt_matches {
-            continue;
-        }
-        let cache_matches = cand.cache_read_tokens.abs_diff(entry.cache_read_tokens) <= 32
-            || cand.cache_read_tokens == 0
-            || entry.cache_read_tokens == 0;
-        if cache_matches {
+        if gateway_candidate_matches(entry, &cand) {
             return Ok(true);
         }
     }
@@ -285,6 +290,17 @@ impl RequestStats {
     /// 读取指定 Agent 的文件扫描水位表（Windows 下自动剥离历史 `\\?\` 扩展前缀并合并取最新水位）。
     pub fn local_direct_file_states(&self, agent_id: &str) -> HashMap<String, LocalDirectFileState> {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            let files = run_blocking(|| async { postgres.request_stats().local_direct_file_states(agent_id).await })
+                .inspect_err(|error| eprintln!("[Stats] 读取直连扫描位点失败: {error}"))
+                .unwrap_or_default();
+            let mut out = HashMap::new();
+            for file in files {
+                merge_file_state(&mut out, file);
+            }
+            return out;
+        }
         self.with_conn(&guard, |conn| {
             let mut stmt = conn.prepare(
                 "SELECT file_path, agent_id, mtime_ms, size_bytes, last_step_idx, updated_at \
@@ -293,33 +309,15 @@ impl RequestStats {
             let mut rows = stmt.query(params![agent_id])?;
             let mut out: HashMap<String, LocalDirectFileState> = HashMap::new();
             while let Some(row) = rows.next()? {
-                let raw_path: String = row.get(0)?;
-                let norm_path = normalize_file_state_path(&raw_path);
                 let state = LocalDirectFileState {
-                    file_path: norm_path.clone(),
+                    file_path: row.get(0)?,
                     agent_id: row.get(1)?,
                     mtime_ms: row.get(2)?,
                     size_bytes: row.get(3)?,
                     last_step_idx: row.get(4)?,
                     updated_at: row.get(5)?,
                 };
-                match out.get_mut(&norm_path) {
-                    Some(prev) => {
-                        if state.updated_at > prev.updated_at
-                            || (state.updated_at == prev.updated_at
-                                && state.last_step_idx > prev.last_step_idx)
-                        {
-                            let max_step = prev.last_step_idx.max(state.last_step_idx);
-                            *prev = state;
-                            prev.last_step_idx = max_step;
-                        } else {
-                            prev.last_step_idx = prev.last_step_idx.max(state.last_step_idx);
-                        }
-                    }
-                    None => {
-                        out.insert(norm_path, state);
-                    }
-                }
+                merge_file_state(&mut out, state);
             }
             Ok(out)
         })
@@ -329,6 +327,15 @@ impl RequestStats {
     /// 重置扫描水位（「重扫全部历史」时调用；不会删除已经存在的请求，通过 source_key 自动去重）。
     pub fn clear_local_direct_file_states(&self, agent_id: Option<&str>) {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            if let Err(error) = run_blocking(|| async {
+                postgres.request_stats().clear_local_direct_file_states(agent_id).await
+            }) {
+                eprintln!("[Stats] 重置直连扫描位点失败: {error}");
+            }
+            return;
+        }
         let _ = self.with_conn_mut(&guard, |conn| {
             match agent_id.map(str::trim).filter(|id| !id.is_empty()) {
                 Some(id) => conn.execute("DELETE FROM local_direct_files WHERE agent_id = ?1", params![id])?,
@@ -349,6 +356,12 @@ impl RequestStats {
         device_id: &str,
     ) -> HashMap<String, LocalDirectAgentStats> {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            return run_blocking(|| async { postgres.request_stats().local_direct_agent_stats(device_id).await })
+                .inspect_err(|error| eprintln!("[Stats] 读取直连采集统计失败: {error}"))
+                .unwrap_or_default();
+        }
         let target_device = device_id.trim().to_string();
         self.with_conn(&guard, |conn| {
             let mut stmt = conn.prepare(
@@ -383,6 +396,13 @@ impl RequestStats {
         id: Option<&str>,
     ) -> Option<LocalDirectRef> {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            return run_blocking(|| async { postgres.request_stats().local_direct_ref(row_id, id).await })
+                .inspect_err(|error| eprintln!("[Stats] 读取直连会话引用失败: {error}"))
+                .ok()
+                .flatten();
+        }
         self.with_conn(&guard, |conn| {
             if let Some(rid) = row_id.filter(|v| *v > 0) {
                 let req_id: Option<String> = conn
@@ -403,6 +423,12 @@ impl RequestStats {
     /// 查询缺少思考等级的指定采集插件历史本机直连请求，供后台原地补全使用。
     pub fn list_missing_reasoning(&self, agent_id: &str) -> Vec<LocalDirectReasoningCandidate> {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            return run_blocking(|| async { postgres.request_stats().local_direct_missing_reasoning(agent_id).await })
+                .inspect_err(|error| eprintln!("[Stats] 查询待补全直连思考等级失败: {error}"))
+                .unwrap_or_default();
+        }
         self.with_conn(&guard, |conn| {
             let mut stmt = conn.prepare(
                 "SELECT r.row_id, l.db_path, l.transcript_path, l.step_index, l.response_id, r.model \
@@ -453,6 +479,15 @@ impl RequestStats {
         let mut total_updated = 0usize;
         for chunk in sorted.chunks(BATCH_SIZE) {
             let guard = self.guard();
+            #[cfg(feature = "postgres-backend")]
+            if let Some(postgres) = &self.postgres {
+                total_updated += run_blocking(|| async {
+                    postgres.request_stats().update_local_direct_reasoning(chunk).await
+                })
+                .inspect_err(|error| eprintln!("[Stats] 补全直连思考等级失败: {error}"))
+                .unwrap_or(0);
+                continue;
+            }
             let batch_changed = self
                 .with_conn_mut(&guard, |conn| {
                     let tx = conn.transaction()?;
@@ -519,6 +554,18 @@ impl RequestStats {
             let write_files = chunk_idx == last_chunk_idx && !file_updates.is_empty();
             let step = {
                 let guard = self.guard();
+                #[cfg(feature = "postgres-backend")]
+                let postgres_step = self.postgres.as_ref().map(|postgres| {
+                    let files = if write_files { file_updates } else { &[] };
+                    run_blocking(|| async {
+                        postgres.request_stats().ingest_local_direct_chunk(chunk, files, &mut seen_keys).await
+                    })
+                });
+                #[cfg(not(feature = "postgres-backend"))]
+                let postgres_step: Option<Result<_, String>> = None;
+                if let Some(result) = postgres_step {
+                    result.inspect_err(|error| eprintln!("[Stats] 写入直连请求失败: {error}")).ok()
+                } else {
                 self.with_conn_mut(&guard, |conn| {
                     let tx = conn.transaction()?;
                     let mut report = LocalDirectIngestReport::default();
@@ -641,6 +688,7 @@ impl RequestStats {
                     tx.commit()?;
                     Ok((report, updated_existing, inserted_entries))
                 })
+                }
             };
 
             let (rep, upd, inserted_entries) = step?;
@@ -659,6 +707,22 @@ impl RequestStats {
             crate::server::core::panel_events::notify_requests();
         }
         Some(total_report)
+    }
+}
+
+fn merge_file_state(out: &mut HashMap<String, LocalDirectFileState>, mut state: LocalDirectFileState) {
+    state.file_path = normalize_file_state_path(&state.file_path);
+    match out.get_mut(&state.file_path) {
+        Some(prev) => {
+            let max_step = prev.last_step_idx.max(state.last_step_idx);
+            if (state.updated_at, state.last_step_idx) > (prev.updated_at, prev.last_step_idx) {
+                *prev = state;
+            }
+            prev.last_step_idx = max_step;
+        }
+        None => {
+            out.insert(state.file_path.clone(), state);
+        }
     }
 }
 

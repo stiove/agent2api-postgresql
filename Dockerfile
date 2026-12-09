@@ -33,6 +33,7 @@ ARG HTTPS_PROXY=""
 # 装进 amd64 二进制（v2.7.1 及之前线上镜像的 bug 根因）。
 ARG TARGETARCH
 ARG BUILDARCH
+ARG AGENT2API_POSTGRES=0
 # 保留现有 amd64 → arm64 主链；arm64 构建机可原生出 arm64，不伪装成 amd64。
 RUN case "$BUILDARCH/$TARGETARCH" in \
         amd64/amd64|amd64/arm64|arm64/arm64) ;; \
@@ -57,11 +58,16 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 #（COPY --from 无法条件分支，所以在这里收拢路径）
 RUN { echo '#!/bin/sh -e'; \
       echo 'cd /build/src-tauri'; \
+      echo 'case "$AGENT2API_POSTGRES" in'; \
+      echo '  0) set -- ;;'; \
+      echo '  1) set -- --features postgres-backend ;;'; \
+      echo '  *) echo "AGENT2API_POSTGRES must be 0 or 1" >&2; exit 1 ;;'; \
+      echo 'esac'; \
       echo 'if [ "$TARGETARCH" = "arm64" ]; then'; \
-      echo '  cargo build --locked --release -p agent2api-server --target aarch64-unknown-linux-gnu --target-dir /build/target'; \
+      echo '  cargo build --locked --release -p agent2api-server --target aarch64-unknown-linux-gnu --target-dir /build/target "$@"'; \
       echo '  cp /build/target/aarch64-unknown-linux-gnu/release/agent2api-server /build/agent2api-server'; \
       echo 'else'; \
-      echo '  cargo build --locked --release -p agent2api-server --target-dir /build/target'; \
+      echo '  cargo build --locked --release -p agent2api-server --target-dir /build/target "$@"'; \
       echo '  cp /build/target/release/agent2api-server /build/agent2api-server'; \
       echo 'fi'; \
     } > /build/cargo-build.sh && chmod +x /build/cargo-build.sh

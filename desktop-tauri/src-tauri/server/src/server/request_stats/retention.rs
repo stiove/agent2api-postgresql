@@ -40,10 +40,10 @@ impl Retention {
     }
 }
 
-pub(super) struct RetentionBounds {
-    pub(super) requests_ms: i64,
-    pub(super) request_count: i64,
-    pub(super) daily_key: String,
+pub(crate) struct RetentionBounds {
+    pub(crate) requests_ms: i64,
+    pub(crate) request_count: i64,
+    pub(crate) daily_key: String,
 }
 
 impl RetentionBounds {

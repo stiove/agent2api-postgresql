@@ -16,6 +16,15 @@ const SCOPES: [SecretScope; 6] = [
     SecretScope::PanelCaptcha,
     SecretScope::TaskPlugins,
 ];
+pub(super) const SECRET_CONFIG_KEYS: &[&str] = &[
+    "apiKey",
+    "apiKeys",
+    "githubToken",
+    "agentProfiles",
+    "assistantCoding",
+    "panelCaptcha",
+    "cloudSync",
+];
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -90,6 +99,40 @@ impl BackupKeys {
         self.values.keys().cloned().collect()
     }
 
+    #[cfg(feature = "postgres-backend")]
+    pub(super) fn require_matching_local(&self) -> Result<(), String> {
+        for scope in SCOPES {
+            let name = scope.key_file();
+            let Some(source) = self.values.get(name) else {
+                continue;
+            };
+            let local = crypto::backup_key(scope)
+                .map_err(|_| format!("无法读取目标数据目录的 {name}"))?
+                .map(Zeroizing::new);
+            let matches = local.is_some_and(|key| {
+                source
+                    .iter()
+                    .zip(key.iter())
+                    .fold(0, |different, (a, b)| different | (a ^ b))
+                    == 0
+            });
+            if !matches {
+                return Err(format!("目标数据目录的 {name} 缺失或与备份不匹配"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(super) fn validator(&self) -> SecretTransform<'_> {
+        SecretTransform {
+            source: self,
+            rewrite: false,
+            local: BTreeMap::new(),
+            count: 0,
+        }
+    }
+
     fn decrypt(
         &self,
         value: &str,
@@ -106,7 +149,7 @@ impl BackupKeys {
     }
 }
 
-struct SecretTransform<'a> {
+pub(super) struct SecretTransform<'a> {
     source: &'a BackupKeys,
     rewrite: bool,
     local: BTreeMap<String, Zeroizing<[u8; 32]>>,
@@ -114,7 +157,7 @@ struct SecretTransform<'a> {
 }
 
 impl SecretTransform<'_> {
-    fn value(
+    pub(super) fn value(
         &mut self,
         value: &mut Value,
         scope: SecretScope,
@@ -171,7 +214,7 @@ impl SecretTransform<'_> {
         Ok(())
     }
 
-    fn config(&mut self, name: &str, value: &mut Value) -> Result<(), String> {
+    pub(super) fn config(&mut self, name: &str, value: &mut Value) -> Result<(), String> {
         match name {
             "apiKey" => self.value(value, SecretScope::Accounts, "网关 Key", false)?,
             "githubToken" => self.value(value, SecretScope::UpdateToken, "GitHub 令牌", false)?,
@@ -293,15 +336,7 @@ fn transform(conn: &Connection, source: &BackupKeys, rewrite: bool) -> Result<us
             .map_err(|error| format!("迁移账号凭证失败: {error}"))?;
         }
     }
-    for name in [
-        "apiKey",
-        "apiKeys",
-        "githubToken",
-        "agentProfiles",
-        "assistantCoding",
-        "panelCaptcha",
-        "cloudSync",
-    ] {
+    for &name in SECRET_CONFIG_KEYS {
         let text: Option<String> = conn
             .query_row("SELECT value FROM kv WHERE key=?1", [name], |row| {
                 row.get(0)

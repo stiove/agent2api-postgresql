@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rusqlite::{params, Connection};
+use crate::server::core::kv_cache::CacheStorage;
 use serde_json::Value;
 
 use crate::server::db::Db;
@@ -110,25 +110,30 @@ impl Snapshot {
 static SNAPSHOT: OnceLock<RwLock<Option<Arc<Snapshot>>>> = OnceLock::new();
 
 /// 进程级库句柄（与 `config` / `providers::catalog_cache` 同一模式）。
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+static DB: OnceLock<CacheStorage> = OnceLock::new();
 
 /// 装入库句柄并立即预热内存快照。`bootstrap` 里 `Db` 就绪后调用一次。
 ///
 /// 在启动阶段直接完成 `kv` 缓存读取，使后续任何调用 `snapshot()` / `lookup()` 的读路径
 /// 均为纯内存访问，绝不会在持有数据库连接锁的调用链（如历史费用回填）中重入 `Db` 互斥锁。
 pub fn install(db: Option<Db>) {
-    let cached = db.as_ref().and_then(read_cache_from);
-    let _ = DB.set(db);
+    install_storage(db.into());
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: crate::server::db::postgres::PostgresStore) {
+    install_storage(CacheStorage::Postgres(store));
+}
+
+fn install_storage(storage: CacheStorage) {
+    let cached = read_cache_from(&storage);
+    let _ = DB.set(storage);
     let loaded = cached.unwrap_or_else(load_builtin);
     let lock = SNAPSHOT.get_or_init(|| RwLock::new(None));
     match lock.write() {
         Ok(mut slot) => *slot = Some(Arc::new(loaded)),
         Err(poisoned) => *poisoned.into_inner() = Some(Arc::new(loaded)),
     }
-}
-
-fn db() -> Option<Db> {
-    DB.get().and_then(|slot| slot.as_ref()).cloned()
 }
 
 /// 索引键：id 末段 + 小写 + 只留字母数字（脚本 `keyOf` 的孪生，见模块头）。
@@ -372,10 +377,10 @@ fn parse_record(value: &Value) -> Option<Record> {
 }
 
 /// 读库里的刷新结果（库不可用 / 没写过 / 值坏了 → `None`，由调用方回落地板）。
-fn read_cache_from(db: &Db) -> Option<Snapshot> {
+fn read_cache_from(storage: &CacheStorage) -> Option<Snapshot> {
     // 只读一次库（整份就是一个键），解析放在闭包外做 —— 闭包里不能打日志，
     // 而解析失败的 verbose 要在闭包外补
-    let text = db.with(read_text).flatten();
+    let text = storage.load(KV_KEY);
     let snapshot = text.as_deref().and_then(|text| parse(text, "cache"));
     if snapshot.is_none() && text.is_some() {
         logging::verbose("[Models]", "models.dev 缓存解析失败，改用内嵌快照");
@@ -386,22 +391,8 @@ fn read_cache_from(db: &Db) -> Option<Snapshot> {
 /// 把刷新结果写回库（失败只记 verbose：写不进去的后果是「下次启动用内嵌
 /// 快照」，不该让一次成功的刷新因此报错 —— 与 `catalog_cache::save` 同一取舍）。
 pub fn write_cache(text: &str) {
-    let Some(db) = db() else { return };
-    let written = db.with(|conn| write_text(conn, text)).unwrap_or(false);
-    if !written {
+    let Some(storage) = DB.get() else { return };
+    if !matches!(storage, CacheStorage::Disabled) && !storage.save(KV_KEY, text) {
         logging::verbose("[Models]", "models.dev 缓存写入失败：下次启动将回落到内嵌快照");
     }
-}
-
-fn read_text(conn: &Connection) -> Option<String> {
-    conn.query_row("SELECT value FROM kv WHERE key = ?1", params![KV_KEY], |row| row.get(0)).ok()
-}
-
-fn write_text(conn: &Connection, text: &str) -> bool {
-    conn.execute(
-        "INSERT INTO kv (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![KV_KEY, text],
-    )
-    .is_ok()
 }

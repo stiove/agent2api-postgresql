@@ -122,7 +122,31 @@ fn merge_form_values(
     form
 }
 
-pub async fn execute_job(job_id: &str, trigger_type: &str) -> Result<SandboxOutcome, String> {
+struct PreparedRun {
+    _guard: RunningGuard,
+    abort: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    record: store::JobRecord,
+    plugin: TaskPlugin,
+    run_id: i64,
+}
+
+fn prepare_run(job_id: &str, trigger_type: &str, action_id: Option<&str>) -> Result<PreparedRun, String> {
+    #[cfg(feature = "postgres-backend")]
+    if store::uses_postgres() {
+        let (guard, abort, notify) = acquire_run(job_id)?;
+        let trigger = action_id.map_or(store::RunTrigger::Manual, store::RunTrigger::Action);
+        let claim = store::claim_job(job_id, trigger, logging::now_ms())?
+            .ok_or_else(|| "定时任务不可运行".to_string())?;
+        return Ok(PreparedRun {
+            _guard: guard,
+            abort,
+            notify,
+            record: claim.job,
+            plugin: claim.plugin,
+            run_id: claim.run_id,
+        });
+    }
     let record = store::get_job_record(job_id)?
         .ok_or_else(|| "定时任务不存在".to_string())?;
     let plugin = store::get_plugin(&record.view.plugin_id)?
@@ -131,43 +155,23 @@ pub async fn execute_job(job_id: &str, trigger_type: &str) -> Result<SandboxOutc
         return Err("所属定时任务插件已停用，请先启用插件".to_string());
     }
 
-    let (_guard, abort, notify) = acquire_run(job_id)?;
-    let trigger_label = if trigger_type == "manual" { "手动" } else { "定时" };
-    let run_id = store::mark_run_started(job_id, trigger_type, trigger_label)?;
+    let trigger_label = match action_id {
+        Some(action_id) => {
+            let action = plugin.actions.iter().find(|action| action.id == action_id)
+                .ok_or_else(|| format!("插件未声明动作：{action_id}"))?;
+            format!("按钮 · {}", action.label)
+        }
+        None if trigger_type == "manual" => "手动".to_string(),
+        None => "定时".to_string(),
+    };
+    let (guard, abort, notify) = acquire_run(job_id)?;
+    let run_id = store::mark_run_started(job_id, trigger_type, &trigger_label)?;
+    Ok(PreparedRun { _guard: guard, abort, notify, record, plugin, run_id })
+}
 
-    let secrets = store::decrypt_job_secrets(&record).unwrap_or_default();
-    let initial_storage = store::decrypt_job_storage(&record).unwrap_or_default();
-    let form_values = merge_form_values(&plugin, &record.view.values, &secrets, None);
-
-    let outcome = sandbox::execute(SandboxInput {
-        plugin,
-        job_id: record.view.id.clone(),
-        job_name: record.view.name.clone(),
-        trigger: trigger_type.to_string(),
-        action_id: None,
-        form_values,
-        initial_storage,
-        proxy_id: record.view.proxy_id.clone(),
-        timeout_seconds: record.view.timeout_seconds,
-        preview_mode: false,
-        abort,
-        abort_notify: notify,
-    })
-    .await;
-
-    let _ = store::mark_run_finished(
-        job_id,
-        run_id,
-        trigger_type,
-        outcome.success,
-        outcome.duration_ms,
-        &outcome.output,
-        outcome.error.as_deref(),
-        outcome.status_patch.as_ref(),
-        outcome.storage_dirty.then_some(&outcome.new_storage),
-    );
-
-    Ok(outcome)
+pub async fn execute_job(job_id: &str, trigger_type: &str) -> Result<SandboxOutcome, String> {
+    let run = prepare_run(job_id, trigger_type, None)?;
+    Ok(execute_prepared(run, trigger_type, None, None, None).await)
 }
 
 pub async fn execute_action(
@@ -176,23 +180,18 @@ pub async fn execute_action(
     draft_values: Option<BTreeMap<String, Value>>,
     draft_proxy_id: Option<String>,
 ) -> Result<SandboxOutcome, String> {
-    let record = store::get_job_record(job_id)?
-        .ok_or_else(|| "定时任务不存在".to_string())?;
-    let plugin = store::get_plugin(&record.view.plugin_id)?
-        .ok_or_else(|| "所属定时任务插件不存在或已卸载".to_string())?;
-    if !plugin.enabled {
-        return Err("所属定时任务插件已停用，请先启用插件".to_string());
-    }
-    let action_def = plugin
-        .actions
-        .iter()
-        .find(|a| a.id == action_id)
-        .ok_or_else(|| format!("插件未声明动作：{action_id}"))?;
+    let run = prepare_run(job_id, "action", Some(action_id))?;
+    Ok(execute_prepared(run, "action", Some(action_id), draft_values, draft_proxy_id).await)
+}
 
-    let (_guard, abort, notify) = acquire_run(job_id)?;
-    let trigger_label = format!("按钮 · {}", action_def.label);
-    let run_id = store::mark_run_started(job_id, "action", &trigger_label)?;
-
+async fn execute_prepared(
+    run: PreparedRun,
+    trigger_type: &str,
+    action_id: Option<&str>,
+    draft_values: Option<BTreeMap<String, Value>>,
+    draft_proxy_id: Option<String>,
+) -> SandboxOutcome {
+    let PreparedRun { _guard, abort, notify, record, plugin, run_id } = run;
     let secrets = store::decrypt_job_secrets(&record).unwrap_or_default();
     let initial_storage = store::decrypt_job_storage(&record).unwrap_or_default();
     let form_values = merge_form_values(
@@ -213,8 +212,8 @@ pub async fn execute_action(
         plugin,
         job_id: record.view.id.clone(),
         job_name: record.view.name.clone(),
-        trigger: "action".to_string(),
-        action_id: Some(action_id.to_string()),
+        trigger: trigger_type.to_string(),
+        action_id: action_id.map(str::to_string),
         form_values,
         initial_storage,
         proxy_id,
@@ -226,9 +225,9 @@ pub async fn execute_action(
     .await;
 
     let _ = store::mark_run_finished(
-        job_id,
+        &record.view.id,
         run_id,
-        "action",
+        trigger_type,
         outcome.success,
         outcome.duration_ms,
         &outcome.output,
@@ -237,7 +236,29 @@ pub async fn execute_action(
         outcome.storage_dirty.then_some(&outcome.new_storage),
     );
 
-    Ok(outcome)
+    outcome
+}
+
+#[cfg(feature = "postgres-backend")]
+async fn execute_scheduled(job_id: &str, due: i64, now: i64) -> Result<(), String> {
+    let guard = acquire_run(job_id);
+    let skip_busy = guard.is_err() && is_job_running(job_id);
+    if !skip_busy && guard.is_err() {
+        return guard.map(|_| ());
+    }
+    let claim = store::claim_job(job_id, store::RunTrigger::Schedule { due, skip_busy }, now)?;
+    let Some(claim) = claim else { return Ok(()) };
+    let (guard, abort, notify) = guard?;
+    let run = PreparedRun {
+        _guard: guard,
+        abort,
+        notify,
+        record: claim.job,
+        plugin: claim.plugin,
+        run_id: claim.run_id,
+    };
+    execute_prepared(run, "schedule", None, None, None).await;
+    Ok(())
 }
 
 pub async fn preview_plugin(
@@ -273,8 +294,16 @@ pub async fn preview_plugin(
 }
 
 pub fn spawn_scheduler() {
-    store::recover_on_startup();
+    spawn_scheduler_with_recovery(store::recover_on_startup());
+}
+
+pub(crate) fn spawn_scheduler_with_recovery(mut recovery: Result<(), String>) {
     crate::spawn_task(async move {
+        while let Err(err) = recovery {
+            logging::verbose("[TaskPlugins]", &format!("恢复定时任务失败：{err}"));
+            tokio::time::sleep(Duration::from_secs(TICK_INTERVAL_SECS)).await;
+            recovery = store::recover_on_startup();
+        }
         let mut ticker = tokio::time::interval(Duration::from_secs(TICK_INTERVAL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -288,6 +317,16 @@ pub fn spawn_scheduler() {
                 }
             };
             for job in due {
+                #[cfg(feature = "postgres-backend")]
+                if store::uses_postgres() {
+                    let Some(due_at) = job.next_run_at else { continue };
+                    crate::spawn_task(async move {
+                        if let Err(err) = execute_scheduled(&job.id, due_at, now).await {
+                            logging::verbose("[TaskPlugins]", &format!("任务 {} 调度失败：{err}", job.id));
+                        }
+                    });
+                    continue;
+                }
                 let next = next_run_ms(&job.cron_expression, &job.timezone, now).ok();
                 let _ = store::update_next_run(&job.id, next);
                 if is_job_running(&job.id) {

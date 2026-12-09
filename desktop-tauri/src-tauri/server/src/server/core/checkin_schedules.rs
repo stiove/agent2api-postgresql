@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 
 use crate::server::config;
-use crate::server::core::auto_checkin;
+use crate::server::core::auto_checkin::{self, AutoCheckinConfigError};
 use crate::server::core::auto_checkin::times;
 
 pub mod account_plan;
@@ -292,21 +292,20 @@ fn to_value(schedule: &Schedule) -> Value {
 ///
 /// `enabled` 缺省不是「开」而是「保持原样」：兼容入口（`auto_checkin::configure`
 /// 只改时刻/范围）不该顺手把停用的条目点亮；新建条目没有原样可保，缺省为开。
-pub fn upsert(payload: &Value) -> Result<Schedule, String> {
+pub fn upsert(payload: &Value) -> Result<Schedule, AutoCheckinConfigError> {
     let id = payload
         .get("id")
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("schedule-{}", crate::server::logging::now_ms()));
-    let time = auto_checkin::normalize_time(payload.get("time"))
-        .map_err(|error| error.message)?;
+    let time = auto_checkin::normalize_time(payload.get("time"))?;
     let entries = stored_entries().unwrap_or_default();
     let existing = entries.iter().position(|raw| {
         raw.get("id").and_then(Value::as_str) == Some(id.as_str())
     });
     if existing.is_none() && entries.len() >= MAX_SCHEDULES {
-        return Err(format!("定时条目最多 {MAX_SCHEDULES} 条"));
+        return Err(AutoCheckinConfigError::new(format!("定时条目最多 {MAX_SCHEDULES} 条")));
     }
     let existing_entry = existing.map(|index| normalize_schedule(&entries[index]))
         .or_else(|| (!stored_key_exists() && id == DEFAULT_SCHEDULE_ID).then(legacy_schedule));
@@ -334,7 +333,7 @@ pub fn upsert(payload: &Value) -> Result<Schedule, String> {
         .cloned()
         .collect();
     if picked.is_empty() {
-        return Err("至少勾选一个签到或活动平台".to_string());
+        return Err(AutoCheckinConfigError::new("至少勾选一个签到或活动平台"));
     }
     let label = payload
         .get("label")
@@ -400,13 +399,13 @@ pub fn upsert(payload: &Value) -> Result<Schedule, String> {
         .or_else(|| existing_entry.as_ref().map(|old| old.retry_limit))
         .unwrap_or(3);
     let time_end = match payload.get("timeEnd") {
-        Some(value) => auto_checkin::normalize_time(Some(value)).map_err(|error| error.message)?,
+        Some(value) => auto_checkin::normalize_time(Some(value))?,
         None => existing_entry.as_ref().map(|old| {
             times::end_with_spread(&time, times::spread_minutes(old))
         }).unwrap_or_else(|| times::default_time_end(&time)),
     };
     if !times::valid_range(&time, &time_end) {
-        return Err("签到区间结束时间不能早于开始时间；暂不支持跨天区间".to_string());
+        return Err(AutoCheckinConfigError::new("签到区间结束时间不能早于开始时间；暂不支持跨天区间"));
     }
     let schedule = Schedule {
         id,
@@ -425,12 +424,12 @@ pub fn upsert(payload: &Value) -> Result<Schedule, String> {
         account_plan: existing_entry.as_ref().map(|old| old.account_plan.clone()).unwrap_or_default(),
         last_result,
     };
-    let mut outcome = Err("定时条目保存失败".to_string());
-    auto_checkin::update_state(|state| {
+    let mut outcome = Err(AutoCheckinConfigError::storage());
+    let applied = auto_checkin::update_state(|state| {
         let mut entries = state.get("schedules").and_then(Value::as_array).cloned().unwrap_or_default();
         let index = entries.iter().position(|raw| raw.get("id").and_then(Value::as_str) == Some(schedule.id.as_str()));
         if index.is_none() && entries.len() >= MAX_SCHEDULES {
-            outcome = Err(format!("定时条目最多 {MAX_SCHEDULES} 条"));
+            outcome = Err(AutoCheckinConfigError::new(format!("定时条目最多 {MAX_SCHEDULES} 条")));
             return;
         }
         let current = index.map(|index| normalize_schedule(&entries[index]))
@@ -478,14 +477,14 @@ pub fn upsert(payload: &Value) -> Result<Schedule, String> {
         state.insert("schedules".to_string(), Value::Array(entries));
         outcome = Ok(schedule);
     });
-    outcome
+    if applied { outcome } else { Err(AutoCheckinConfigError::storage()) }
 }
 
 /// 删除一条条目。删除合成条目（或最后一条）写 `[]`：条目键自此存在，
 /// 「从旧字段合成」不再发生——删光了就是删光了，不该再长回来。
-pub fn remove(id: &str) -> Result<(), String> {
-    let mut outcome = Err(format!("定时条目不存在：{id}"));
-    auto_checkin::update_state(|state| {
+pub fn remove(id: &str) -> Result<(), AutoCheckinConfigError> {
+    let mut outcome = Err(AutoCheckinConfigError::new(format!("定时条目不存在：{id}")));
+    let applied = auto_checkin::update_state(|state| {
         let mut entries = state.get("schedules").and_then(Value::as_array).cloned().unwrap_or_default();
         let before = entries.len();
         entries.retain(|raw| raw.get("id").and_then(Value::as_str) != Some(id));
@@ -494,7 +493,7 @@ pub fn remove(id: &str) -> Result<(), String> {
             outcome = Ok(());
         }
     });
-    outcome
+    if applied { outcome } else { Err(AutoCheckinConfigError::storage()) }
 }
 
 /// 条目级的当天去重标记：`fire` 在执行前落（先落再执行，进程被杀也不会反复补签）。

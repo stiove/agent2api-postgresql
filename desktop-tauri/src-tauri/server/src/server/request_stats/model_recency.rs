@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 
 use super::RequestStats;
 
@@ -26,53 +28,94 @@ struct Cache {
     backfilling: bool,
 }
 
+#[derive(Clone)]
+enum RecencyStore {
+    Sqlite(Db),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+impl RecencyStore {
+    fn load(&self) -> Result<Option<(LastUsed, bool)>, String> {
+        match self {
+            Self::Sqlite(db) => db
+                .with(load_snapshot)
+                .transpose()
+                .map_err(|error| error.to_string()),
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => {
+                run_blocking(|| async { store.request_stats().model_recency().await }).map(Some)
+            }
+        }
+    }
+
+    fn backfill_batch(&self) -> Result<bool, String> {
+        match self {
+            Self::Sqlite(db) => db
+                .with_mut(backfill_batch)
+                .transpose()
+                .map(|result| result.unwrap_or(false))
+                .map_err(|error| error.to_string()),
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => {
+                run_blocking(|| async {
+                    store.request_stats().backfill_model_recency_batch(BACKFILL_BATCH).await
+                })
+            }
+        }
+    }
+}
+
 impl RequestStats {
     pub fn model_last_used(&self) -> Arc<LastUsed> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres.as_ref() {
+            return self.model_recency.snapshot(RecencyStore::Postgres(store.clone()));
+        }
         let Some(db) = self.db.as_ref() else { return Arc::new(LastUsed::new()) };
-        self.model_recency.snapshot(db)
+        self.model_recency.snapshot(RecencyStore::Sqlite(db.clone()))
     }
 }
 
 impl ModelRecency {
-    fn snapshot(self: &Arc<Self>, db: &Db) -> Arc<LastUsed> {
+    fn snapshot(self: &Arc<Self>, store: RecencyStore) -> Arc<LastUsed> {
         let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
         if cache.refreshed_at.is_some_and(|at| at.elapsed() < CACHE_LIFETIME) {
             return cache.values.clone();
         }
         cache.refreshed_at = Some(Instant::now());
-        let pending = match db.with(load_snapshot) {
-            Some(Ok((values, pending))) => {
+        let pending = match store.load() {
+            Ok(Some((values, pending))) => {
                 cache.values = Arc::new(values);
                 pending
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 eprintln!("[Stats] 读取模型最近使用记录失败: {error}");
                 false
             }
-            None => false,
+            Ok(None) => false,
         };
         let values = cache.values.clone();
         let start_backfill = pending && !cache.backfilling;
         if start_backfill { cache.backfilling = true; }
         drop(cache);
-        if start_backfill { self.backfill(db.clone()); }
+        if start_backfill { self.backfill(store); }
         values
     }
 
-    fn backfill(self: &Arc<Self>, db: Db) {
+    fn backfill(self: &Arc<Self>, store: RecencyStore) {
         let recency = self.clone();
         crate::spawn_task(async move {
             loop {
-                let db = db.clone();
-                let result = tokio::task::spawn_blocking(move || db.with_mut(backfill_batch)).await;
+                let store = store.clone();
+                let result = tokio::task::spawn_blocking(move || store.backfill_batch()).await;
                 match result {
-                    Ok(Some(Ok(true))) => tokio::time::sleep(BACKFILL_PAUSE).await,
-                    Ok(Some(Ok(false))) => break,
-                    Ok(Some(Err(error))) => {
+                    Ok(Ok(true)) => tokio::time::sleep(BACKFILL_PAUSE).await,
+                    Ok(Ok(false)) => break,
+                    Ok(Err(error)) => {
                         eprintln!("[Stats] 补齐模型最近使用记录失败: {error}");
                         break;
                     }
-                    Ok(None) => break,
                     Err(error) => {
                         eprintln!("[Stats] 模型最近使用记录后台任务失败: {error}");
                         break;

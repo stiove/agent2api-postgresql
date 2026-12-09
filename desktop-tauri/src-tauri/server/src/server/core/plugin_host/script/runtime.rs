@@ -51,8 +51,7 @@ pub fn known_provider(provider: &str) -> bool {
                 .iter()
                 .any(|package| package.providers.iter().any(|id| id == provider))
         })
-        || super::identities::shared_db()
-            .and_then(|db| super::identities::load_from_db(&db))
+        || super::identities::load_shared()
             .is_some_and(|synced| {
                 synced
                     .packages
@@ -244,10 +243,8 @@ pub(in crate::server::core::plugin_host) fn package_names(registry: &Registry) -
 
 pub async fn start(store: AccountStore) -> Result<(), String> {
     let mut registry = super::storage::read()?;
-    if let Some(db) = store.database() {
-        if super::identities::reconcile_on_startup(&mut registry, db) {
-            let _ = super::storage::save(&registry);
-        }
+    if super::identities::reconcile_store_on_startup(&mut registry, &store) {
+        let _ = super::storage::save(&registry);
     }
     if !registry.packages.is_empty() {
         super::icons::spawn();
@@ -256,9 +253,7 @@ pub async fn start(store: AccountStore) -> Result<(), String> {
     plugin_host::startup::configure_scripts(&registry);
     let ids: Vec<_> = registry.packages.iter().filter(|package| package.enabled).map(|package| package.id.clone()).collect();
     if ids.is_empty() {
-        if let Some(db) = store.database() {
-            super::identities::sync_to_db(&registry, db);
-        }
+        super::identities::sync_for_store(&registry, &store);
         return Ok(());
     }
     let loading = plugin_host::startup::begin(ids, plugin_host::startup::Phase::Runtime);
@@ -281,9 +276,7 @@ pub async fn start(store: AccountStore) -> Result<(), String> {
     }
     revoke_ownership_sources(&registry);
     super::storage::save(&registry)?;
-    if let Some(db) = store.database() {
-        super::identities::sync_to_db(&registry, db);
-    }
+    super::identities::sync_for_store(&registry, &store);
     super::icons::wake(false);
     Ok(())
 }

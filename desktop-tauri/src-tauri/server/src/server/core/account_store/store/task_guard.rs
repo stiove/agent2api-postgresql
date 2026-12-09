@@ -16,6 +16,11 @@ pub(crate) enum TaskStoreError {
 }
 
 impl AccountStore {
+    #[cfg(feature = "postgres-backend")]
+    pub(in crate::server::core::account_store) fn try_credential_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.inner.lock.try_lock().ok()
+    }
+
     pub(in crate::server::core::account_store) fn bound_credential_transaction(
         &self, source: &crate::server::db::CredentialSource, commit: &mut Option<bool>,
         action: &mut impl FnMut(&rusqlite::Connection) -> bool,
@@ -38,21 +43,18 @@ impl AccountStore {
                 Err(TryLockError::WouldBlock) => return Err(RowFinalError::AccountBusy),
                 Err(TryLockError::Poisoned(_)) => return Err(RowFinalError::AccountPoisoned),
             };
+            #[cfg(feature = "postgres-backend")]
+            if store.postgres().is_some() {
+                let lease = read.verify_postgres()?;
+                let outcome = consume_row(entered, consume, deferred_unwind);
+                let storage_closed = crate::server::db::postgres::run_blocking(move || lease.rollback());
+                return Ok(TaskTransaction::Completed { outcome: Ok(outcome), storage_closed });
+            }
+            let source = source.ok_or(RowFinalError::StoreUnavailable)?;
             let db = store.inner.db.as_ref().ok_or(RowFinalError::StoreUnavailable)?;
             Ok(db.try_task_transaction_from(source, |conn| {
-                // 先把动作异常载荷移到外层槽；后续Db收尾再次unwind也不能在锁内析构它。
-                match catch_unwind(AssertUnwindSafe(|| {
-                    stamp.verify_current(conn, key)?;
-                    *entered = true;
-                    consume();
-                    Ok(())
-                })) {
-                    Ok(result) => result,
-                    Err(payload) => {
-                        *deferred_unwind = Some(payload);
-                        Err(RowReadError::Storage(super::super::credential_version::StorageFailure::Unavailable))
-                    }
-                }
+                stamp.verify_current(conn, key)?;
+                consume_row(entered, consume, deferred_unwind)
             }))
         })
     }
@@ -78,5 +80,23 @@ impl AccountStore {
             if conn.is_autocommit() { return Err(TaskStoreError::Unavailable); }
             Ok(action(projection))
         }))
+    }
+}
+
+fn consume_row(
+    entered: &mut bool,
+    consume: &mut impl FnMut(),
+    deferred_unwind: &mut Option<Box<dyn Any + Send>>,
+) -> Result<(), RowReadError> {
+    // Retain the first unwind payload outside the transaction and caller locks.
+    match catch_unwind(AssertUnwindSafe(|| {
+        *entered = true;
+        consume();
+    })) {
+        Ok(()) => Ok(()),
+        Err(payload) => {
+            *deferred_unwind = Some(payload);
+            Err(RowReadError::Storage(super::super::credential_version::StorageFailure::Unavailable))
+        }
     }
 }

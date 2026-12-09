@@ -36,7 +36,7 @@ use super::legacy;
 /// 为什么需要显式标记（而不是像账号维度回填那样从数据本身检测），见
 /// `RequestStats::remap_model_dimension_once` 的说明。
 const MODEL_UPSTREAM_MARKER: &str = "modelUsageUpstreamRemapped";
-pub(super) const MODEL_PRICING_BACKFILL_MARKER: &str = "modelPricingBackfilled";
+pub(crate) const MODEL_PRICING_BACKFILL_MARKER: &str = "modelPricingBackfilled";
 
 /// 收集需要重算费用的本地自然日列表（若 `only_if_unmarked` 为真且已完成过一次性回填，则返回 `Ok(None)`）。
 pub(super) fn pricing_candidate_days(
@@ -76,7 +76,7 @@ pub(super) fn read_day_for_reprice(
 }
 
 /// 在不持有任何数据库或统计锁的纯内存环境下计算单日费用变更与折叠后的日报。
-pub(super) fn compute_day_reprice(
+pub(crate) fn compute_day_reprice(
     key: String,
     mut items: Vec<(i64, RequestEntry)>,
     aggregate_requests: i64,

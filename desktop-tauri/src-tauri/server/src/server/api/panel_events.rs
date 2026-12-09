@@ -129,7 +129,7 @@ pub async fn events(
         Some("requests") => return revision_response(RevisionTopic::Requests, headers, stopping),
         _ => {}
     }
-    let external = crate::server::core::blocking::in_place(|| external::ExternalChanges::new(state.db().cloned()));
+    let external = crate::server::core::blocking::in_place(|| external::ExternalChanges::new(&state));
     let events = Events { external, store: state.store().clone(), deadline: None, deadline_revision: (0, 0, 0), headers, stopping,
         revisions: panel_events::subscribe(), initial: true };
     let stream = stream::unfold(events, |mut current| async move {

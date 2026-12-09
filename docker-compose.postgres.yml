@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${AGENT2API_PG_ADMIN_PASSWORD:?Set a private PostgreSQL administrator password}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      AGENT2API_PG_PASSWORD: ${AGENT2API_PG_PASSWORD:?Set the application role password to 64 hexadecimal characters}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./tools/postgres-migration/compose_init.sql:/docker-entrypoint-initdb.d/10-agent2api.sql:ro
+    networks:
+      - database
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'PGPASSWORD="$$AGENT2API_PG_PASSWORD" psql -X -w -h 127.0.0.1 -U agent2api -d agent2api -Atqc "SELECT 1" >/dev/null'
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  gateway:
+    build:
+      context: .
+      args:
+        AGENT2API_POSTGRES: "1"
+    image: agent2api-postgresql:local
+    restart: unless-stopped
+    stop_grace_period: 65s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AGENT2API_DB_BACKEND: postgresql
+      AGENT2API_DATABASE_URL: postgresql://agent2api:${AGENT2API_PG_PASSWORD:?Set the application role password}@postgres:5432/agent2api
+      AGENT2API_ADMIN_USER: ${AGENT2API_ADMIN_USER:-}
+      AGENT2API_ADMIN_PASSWORD: ${AGENT2API_ADMIN_PASSWORD:-}
+      AGENT2API_ADMIN_PASSWORD_HASH: ${AGENT2API_ADMIN_PASSWORD_HASH:-}
+      AGENT2API_ACCOUNT_KEY: ${AGENT2API_ACCOUNT_KEY:-}
+      AGENT2API_CAPTCHA_ENABLED: ${AGENT2API_CAPTCHA_ENABLED:-1}
+    ports:
+      - "${AGENT2API_BIND_IP:-127.0.0.1}:${AGENT2API_PORT:-3065}:3065"
+    volumes:
+      - type: bind
+        source: ${AGENT2API_PG_DATA_DIR:?Set the separate PostgreSQL gateway asset directory}
+        target: /data
+        bind:
+          create_host_path: false
+    networks:
+      - database
+      - outbound
+
+volumes:
+  postgres-data:
+
+networks:
+  database:
+    internal: true
+  outbound:

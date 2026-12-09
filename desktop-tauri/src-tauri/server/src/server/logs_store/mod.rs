@@ -1,8 +1,10 @@
-//! 系统事件与调试日志共用 SQLite 表，按级别预留容量，合计不超过配置上限。
+//! 系统事件与调试日志共用日志表，按级别预留容量，合计不超过配置上限。
 //! 查询可按重要事件、全部事件、调试详情筛选，并在分页前折叠重复记录。
 //! 原始记录不因折叠删除；日志 id 高水位只在显式全清时重置。
 
 mod plugin_events;
+#[cfg(feature = "postgres-backend")]
+mod postgres;
 mod presentation;
 mod query_stream;
 mod sql;
@@ -20,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::server::config;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::db::Db;
 
 pub const MAX_ENTRIES: usize = 500;
@@ -250,7 +254,7 @@ pub(crate) fn sql_trim_capacity(conn: &rusqlite::Connection) -> rusqlite::Result
 }
 
 pub struct LogStore {
-    db: Option<Db>,
+    backend: LogBackend,
     file_path: PathBuf,
     get_retention_days: Arc<dyn Fn() -> i64 + Send + Sync>,
     inner: Mutex<()>,
@@ -261,6 +265,12 @@ pub struct LogStore {
     /// 直接复用，避免每秒重扫整表。
     stats_cache: Mutex<Option<(u64, Stats)>>,
     fold_cache: query_stream::FoldCheckpointCache,
+}
+
+enum LogBackend {
+    Sqlite(Option<Db>),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
 }
 
 struct CachedQuery {
@@ -278,8 +288,24 @@ impl LogStore {
             .as_ref()
             .map(|db| db.file().to_path_buf())
             .unwrap_or_else(|| config::config_dir().join(crate::server::db::FILE_NAME));
+        Self::new(LogBackend::Sqlite(db), file_path, get_retention_days)
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn with_postgres(
+        store: PostgresStore,
+        get_retention_days: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(LogBackend::Postgres(store), PathBuf::new(), get_retention_days)
+    }
+
+    fn new(
+        backend: LogBackend,
+        file_path: PathBuf,
+        get_retention_days: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            db,
+            backend,
             file_path,
             get_retention_days: Arc::new(get_retention_days),
             inner: Mutex::new(()),
@@ -299,12 +325,20 @@ impl LogStore {
         self.file_path.clone()
     }
 
+    fn sqlite(&self) -> Option<&Db> {
+        match &self.backend {
+            LogBackend::Sqlite(db) => db.as_ref(),
+            #[cfg(feature = "postgres-backend")]
+            LogBackend::Postgres(_) => None,
+        }
+    }
+
     fn with_conn<T>(
         &self,
         _guard: &MutexGuard<'_, ()>,
         action: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Option<T> {
-        match self.db.as_ref()?.with(action) {
+        match self.sqlite()?.with(action) {
             Some(Ok(value)) => Some(value),
             Some(Err(error)) => {
                 eprintln!("[Logs] 日志数据库操作失败: {error}");
@@ -322,7 +356,7 @@ impl LogStore {
         _guard: &MutexGuard<'_, ()>,
         action: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Option<T> {
-        match self.db.as_ref()?.with_mut(action) {
+        match self.sqlite()?.with_mut(action) {
             Some(Ok(value)) => Some(value),
             Some(Err(error)) => {
                 eprintln!("[Logs] 日志数据库操作失败: {error}");
@@ -348,18 +382,22 @@ impl LogStore {
 
     pub fn prune(&self) -> usize {
         let guard = self.guard();
-        let cutoff = self.retention_cutoff_ms();
-        let debug_cutoff = self.debug_cutoff_ms();
-        let removed = self
-            .with_conn_mut(&guard, |conn| {
+        let removed = match &self.backend {
+            #[cfg(feature = "postgres-backend")]
+            LogBackend::Postgres(store) => {
+                let retention = self.postgres_retention();
+                postgres::logged_result(run_blocking(|| async { store.logs().prune(retention).await }))
+            }
+            LogBackend::Sqlite(_) => self.with_conn_mut(&guard, |conn| {
                 let tx = conn.transaction()?;
-                let removed = sql::delete_expired(&tx, cutoff, None)?
-                    + sql::delete_expired_debug(&tx, debug_cutoff, None)?
+                let removed = sql::delete_expired(&tx, self.retention_cutoff_ms(), None)?
+                    + sql::delete_expired_debug(&tx, self.debug_cutoff_ms(), None)?
                     + sql::trim_to_capacity(&tx, retention_capacity())?;
                 tx.commit()?;
                 Ok(removed)
-            })
-            .unwrap_or(0);
+            }),
+        }
+        .unwrap_or(0);
         // 显式裁剪（启动 / 改保留期 / 手动清空）之后重置批次计数：下一次写入
         // 不必再从头攒 64 条才检查一次。即便这次没有删行，保留期上限本身可能
         // 已经变了（`Stats.max` 读的是配置），缓存也要失效。
@@ -377,25 +415,46 @@ impl LogStore {
             return None;
         }
         let guard = self.guard();
-        let cutoff = self.retention_cutoff_ms();
-        let debug_cutoff = self.debug_cutoff_ms();
-        let ts = entry.ts.unwrap_or_else(crate::server::logging::now_ms);
-        let level = normalize_level(entry.level);
-        let category = normalize_category(entry.category);
-        let data = normalize_data(entry.data);
+        let record = presentation::prepare(LogEntry {
+            id: 0,
+            ts: entry.ts.unwrap_or_else(crate::server::logging::now_ms),
+            level: normalize_level(entry.level),
+            category: normalize_category(entry.category),
+            message,
+            data: normalize_data(entry.data),
+        });
         // 保留期 / 容量裁剪按批做，见 `MAINTENANCE_EVERY` 的说明。
         let trim_now = should_trim_now();
-        let result = self.with_conn_mut(&guard, |conn| {
+        let (record, trimmed) = match &self.backend {
+            #[cfg(feature = "postgres-backend")]
+            LogBackend::Postgres(store) => {
+                let retention = trim_now.then(|| self.postgres_retention());
+                postgres::logged_result(run_blocking(|| async {
+                    store.logs().append_prepared(record, retention).await
+                }))
+                .map(|(record, removed)| (record, removed > 0))
+            }
+            LogBackend::Sqlite(_) => self.append_sqlite(&guard, record, trim_now),
+        }?;
+        if trimmed {
+            bump_fold_epoch();
+        }
+        bump_cache_epoch();
+        Some(record)
+    }
+
+    fn append_sqlite(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        mut record: LogEntry,
+        trim_now: bool,
+    ) -> Option<(LogEntry, bool)> {
+        let cutoff = self.retention_cutoff_ms();
+        let debug_cutoff = self.debug_cutoff_ms();
+        self.with_conn_mut(guard, |conn| {
             let tx = conn.transaction()?;
             let id = sql::allocate_next_id(&tx)?;
-            let record = presentation::prepare(LogEntry {
-                id,
-                ts,
-                level,
-                category,
-                message,
-                data,
-            });
+            record.id = id;
             sql::insert(&tx, &record)?;
             let trimmed = if trim_now {
                 let mut deleted = sql::delete_expired(&tx, cutoff, Some(id))?;
@@ -409,15 +468,7 @@ impl LogStore {
             };
             tx.commit()?;
             Ok((record, trimmed > 0))
-        });
-        if let Some((record, trimmed)) = result {
-            if trimmed {
-                bump_fold_epoch();
-            }
-            bump_cache_epoch();
-            return Some(record);
-        }
-        None
+        })
     }
 
     pub fn query(&self, query: &Query) -> QueryResult {
@@ -440,9 +491,15 @@ impl LogStore {
             last_id: 0,
         };
         let epoch = fold_epoch();
-        let computed = self.with_conn(&guard, |conn| {
-            query_stream::execute_query(conn, query, &plan, limit, &self.fold_cache, epoch)
-        });
+        let computed = match &self.backend {
+            #[cfg(feature = "postgres-backend")]
+            LogBackend::Postgres(store) => {
+                postgres::logged_result(postgres::query(store, query, &plan, limit))
+            }
+            LogBackend::Sqlite(_) => self.with_conn(&guard, |conn| {
+                query_stream::execute_query(conn, query, &plan, limit, &self.fold_cache, epoch)
+            }),
+        };
         let Some(result) = computed else {
             return fallback;
         };
@@ -485,18 +542,25 @@ impl LogStore {
         let removed = {
             let guard = self.guard();
             let plan = sql::FilterPlan::of(query);
-            self.with_conn_mut(&guard, |conn| {
-                let tx = conn.transaction()?;
-                let removed = sql::delete_where(&tx, &plan)?;
-                tx.commit()?;
-                Ok(removed)
-            })
-            .unwrap_or(0)
+            let removed = match &self.backend {
+                #[cfg(feature = "postgres-backend")]
+                LogBackend::Postgres(store) => {
+                    postgres::logged_result(postgres::clear_where(store, query, &plan))
+                }
+                LogBackend::Sqlite(_) => self.with_conn_mut(&guard, |conn| {
+                    let tx = conn.transaction()?;
+                    let removed = sql::delete_where(&tx, &plan)?;
+                    tx.commit()?;
+                    Ok(removed)
+                }),
+            }
+            .unwrap_or(0);
+            if removed > 0 {
+                bump_fold_epoch();
+                bump_cache_epoch();
+            }
+            removed
         };
-        if removed > 0 {
-            bump_fold_epoch();
-            bump_cache_epoch();
-        }
         (removed, self.stats())
     }
 
@@ -514,7 +578,16 @@ impl LogStore {
                 }
             }
         }
-        let loaded = self.with_conn(&guard, sql::stats_snapshot);
+        let loaded = match &self.backend {
+            #[cfg(feature = "postgres-backend")]
+            LogBackend::Postgres(store) => postgres::logged_result(run_blocking(|| async {
+                let mut read = store.logs().begin_read().await?;
+                let stats = read.stats().await?;
+                read.finish().await?;
+                Ok(stats)
+            })),
+            LogBackend::Sqlite(_) => self.with_conn(&guard, sql::stats_snapshot),
+        };
         let (total, last_id, buckets) = match loaded {
             Some(value) => value,
             _ => {
@@ -556,15 +629,19 @@ impl LogStore {
     pub fn clear(&self) -> Stats {
         {
             let guard = self.guard();
-            let changed = self
-                .with_conn_mut(&guard, |conn| {
+            let committed = match &self.backend {
+                #[cfg(feature = "postgres-backend")]
+                LogBackend::Postgres(store) => {
+                    postgres::logged_result(run_blocking(|| async { store.logs().clear_all().await }))
+                }
+                LogBackend::Sqlite(_) => self.with_conn_mut(&guard, |conn| {
                     let tx = conn.transaction()?;
                     sql::delete_all(&tx)?;
                     sql::reset_next_id(&tx)?;
                     tx.commit()
-                })
-                .is_some();
-            if changed {
+                }),
+            };
+            if committed.is_some() {
                 APPENDS_SINCE_TRIM.store(0, Ordering::Relaxed);
                 bump_fold_epoch();
                 bump_cache_epoch();
@@ -575,6 +652,10 @@ impl LogStore {
 
     pub fn to_jsonl(&self) -> String {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let LogBackend::Postgres(store) = &self.backend {
+            return postgres::logged_result(postgres::export(store, None)).unwrap_or_default();
+        }
         let entries = self
             .with_conn(&guard, sql::select_all_asc)
             .unwrap_or_default();
@@ -583,6 +664,10 @@ impl LogStore {
 
     pub fn to_jsonl_where(&self, query: &Query) -> String {
         let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let LogBackend::Postgres(store) = &self.backend {
+            return postgres::logged_result(postgres::export(store, Some(query))).unwrap_or_default();
+        }
         let plan = sql::FilterPlan::of(query);
         let mut entries = self
             .with_conn(&guard, |conn| sql::select_matching_desc(conn, &plan))
@@ -594,7 +679,14 @@ impl LogStore {
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
         let guard = self.guard();
-        self.with_conn(&guard, sql::count_all).unwrap_or(0)
+        match &self.backend {
+            #[cfg(feature = "postgres-backend")]
+            LogBackend::Postgres(store) => {
+                postgres::logged_result(run_blocking(|| async { store.logs().len().await }))
+            }
+            LogBackend::Sqlite(_) => self.with_conn(&guard, sql::count_all),
+        }
+        .unwrap_or(0)
     }
 
     #[allow(dead_code)]
@@ -636,12 +728,16 @@ fn cutoff_ms(days: i64) -> i64 {
 fn render_jsonl(entries: &[LogEntry]) -> String {
     let mut text = String::new();
     for entry in entries {
-        if let Ok(line) = serde_json::to_string(entry) {
-            text.push_str(&line);
-            text.push('\n');
-        }
+        append_jsonl_line(&mut text, entry);
     }
     text
+}
+
+fn append_jsonl_line(text: &mut String, entry: &LogEntry) {
+    if let Ok(line) = serde_json::to_string(entry) {
+        text.push_str(&line);
+        text.push('\n');
+    }
 }
 
 pub struct NewEntry<'a> {

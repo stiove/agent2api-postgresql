@@ -4,7 +4,7 @@ use axum::{http::{header, HeaderValue}, response::{IntoResponse, Response}};
 use base64::Engine;
 use serde_json::{json, Value};
 
-use crate::server::{core::{blocking, tool_services::image_jobs::{self, ImageFile, ImageJob}}, db::Db, errors::GatewayError};
+use crate::server::{core::{blocking, tool_services::image_jobs::{missing_file, ImageFile, ImageJob, ImageJobStore}}, errors::GatewayError};
 
 pub(super) fn job_result(job: &ImageJob, base: &str, management: bool) -> Value {
     let mut result = job.result.clone().unwrap_or_else(|| json!({}));
@@ -43,14 +43,18 @@ pub(super) fn job_result(job: &ImageJob, base: &str, management: bool) -> Value 
     result
 }
 
-pub(super) async fn mcp_result(db: &Db, job: &ImageJob, base: &str, preview: bool) -> Result<Value, GatewayError> {
+pub(super) async fn mcp_result(db: &ImageJobStore, job: &ImageJob, base: &str, preview: bool) -> Result<Value, GatewayError> {
     let mut payload = job_result(job, base, false);
     let mut preview_content = None;
     if preview && job.state == "succeeded" {
         if let Some(id) = payload.pointer("/images/0/id").and_then(Value::as_str).map(str::to_string) {
             let db = db.clone();
+            let job_id = job.id.clone();
             let result = blocking::run(move || {
-                let (_, file) = image_jobs::read_file(&db, &id)?;
+                let (parent, file) = db.read_file(&id)?;
+                if parent.id != job_id {
+                    return Err(missing_file());
+                }
                 thumbnail(&file)
             }).await;
             match result {

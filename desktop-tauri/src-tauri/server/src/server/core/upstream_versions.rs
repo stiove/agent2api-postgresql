@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::Notify;
 
-use crate::server::core::update::website;
+use crate::server::core::{kv_cache::CacheStorage, update::website};
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::PostgresStore;
 use crate::server::errors::GatewayError;
 use crate::server::{config, logging};
 
@@ -42,7 +43,7 @@ struct CachedEntry {
 
 #[derive(Default)]
 struct State {
-    db: Option<Db>,
+    storage: CacheStorage,
     entries: BTreeMap<String, CachedEntry>,
     in_flight: HashSet<String>,
 }
@@ -86,53 +87,36 @@ pub fn valid_source_id(raw: &str) -> bool {
 }
 
 pub fn install(db: Option<Db>) {
-    let loaded = db
-        .as_ref()
-        .and_then(|db| {
-            db.with(|conn| {
-                conn.query_row("SELECT value FROM kv WHERE key = ?1", [CACHE_KV_KEY], |row| {
-                    row.get::<_, String>(0)
-                })
-                .optional()
-                .ok()
-                .flatten()
-            })
-        })
-        .flatten()
+    install_storage(CacheStorage::from(db));
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(db: PostgresStore) {
+    install_storage(CacheStorage::Postgres(db));
+}
+
+fn install_storage(storage: CacheStorage) {
+    let loaded = storage
+        .load(CACHE_KV_KEY)
         .filter(|text| text.len() <= 2 * 1024 * 1024)
         .and_then(|text| serde_json::from_str::<BTreeMap<String, CachedEntry>>(&text).ok())
         .unwrap_or_default();
 
     if let Ok(mut guard) = state().lock() {
-        guard.db = db;
+        guard.storage = storage;
         guard.entries = loaded;
         guard.in_flight.clear();
     }
 }
 
-fn persist_entries(db: Option<Db>, entries: &BTreeMap<String, CachedEntry>) {
-    let Some(db) = db else { return };
+fn persist_entries(storage: CacheStorage, entries: &BTreeMap<String, CachedEntry>) {
     let Ok(text) = serde_json::to_string(entries) else { return };
-    let _ = db.with(move |conn| {
-        conn.execute(
-            "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [CACHE_KV_KEY, &text],
-        )
-    });
+    storage.save(CACHE_KV_KEY, &text);
 }
 
-async fn persist_async(db: Option<Db>, entries: BTreeMap<String, CachedEntry>) {
-    let Some(db) = db else { return };
+async fn persist_async(storage: CacheStorage, entries: BTreeMap<String, CachedEntry>) {
     let Ok(text) = serde_json::to_string(&entries) else { return };
-    let _ = crate::server::core::blocking::run(move || {
-        db.with(move |conn| {
-            conn.execute(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [CACHE_KV_KEY, &text],
-            )
-        })
-    })
-    .await;
+    storage.save_async(CACHE_KV_KEY.to_string(), text).await;
 }
 
 pub fn configured_interval_from_raw(raw: &Map<String, Value>, source_id: &str) -> Option<i64> {
@@ -200,7 +184,7 @@ pub fn reschedule(source_id: &str, hours: i64) {
         } else {
             0
         };
-        (guard.db.clone(), guard.entries.clone())
+        (guard.storage.clone(), guard.entries.clone())
     };
     persist_entries(snapshot.0, &snapshot.1);
     wake();
@@ -354,11 +338,11 @@ fn apply_fetch_result(
     targets: &[String],
     fetched: &Result<BTreeMap<String, FetchedVersion>, String>,
     now: i64,
-) -> (Option<Db>, BTreeMap<String, CachedEntry>, Vec<(String, String)>, Option<String>) {
+) -> (CacheStorage, BTreeMap<String, CachedEntry>, Vec<(String, String)>, Option<String>) {
     let mut changes = Vec::new();
     let mut primary_error = None;
     let Ok(mut guard) = state().lock() else {
-        return (None, BTreeMap::new(), changes, Some("上游版本状态锁不可用".into()));
+        return (CacheStorage::Disabled, BTreeMap::new(), changes, Some("上游版本状态锁不可用".into()));
     };
     for source_id in targets {
         let interval_ms = effective_interval_hours(source_id).saturating_mul(3_600_000);
@@ -398,7 +382,7 @@ fn apply_fetch_result(
             }
         }
     }
-    (guard.db.clone(), guard.entries.clone(), changes, primary_error)
+    (guard.storage.clone(), guard.entries.clone(), changes, primary_error)
 }
 
 pub async fn sync_manual(source_id: &str) -> Result<Value, GatewayError> {
@@ -430,7 +414,7 @@ pub async fn sync_manual(source_id: &str) -> Result<Value, GatewayError> {
         let entry = guard.entries.entry(source_id.to_string()).or_default();
         entry.last_manual_at = now;
         entry.last_attempt_at = now;
-        (guard.db.clone(), guard.entries.clone())
+        (guard.storage.clone(), guard.entries.clone())
     };
     let _in_flight = InFlightGuard {
         sources: vec![source_id.to_string()],

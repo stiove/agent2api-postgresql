@@ -6,6 +6,8 @@ mod envelope;
 mod record;
 mod retained_json;
 mod transaction;
+#[cfg(feature = "postgres-backend")]
+pub(in crate::server::core::account_store) mod postgres;
 pub(in crate::server::core::account_store) mod rewards;
 pub(in crate::server::core::account_store) use transaction::CommitAttempt;
 
@@ -184,12 +186,7 @@ pub(in crate::server::core::account_store) fn read(
     let result = (|| {
         record::load_raw_into(&tx, key, stamp, &mut retained.raw)?;
         retained.raw.verify(&tx, stamp)?;
-        retained.fixed = Some(record::fixed_state(&retained.raw.value)?);
-        let fixed = retained.fixed.as_mut().ok_or_else(|| state_error(StateFailure::Unavailable))?;
-        let reserved = Memory::reserve()?;
-        retained.reading = Some(Snapshot { present: fixed.present, schema: fixed.schema, revision: fixed.revision,
-            memory: fixed.memory.take(), reserved });
-        Ok(())
+        read_loaded(retained)
     })();
     transaction::finish(tx, result, attempt)
 }
@@ -215,7 +212,7 @@ pub(in crate::server::core::account_store) fn clear(
     write(conn, key, stamp, snapshot, retained, attempt, WriteKind::Clear)
 }
 
-enum WriteKind<'a> { Unknown, Official(&'a OfficialDailyFact), Clear }
+pub(in crate::server::core::account_store) enum WriteKind<'a> { Unknown, Official(&'a OfficialDailyFact), Clear }
 
 fn write(
     conn: &mut Connection, key: &[u8; 32], stamp: &RowStamp, snapshot: &Snapshot,
@@ -228,71 +225,75 @@ fn write(
     let result = (|| {
         record::load_raw_into(&tx, key, stamp, &mut retained.raw)?;
         retained.raw.verify(&tx, stamp)?;
-        retained.fixed = Some(record::fixed_state(&retained.raw.value)?);
-        let fixed = retained.fixed.as_ref().ok_or_else(|| state_error(StateFailure::Unavailable))?;
-        if fixed.present != snapshot.present || fixed.schema != snapshot.schema
-            || fixed.revision != snapshot.revision || fixed.memory != snapshot.memory {
-            return Err(state_error(StateFailure::StateChanged));
-        }
-        let revision = match kind {
-            WriteKind::Clear => {
-                let expected = snapshot.reserved.local_copy();
-                if !fixed.present
-                    || fixed.memory.as_ref() != Some(&expected)
-                    || expected.day != snapshot.reserved.day
-                    || expected.official.is_some()
-                {
-                    return Err(state_error(StateFailure::CandidateChanged));
-                }
-                let raw = &mut retained.raw.value;
-                record::clear_fixed(raw, &mut retained.displaced, &mut retained.displaced_container)?;
-                record::update_raw(&tx, key, stamp, raw, &mut retained.output)?;
-                record::load_raw_into(&tx, key, stamp, &mut retained.written)?;
-                if &retained.written.value != raw { return Err(Error::Storage(StorageFailure::Write).into()); }
-                retained.written.verify(&tx, stamp)?;
-                retained.after = Some(record::fixed_state(&retained.written.value)?);
-                let after = retained.after.as_ref().ok_or_else(|| state_error(StateFailure::Unavailable))?;
-                if after.present || after.memory.is_some() {
-                    return Err(Error::Storage(StorageFailure::Write).into());
-                }
-                snapshot.revision
-            }
-            WriteKind::Unknown | WriteKind::Official(_) => {
-                let desired = retained.desired.as_ref().ok_or_else(|| state_error(StateFailure::CandidateChanged))?;
-                match kind {
-                    WriteKind::Unknown => {
-                        if fixed.memory.as_ref().is_some_and(|memory| memory.day == snapshot.reserved.day && memory.official.is_some())
-                            || desired.official.is_some() { return Err(state_error(StateFailure::OfficialAlreadyConfirmed)); }
-                        if desired != &snapshot.reserved { return Err(state_error(StateFailure::CandidateChanged)); }
-                    }
-                    WriteKind::Official(fact) => {
-                        if !desired.matches_official(fact) || desired.receipt_id != snapshot.reserved.receipt_id
-                            || desired.snapshot_at != snapshot.reserved.snapshot_at || desired.day != snapshot.reserved.day {
-                            return Err(state_error(StateFailure::CandidateChanged));
-                        }
-                    }
-                    WriteKind::Clear => unreachable!(),
-                }
-                let revision = snapshot.revision.checked_add(1).ok_or_else(|| state_error(StateFailure::RevisionExhausted))?;
-                // desired只借这个字段，其它工作槽分别借用，不能通过整个retained丢弃原快照/事实。
-                let raw = &mut retained.raw.value;
-                record::put_fixed(raw, &mut retained.entry, &mut retained.displaced, &mut retained.displaced_container)?;
-                record::update_raw(&tx, key, stamp, raw, &mut retained.output)?;
-                record::load_raw_into(&tx, key, stamp, &mut retained.written)?;
-                if &retained.written.value != raw { return Err(Error::Storage(StorageFailure::Write).into()); }
-                retained.written.verify(&tx, stamp)?;
-                retained.after = Some(record::fixed_state(&retained.written.value)?);
-                let after = retained.after.as_ref().ok_or_else(|| state_error(StateFailure::Unavailable))?;
-                if !after.present || after.schema != SCHEMA || after.revision != revision
-                    || after.memory.as_ref() != Some(desired) {
-                    return Err(Error::Storage(StorageFailure::Write).into());
-                }
-                revision
-            }
-        };
+        let revision = prepare_write(retained, snapshot, &kind)?;
+        record::update_raw(&tx, key, stamp, &retained.raw.value, &mut retained.output)?;
+        record::load_raw_into(&tx, key, stamp, &mut retained.written)?;
+        retained.written.verify(&tx, stamp)?;
+        verify_write(retained, revision, &kind)?;
         Ok(revision)
     })();
     transaction::finish(tx, result, attempt)
+}
+
+fn read_loaded(retained: &mut RetainedValues) -> Result<(), StateError> {
+    retained.fixed = Some(record::fixed_state(&retained.raw.value)?);
+    let fixed = retained.fixed.as_mut().ok_or_else(|| state_error(StateFailure::Unavailable))?;
+    let reserved = Memory::reserve()?;
+    retained.reading = Some(Snapshot { present: fixed.present, schema: fixed.schema, revision: fixed.revision,
+        memory: fixed.memory.take(), reserved });
+    Ok(())
+}
+
+fn prepare_write(
+    retained: &mut RetainedValues, snapshot: &Snapshot, kind: &WriteKind<'_>,
+) -> Result<u64, StateError> {
+    retained.fixed = Some(record::fixed_state(&retained.raw.value)?);
+    let fixed = retained.fixed.as_ref().ok_or_else(|| state_error(StateFailure::Unavailable))?;
+    if fixed.present != snapshot.present || fixed.schema != snapshot.schema
+        || fixed.revision != snapshot.revision || fixed.memory != snapshot.memory {
+        return Err(state_error(StateFailure::StateChanged));
+    }
+    let raw = &mut retained.raw.value;
+    if matches!(kind, WriteKind::Clear) {
+        let expected = snapshot.reserved.local_copy();
+        if !fixed.present || fixed.memory.as_ref() != Some(&expected)
+            || expected.day != snapshot.reserved.day || expected.official.is_some() {
+            return Err(state_error(StateFailure::CandidateChanged));
+        }
+        record::clear_fixed(raw, &mut retained.displaced, &mut retained.displaced_container)?;
+        return Ok(snapshot.revision);
+    }
+    let desired = retained.desired.as_ref().ok_or_else(|| state_error(StateFailure::CandidateChanged))?;
+    match kind {
+        WriteKind::Unknown => {
+            if fixed.memory.as_ref().is_some_and(|memory| memory.day == snapshot.reserved.day && memory.official.is_some())
+                || desired.official.is_some() { return Err(state_error(StateFailure::OfficialAlreadyConfirmed)); }
+            if desired != &snapshot.reserved { return Err(state_error(StateFailure::CandidateChanged)); }
+        }
+        WriteKind::Official(fact) => {
+            if !desired.matches_official(fact) || desired.receipt_id != snapshot.reserved.receipt_id
+                || desired.snapshot_at != snapshot.reserved.snapshot_at || desired.day != snapshot.reserved.day {
+                return Err(state_error(StateFailure::CandidateChanged));
+            }
+        }
+        WriteKind::Clear => unreachable!(),
+    }
+    let revision = snapshot.revision.checked_add(1).ok_or_else(|| state_error(StateFailure::RevisionExhausted))?;
+    record::put_fixed(raw, &mut retained.entry, &mut retained.displaced, &mut retained.displaced_container)?;
+    Ok(revision)
+}
+
+fn verify_write(retained: &mut RetainedValues, revision: u64, kind: &WriteKind<'_>) -> Result<(), StateError> {
+    if retained.written.value != retained.raw.value { return Err(Error::Storage(StorageFailure::Write).into()); }
+    retained.after = Some(record::fixed_state(&retained.written.value)?);
+    let after = retained.after.as_ref().ok_or_else(|| state_error(StateFailure::Unavailable))?;
+    let exact = match kind {
+        WriteKind::Clear => !after.present && after.memory.is_none(),
+        _ => after.present && after.schema == SCHEMA && after.revision == revision
+            && after.memory.as_ref() == retained.desired.as_ref(),
+    };
+    if !exact { return Err(Error::Storage(StorageFailure::Write).into()); }
+    Ok(())
 }
 
 pub(in crate::server::core::account_store) fn public_status(entry: &Value) -> Option<Value> {

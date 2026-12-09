@@ -4,7 +4,8 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::server::{config, db::Db};
+use crate::server::core::account_store::AccountStore;
+use crate::server::config;
 
 const KEY: &str = "pluginDesktopClients";
 const SHARED_AGY_PATH_KEY: &str = "plugin.antigravity.agyPath";
@@ -125,11 +126,42 @@ pub fn parse_args(raw: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-pub fn read(db: &Db, provider: &str, client: &str) -> Result<Setting, String> {
+fn decode_settings(text: Option<&str>) -> Result<Settings, String> {
+    text.map(serde_json::from_str).transpose()
+        .map(Option::unwrap_or_default).map_err(|_| "本机客户端设置格式无效".into())
+}
+
+fn select(settings: &Settings, provider: &str, client: &str) -> Setting {
+    settings.get(provider).and_then(|clients| clients.get(client)).cloned().unwrap_or_default()
+}
+
+fn encode_settings(text: Option<&str>, provider: &str, client: &str, setting: &Setting, expected: &Setting) -> Result<String, String> {
+    let mut settings = decode_settings(text)?;
+    if &select(&settings, provider, client) != expected {
+        return Err("本机客户端设置已变化，请重新确认".into());
+    }
+    settings.entry(provider.into()).or_default().insert(client.into(), setting.clone());
+    let value = serde_json::to_string(&settings).map_err(|_| "本机客户端设置无法编码")?;
+    if value.len() > 256 * 1024 { return Err("本机客户端设置过多".into()); }
+    Ok(value)
+}
+
+pub fn read(store: &AccountStore, provider: &str, client: &str) -> Result<Setting, String> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = store.postgres() {
+        let text = crate::server::db::postgres::run_blocking(|| db.reserved_value(KEY))
+            .map_err(|_| "本机客户端设置不可读")?;
+        let mut setting = select(&decode_settings(text.as_deref())?, provider, client);
+        if uses_shared_agy_path(provider, client) {
+            setting.path = read_shared_agy_path();
+        }
+        return Ok(setting);
+    }
+    let db = store.database().ok_or("本机客户端设置数据库不可用")?;
     let mut setting = db.with(|conn| -> Result<Setting, String> {
-        let text: Option<String> = conn.query_row("SELECT value FROM kv WHERE key=?1", [KEY], |row| row.get(0)).optional().map_err(|_| "本机客户端设置不可读")?;
-        let settings: Settings = text.map(|text| serde_json::from_str(&text)).transpose().map_err(|_| "本机客户端设置格式无效")?.unwrap_or_default();
-        Ok(settings.get(provider).and_then(|clients| clients.get(client)).cloned().unwrap_or_default())
+        let text: Option<String> = conn.query_row("SELECT value FROM kv WHERE key=?1", [KEY], |row| row.get(0))
+            .optional().map_err(|_| "本机客户端设置不可读")?;
+        Ok(select(&decode_settings(text.as_deref())?, provider, client))
     }).ok_or("本机客户端设置数据库不可用")??;
     if uses_shared_agy_path(provider, client) {
         setting.path = read_shared_agy_path();
@@ -137,53 +169,47 @@ pub fn read(db: &Db, provider: &str, client: &str) -> Result<Setting, String> {
     Ok(setting)
 }
 
-pub fn save(db: &Db, provider: &str, client: &str, setting: Setting, expected: &Setting) -> Result<(), String> {
+pub fn save(store: &AccountStore, provider: &str, client: &str, setting: Setting, expected: &Setting) -> Result<(), String> {
     if uses_shared_agy_path(provider, client) {
-        let current = read(db, provider, client)?;
-        if &current != expected {
+        if &read(store, provider, client)? != expected {
             return Err("本机客户端设置已变化，请重新确认".into());
         }
         let next_path = setting.path.trim().to_string();
-        let saved = config::update_raw_fields(|raw| {
+        if !config::update_raw_fields(|raw| {
             if next_path.is_empty() {
                 raw.remove(SHARED_AGY_PATH_KEY);
             } else {
                 raw.insert(SHARED_AGY_PATH_KEY.to_string(), Value::String(next_path.clone()));
             }
-        });
-        if !saved {
+        }) {
             return Err("客户端路径保存失败".into());
         }
-        // 顺手清理旧的独立存储项，避免同一客户端同时存在两份配置。
-        let _ = db.with_mut(|conn| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).ok()?;
-            let text: Option<String> = tx.query_row("SELECT value FROM kv WHERE key=?1", [KEY], |row| row.get(0)).optional().ok()?;
-            let mut settings: Settings = text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-            if let Some(clients) = settings.get_mut(provider) {
-                if clients.remove(client).is_some() {
-                    if clients.is_empty() {
-                        settings.remove(provider);
-                    }
-                    if let Ok(value) = serde_json::to_string(&settings) {
-                        let _ = tx.execute("INSERT INTO kv (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [KEY, &value]);
-                        let _ = tx.commit();
-                    }
-                }
-            }
-            Some(())
-        });
         return Ok(());
     }
+    #[cfg(feature = "postgres-backend")]
+    if let Some(db) = store.postgres() {
+        return crate::server::db::postgres::run_blocking(|| async {
+            for _ in 0..3 {
+                let previous = db.reserved_value(KEY).await.map_err(|_| "本机客户端设置不可读")?;
+                let value = encode_settings(previous.as_deref(), provider, client, &setting, expected)?;
+                if db.compare_reserved_value(KEY, previous.as_deref(), &value).await
+                    .map_err(|_| "本机客户端设置保存结果未确认")?
+                {
+                    return Ok(());
+                }
+            }
+            Err("本机客户端设置已变化，请重新确认".into())
+        });
+    }
+    let db = store.database().ok_or("本机客户端设置数据库不可用")?;
     db.with_mut(|conn| {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| "本机客户端设置无法保存")?;
-        let text: Option<String> = tx.query_row("SELECT value FROM kv WHERE key=?1", [KEY], |row| row.get(0)).optional().map_err(|_| "本机客户端设置不可读")?;
-        let mut settings: Settings = text.map(|text| serde_json::from_str(&text)).transpose().map_err(|_| "本机客户端设置格式无效")?.unwrap_or_default();
-        let current = settings.get(provider).and_then(|clients| clients.get(client)).cloned().unwrap_or_default();
-        if &current != expected { return Err("本机客户端设置已变化，请重新确认".into()); }
-        settings.entry(provider.into()).or_default().insert(client.into(), setting);
-        let value = serde_json::to_string(&settings).map_err(|_| "本机客户端设置无法编码")?;
-        if value.len() > 256 * 1024 { return Err("本机客户端设置过多".into()); }
-        tx.execute("INSERT INTO kv (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [KEY, &value]).map_err(|_| "本机客户端设置保存失败")?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "本机客户端设置无法保存")?;
+        let text: Option<String> = tx.query_row("SELECT value FROM kv WHERE key=?1", [KEY], |row| row.get(0))
+            .optional().map_err(|_| "本机客户端设置不可读")?;
+        let value = encode_settings(text.as_deref(), provider, client, &setting, expected)?;
+        tx.execute("INSERT INTO kv (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [KEY, &value])
+            .map_err(|_| "本机客户端设置保存失败")?;
         tx.commit().map_err(|_| "本机客户端设置保存结果未确认".to_string())
     }).ok_or("本机客户端设置数据库不可用")?
 }

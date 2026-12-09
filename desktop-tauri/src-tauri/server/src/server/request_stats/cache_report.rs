@@ -10,7 +10,7 @@ use super::source::UsageAccum;
 use super::source_report::usage_json;
 
 #[derive(Clone, Debug)]
-pub(super) struct SummaryRow {
+pub(crate) struct SummaryRow {
     pub ts: i64,
     pub model: String,
     pub upstream_model: String,

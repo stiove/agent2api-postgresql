@@ -1,18 +1,12 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde_json::{json, Value};
 
-use super::{database, TaskState};
+use super::snapshot::{States, StoredStates, KV_KEY, RECOVERY_KEY};
+use super::TaskState;
+use crate::server::db::Db;
 use crate::server::logging;
-
-const KV_KEY: &str = "backgroundTaskState";
-// 本机诊断快照不参与配置或云同步；只保留最近一次，避免无限增长。
-const RECOVERY_KEY: &str = "backgroundTaskStateRecovery";
-
-type States = HashMap<String, TaskState>;
 
 struct CachedStates {
     file: PathBuf,
@@ -53,80 +47,16 @@ fn lookup_cache(file: &std::path::Path, data_version: i64) -> Option<Arc<States>
         .map(|entry| Arc::clone(&entry.states))
 }
 
-/// 清理历史 `pluginOperation:*` 记录中残留的内联 `pack.icon` 与大字段，
-/// 避免单条 `backgroundTaskState` 因几十条已完成安装记录里的重复图标持续膨胀。
-fn compact_operation_entry(key: &str, state: &mut TaskState) -> bool {
-    if !key.starts_with("pluginOperation:") {
-        return false;
-    }
-    let Some(pack) = state
-        .value
-        .as_mut()
-        .and_then(|v| v.get_mut("result"))
-        .and_then(|v| v.get_mut("pack"))
-        .and_then(Value::as_object_mut)
-    else {
-        return false;
-    };
-    let mut changed = false;
-    for heavy in ["icon", "wasmOrigins", "wasmRequires", "description", "startup", "host", "ui"] {
-        if pack.remove(heavy).is_some() {
-            changed = true;
-        }
-    }
-    changed
-}
-
-#[derive(Default)]
-struct StoredStates {
-    states: States,
-    damaged: Option<Damage>,
-    migrated: bool,
-}
-
-struct Damage {
-    raw: String,
-    error: String,
-}
-
 fn read_states(conn: &Connection) -> Result<StoredStates, String> {
     let text: Option<String> = conn
         .query_row("SELECT value FROM kv WHERE key = ?1", [KV_KEY], |row| row.get(0))
         .optional()
         .map_err(|error| format!("读取任务状态失败: {error}"))?;
-    let Some(text) = text else { return Ok(StoredStates::default()) };
-    let mut stored = match serde_json::from_str::<States>(&text) {
-        Ok(states) => StoredStates { states, ..StoredStates::default() },
-        Err(error) => {
-            let states = match serde_json::from_str::<serde_json::Map<String, Value>>(&text) {
-                Ok(entries) => entries
-                    .into_iter()
-                    .filter_map(|(key, value)| {
-                        serde_json::from_value::<TaskState>(value).ok().map(|state| (key, state))
-                    })
-                    .collect(),
-                Err(_) => States::new(),
-            };
-            StoredStates { states, damaged: Some(Damage { raw: text, error: error.to_string() }), migrated: false }
-        }
-    };
-    for (key, state) in &mut stored.states {
-        if source_managed(key) {
-            stored.migrated |= state.use_source_backoff();
-        }
-        stored.migrated |= compact_operation_entry(key, state);
-    }
-    Ok(stored)
+    Ok(StoredStates::decode(text))
 }
 
-fn source_managed(key: &str) -> bool {
-    ["updateCheck:", "pluginCatalog:", "pluginRequirement:", "pluginGithub:"]
-        .iter().any(|prefix| key.starts_with(prefix))
-}
-
-fn write_states(conn: &Connection, states: &States) -> Result<(), String> {
-    let text = serde_json::to_string(states)
-        .map_err(|error| format!("编码任务状态失败: {error}"))?;
+fn write_states(conn: &Connection, stored: &StoredStates) -> Result<(), String> {
+    let text = stored.encode()?;
     conn.execute(
         "INSERT INTO kv (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -137,14 +67,7 @@ fn write_states(conn: &Connection, states: &States) -> Result<(), String> {
 }
 
 fn preserve_damage(tx: &Transaction<'_>, stored: &StoredStates) -> Result<Option<String>, String> {
-    let Some(damage) = &stored.damaged else { return Ok(None) };
-    let snapshot = serde_json::to_string(&json!({
-        "recoveredAt": logging::now_ms(),
-        "error": damage.error,
-        "raw": damage.raw,
-        "retainedTasks": stored.states.len(),
-    }))
-    .map_err(|error| format!("编码损坏任务状态备份失败: {error}"))?;
+    let Some(snapshot) = stored.recovery_record(logging::now_ms())? else { return Ok(None) };
     tx.execute(
         "INSERT INTO kv (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -163,8 +86,7 @@ fn log_recovery(message: Option<String>) {
     }
 }
 
-pub(super) fn read_all_shared() -> Result<Arc<States>, String> {
-    let db = database()?;
+pub(super) fn read_all_shared(db: &Db) -> Result<Arc<States>, String> {
     let file = db.file().to_path_buf();
     enum ReadOutcome {
         Hit(Arc<States>),
@@ -178,7 +100,7 @@ pub(super) fn read_all_shared() -> Result<Arc<States>, String> {
                 return Ok::<_, String>(ReadOutcome::Hit(hit));
             }
             let stored = read_states(conn)?;
-            if stored.damaged.is_none() && !stored.migrated {
+            if !stored.needs_write() {
                 let shared = Arc::new(stored.states);
                 update_cache(file.clone(), version, Arc::clone(&shared));
                 return Ok(ReadOutcome::Clean(shared));
@@ -198,8 +120,8 @@ pub(super) fn read_all_shared() -> Result<Arc<States>, String> {
             // 读锁交还后其他实例可能已修复或更新，必须在写事务内重新读取。
             let stored = read_states(&tx)?;
             let recovered = preserve_damage(&tx, &stored)?;
-            if recovered.is_some() || stored.migrated {
-                write_states(&tx, &stored.states)?;
+            if stored.needs_write() {
+                write_states(&tx, &stored)?;
             }
             tx.commit().map_err(|error| format!("提交任务状态失败: {error}"))?;
             let version = query_data_version(conn);
@@ -213,10 +135,10 @@ pub(super) fn read_all_shared() -> Result<Arc<States>, String> {
 }
 
 pub(super) fn change(
+    db: &Db,
     key: &str,
     mutate: impl FnOnce(&mut TaskState),
 ) -> Result<TaskState, String> {
-    let db = database()?;
     let file = db.file().to_path_buf();
     let (result, recovered) = db
         .with_mut(|conn| {
@@ -225,14 +147,8 @@ pub(super) fn change(
                 .map_err(|error| format!("锁定任务状态失败: {error}"))?;
             let mut stored = read_states(&tx)?;
             let recovered = preserve_damage(&tx, &stored)?;
-            let state = stored.states.entry(key.to_string()).or_default();
-            if source_managed(key) {
-                state.use_source_backoff();
-            }
-            mutate(state);
-            compact_operation_entry(key, state);
-            let result = state.clone();
-            write_states(&tx, &stored.states)?;
+            let result = stored.change(key, mutate);
+            write_states(&tx, &stored)?;
             tx.commit().map_err(|error| format!("提交任务状态失败: {error}"))?;
             let version = query_data_version(conn);
             update_cache(file.clone(), version, Arc::new(stored.states));

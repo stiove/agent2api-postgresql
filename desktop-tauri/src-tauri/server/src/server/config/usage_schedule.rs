@@ -291,7 +291,7 @@ pub fn usage_schedule_settings() -> UsageScheduleSettings {
     UsageScheduleSettings::default()
 }
 
-/// 应用已校验的部分更新并写盘，返回是否落库成功（内存快照始终更新）。
+/// 应用已校验的部分更新并写盘，返回是否落库成功。PostgreSQL 提交后才发布内存快照。
 pub fn set_usage_schedule(patch: UsageSchedulePatch) -> bool {
     super::update(|config| {
         let next = config.usage_schedule.apply(patch);

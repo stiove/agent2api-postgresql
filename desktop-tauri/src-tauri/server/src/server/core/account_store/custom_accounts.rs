@@ -179,13 +179,13 @@ impl AccountStore {
         }
 
         let _guard = self.guard();
-        let existing = self.with_conn(&_guard, |conn| identity::existing(conn, provider_id, &api_key))?;
+        let (existing, revision) = self.custom_account_for_upsert(&_guard, provider_id, &api_key)?;
         let id = match existing.as_ref() {
             Some(record) => record.id().to_string(),
             None => {
                 let id = identity::new_id(provider_id, &api_key)
                     .map_err(|error| AccountStoreError::new(error, 500))?;
-                if self.with_conn(&_guard, |conn| sql::load_by_id(conn, &id))?.is_some() {
+                if self.custom_account_id_exists(&_guard, &id)? {
                     return Err(AccountStoreError::new(
                         format!("账号 id「{id}」已被占用，请重试或检查已有记录"),
                         409,
@@ -233,9 +233,7 @@ impl AccountStore {
                 // 号段取全部账号：优先级全局唯一（所有家共用一条队列，见
                 // `account_store` 模块头）。查询失败（库不可用）回落到默认号段，
                 // 与 cline 的兜底一致。
-                let used = self
-                    .with_conn(&_guard, |conn| sql::priorities_all(conn))
-                    .unwrap_or_default();
+                let used = self.used_account_priorities(&_guard, &id).unwrap_or_default();
                 next_free_priority(&used)
             });
 
@@ -345,7 +343,7 @@ impl AccountStore {
         let saved = StoredAccount::from_map(fields);
         // 单行落地：`put` = DELETE + INSERT（更新既有记录时它落到列表末尾，
         // 与旧实现 retain + push 的结果一致，见 `sql::put`）
-        self.with_conn(&_guard, |conn| sql::put(conn, &saved))?;
+        self.save_account_replacement(&_guard, &saved, revision)?;
         logging::log_with_level(
             "[Accounts]",
             &format!(
@@ -364,6 +362,43 @@ impl AccountStore {
         })
     }
 
+    fn custom_account_for_upsert(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        provider: &str,
+        key: &str,
+    ) -> Result<(Option<StoredAccount>, Option<i64>), AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            if key.is_empty() {
+                return Ok((None, None));
+            }
+            let existing = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().find_by_provider(provider, |record| {
+                    identity::matches_api_key(record, key)
+                }).await
+            }).map_err(|error| AccountStoreError::new(error, 500))?;
+            return Ok(match existing {
+                Some(row) => (Some(row.record), Some(row.revision)),
+                None => (None, None),
+            });
+        }
+        let record = self.with_conn(guard, |conn| identity::existing(conn, provider, key))?;
+        Ok((record, None))
+    }
+
+    fn custom_account_id_exists(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        id: &str,
+    ) -> Result<bool, AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if self.postgres().is_some() {
+            return Ok(self.account_for_write(guard, id)?.is_some());
+        }
+        self.with_conn(guard, |conn| sql::load_by_id(conn, id).map(|record| record.is_some()))
+    }
+
     /// 删除某个自定义提供商名下的**全部账号**，返回删除条数。
     ///
     /// 只服务级联删除（`custom_providers::remove` 在删掉提供商之前调用它）：
@@ -374,6 +409,19 @@ impl AccountStore {
     pub fn remove_custom_accounts(&self, provider_id: &str) -> Result<usize, AccountStoreError> {
         let provider_id = provider_id.trim();
         let _guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                let repo = store.accounts();
+                let accounts = repo.list_by_provider(provider_id).await
+                    .map_err(|error| AccountStoreError::new(error, 500))?;
+                if !accounts.is_empty() {
+                    let targets: Vec<_> = accounts.iter().map(|row| (row.record.id(), row.revision)).collect();
+                    repo.delete_batch(&targets).await?;
+                }
+                Ok(accounts.len())
+            });
+        }
         let records = self.with_conn(&_guard, |conn| sql::load_by_provider(conn, provider_id))?;
         let mut removed = 0usize;
         for record in &records {
@@ -407,9 +455,9 @@ impl AccountStore {
             return Ok(Vec::new());
         }
         let _guard = self.guard();
-        let records = self.records_for_provider(&_guard, provider_id);
+        let records = self.custom_records_for_edit(&_guard, provider_id)?;
         let mut cleared: Vec<String> = Vec::new();
-        for mut record in records {
+        for (mut record, revision) in records {
             let Some(current) = record
                 .fields()
                 .get("baseUrl")
@@ -425,10 +473,25 @@ impl AccountStore {
             let name = record.name();
             record.remove("baseUrl");
             record.set_updated_at(logging::now_ms());
-            self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+            self.save_account_edit(&_guard, &record, revision)?;
             cleared.push(name);
         }
         Ok(cleared)
+    }
+
+    fn custom_records_for_edit(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        provider: &str,
+    ) -> Result<Vec<(StoredAccount, Option<i64>)>, AccountStoreError> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            let records = crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().list_by_provider(provider).await
+            }).map_err(|error| AccountStoreError::new(error, 500))?;
+            return Ok(records.into_iter().map(|row| (row.record, Some(row.revision))).collect());
+        }
+        Ok(self.records_for_provider(guard, provider).into_iter().map(|record| (record, None)).collect())
     }
 
     /// 改一条自定义账号的 **baseUrl 覆盖项**（`PATCH /api/accounts` 的
@@ -448,9 +511,7 @@ impl AccountStore {
     ) -> Result<Vec<String>, AccountStoreError> {
         let id = id.trim();
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
-            return Err(AccountStoreError::not_found("账号不存在"));
-        };
+        let (mut record, revision) = self.load_for_edit(&_guard, id)?;
         if !record.provider().starts_with(custom_providers::ID_PREFIX) {
             return Err(AccountStoreError::bad_request(
                 "只有自定义提供商的账号有上游地址覆盖项",
@@ -497,7 +558,7 @@ impl AccountStore {
         };
         record.set_updated_at(logging::now_ms());
         let name = record.name();
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        self.save_account_edit(&_guard, &record, revision)?;
         logging::log_with_level(
             "[Accounts]",
             &format!("🌐 自定义账号上游地址已更新: {name}（{change}）"),
@@ -590,9 +651,7 @@ impl AccountStore {
             return Err(AccountStoreError::bad_request("请求内容必须是 JSON 对象"));
         };
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
-            return Err(AccountStoreError::not_found("账号不存在"));
-        };
+        let (mut record, revision) = self.load_for_edit(&_guard, id)?;
         if !record.provider().starts_with(custom_providers::ID_PREFIX) {
             return Err(AccountStoreError::bad_request(
                 "只有自定义提供商的账号有 API Key / 无需鉴权这两项",
@@ -674,7 +733,7 @@ impl AccountStore {
         // 改凭证不动顺序、不改启用状态：原地更新（与 token 回写同一条路径）
         record.set_updated_at(logging::now_ms());
         let name = record.name();
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        self.save_account_edit(&_guard, &record, revision)?;
         logging::log_with_level(
             "[Accounts]",
             &format!("🔑 自定义账号凭证已更新: {name}（{}）", changes.join("，")),
@@ -724,9 +783,7 @@ impl AccountStore {
             return Err(AccountStoreError::bad_request("请求内容必须是 JSON 对象"));
         };
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
-            return Err(AccountStoreError::not_found("账号不存在"));
-        };
+        let (mut record, revision) = self.load_for_edit(&_guard, id)?;
         let provider = record.provider();
         if !provider.starts_with(custom_providers::ID_PREFIX) {
             return Err(AccountStoreError::bad_request(
@@ -759,7 +816,7 @@ impl AccountStore {
         }
         record.set_updated_at(logging::now_ms());
         let name = record.name();
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        self.save_account_edit(&_guard, &record, revision)?;
         logging::log_with_level(
             "[Accounts]",
             &format!("🔎 自定义账号余额查询配置已更新: {name}（{}）", changes.join("，")),
@@ -779,9 +836,7 @@ impl AccountStore {
         expires_at_ms: i64,
     ) -> Result<(), AccountStoreError> {
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id.trim()) else {
-            return Err(AccountStoreError::not_found("账号不存在"));
-        };
+        let (mut record, revision) = self.load_for_edit(&_guard, id.trim())?;
         let mut query = record
             .fields()
             .get("balanceQuery")
@@ -798,8 +853,7 @@ impl AccountStore {
         );
         record.set("balanceQuery", Value::Object(query));
         record.set_updated_at(logging::now_ms());
-        let _ = self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
-        Ok(())
+        self.save_account_edit(&_guard, &record, revision)
     }
 }
 

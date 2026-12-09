@@ -46,6 +46,7 @@
 //! —— `std::sync::Mutex` 不可重入，在闭包里打日志会当场死锁。本模块的日志
 //! 一律在闭包之外打（`now_ms` 只读时钟，不算 IO）。
 
+pub(crate) mod snapshot;
 mod storage;
 
 use std::collections::HashMap;
@@ -56,8 +57,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use self::storage::change;
 use crate::server::db::Db;
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::{run_blocking, PostgresStore};
 use crate::server::logging;
 
 /// 执行占位的租约时长：心跳每 30 秒续一次，留三倍余量。
@@ -70,7 +72,13 @@ const LEASE_MS: i64 = 90_000;
 /// 失败退避的上限（一天）：上游长期不可用时也要保证每天试一次，
 /// 否则「上游恢复了我却还在等」会变成需要重启才能恢复的故障。
 const MAX_BACKOFF_MS: i64 = 24 * 60 * 60_000;
-static DB: OnceLock<Option<Db>> = OnceLock::new();
+enum TaskStateStore {
+    Sqlite(Db),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(PostgresStore),
+}
+
+static STORE: OnceLock<Option<TaskStateStore>> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -101,7 +109,11 @@ pub struct TaskState {
 
 impl TaskState {
     pub fn running(&self) -> bool {
-        !self.owner.is_empty() && self.lease_until > logging::now_ms()
+        self.running_at(logging::now_ms())
+    }
+
+    fn running_at(&self, now: i64) -> bool {
+        !self.owner.is_empty() && self.lease_until > now
     }
 
     pub fn due_at(&self) -> i64 {
@@ -158,14 +170,52 @@ impl TaskState {
         self.retry_at = (self.retry_at - shift).max(0);
         self.lease_until = (self.lease_until - shift).max(0);
     }
+
+    pub(crate) fn claim_at(
+        &mut self,
+        now: i64,
+        owner: &str,
+        interval_ms: i64,
+        manual: bool,
+        backoff: ManualBackoff,
+        min_gap_ms: i64,
+    ) -> bool {
+        self.adjust_clock(now);
+        let earliest = self.last_attempt_at.saturating_add(min_gap_ms);
+        let cooling = self.retry_at > now && !(manual && backoff == ManualBackoff::Bypass);
+        if self.running_at(now) || now < earliest || cooling || (!manual && now < self.next_run_at) {
+            return false;
+        }
+        self.last_attempt_at = now;
+        self.interval_ms = interval_ms;
+        self.next_run_at = now.saturating_add(interval_ms);
+        self.lease_until = now.saturating_add(LEASE_MS);
+        self.owner = owner.to_owned();
+        true
+    }
+}
+
+pub(crate) fn new_owner(now: i64) -> String {
+    format!(
+        "{}-{now}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub fn install(db: Option<Db>) {
-    let _ = DB.set(db);
+    let _ = STORE.set(db.map(TaskStateStore::Sqlite));
 }
 
-fn database() -> Result<&'static Db, String> {
-    DB.get()
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: PostgresStore) -> Result<(), String> {
+    STORE
+        .set(Some(TaskStateStore::Postgres(store)))
+        .map_err(|_| "任务状态数据库已初始化".to_string())
+}
+
+fn database() -> Result<&'static TaskStateStore, String> {
+    STORE.get()
         .and_then(Option::as_ref)
         .ok_or_else(|| "任务状态数据库不可用，未发送后台请求".to_string())
 }
@@ -179,14 +229,28 @@ pub fn read_all() -> Result<HashMap<String, TaskState>, String> {
 }
 
 pub fn read_all_shared() -> Result<std::sync::Arc<HashMap<String, TaskState>>, String> {
-    storage::read_all_shared()
+    match database()? {
+        TaskStateStore::Sqlite(db) => storage::read_all_shared(db),
+        #[cfg(feature = "postgres-backend")]
+        TaskStateStore::Postgres(db) => {
+            run_blocking(|| async { db.tasks().read_all().await }).map(std::sync::Arc::new)
+        }
+    }
+}
+
+fn change(key: &str, mutate: impl FnOnce(&mut TaskState) + Send) -> Result<TaskState, String> {
+    match database()? {
+        TaskStateStore::Sqlite(db) => storage::change(db, key, mutate),
+        #[cfg(feature = "postgres-backend")]
+        TaskStateStore::Postgres(db) => run_blocking(|| async { db.tasks().update(key, mutate).await }),
+    }
 }
 
 pub fn store_value(key: &str, value: Value) -> Result<(), String> {
     change(key, |state| state.value = Some(value)).map(|_| ())
 }
 
-pub(crate) fn update_value(key: &str, update: impl FnOnce(&mut Value)) -> Result<Value, String> {
+pub(crate) fn update_value(key: &str, update: impl FnOnce(&mut Value) + Send) -> Result<Value, String> {
     change(key, |state| update(state.value.get_or_insert(Value::Null)))
         .map(|state| state.value.unwrap_or(Value::Null))
 }
@@ -290,30 +354,17 @@ pub fn claim(
     backoff: ManualBackoff,
     min_gap_ms: i64,
 ) -> Result<Claim, String> {
-    let now = logging::now_ms();
-    let owner = format!(
-        "{}-{now}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut acquired = false;
+    let mut claimed_owner = None;
     let state = change(key, |state| {
-        state.adjust_clock(now);
-        let earliest = state.last_attempt_at.saturating_add(min_gap_ms);
-        let cooling = state.retry_at > now && !(manual && backoff == ManualBackoff::Bypass);
-        if state.running() || now < earliest || cooling || (!manual && now < state.next_run_at) {
-            return;
+        let now = logging::now_ms();
+        let owner = new_owner(now);
+        if state.claim_at(now, &owner, interval_ms, manual, backoff, min_gap_ms) {
+            claimed_owner = Some(owner);
         }
-        acquired = true;
-        state.last_attempt_at = now;
-        state.interval_ms = interval_ms;
-        state.next_run_at = now.saturating_add(interval_ms);
-        state.lease_until = now.saturating_add(LEASE_MS);
-        state.owner = owner.clone();
     })?;
-    if !acquired {
+    let Some(owner) = claimed_owner else {
         return Ok(Claim::Deferred(state));
-    }
+    };
     let heartbeat_key = key.to_string();
     let heartbeat_owner = owner.clone();
     let heartbeat = crate::spawn_task(async move {

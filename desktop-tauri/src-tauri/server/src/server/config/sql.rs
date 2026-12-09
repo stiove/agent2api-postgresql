@@ -19,15 +19,8 @@
 //! `"zh-CN"`），与 `config.json` 里的写法一一对应 —— 排障时把库里的值直接
 //! 贴进配置文件就能比对（约定见 `db::schema` 模块头）。
 //!
-//! ── 为什么一半函数收 `&Connection`、一半收 `&Db` ─────────────
-//! 同一套 SQL 有两个调用方，入口形态不同：
-//!   - **运行期**（`load` / `save_raw`）手里是 `Db`，要走 `Db::with` 拿锁；
-//!   - **迁移项**（`db::migrate::config`）拿到的是 `&Connection`（框架签名
-//!     如此，且它自己开事务）。
-//! `*_conn` 后缀的那组是**实际实现**（裸连接，在调用方的锁/事务里跑），
-//! 不带后缀的是运行期的薄包装（只取锁、把错误换成上层要的形状）。两处走同一份
-//! SQL，于是「迁移进来的配置」与「运行期读到的配置」不可能因为实现分叉而漂移
-//! （与 `request_stats` 同一取舍）。
+//! 运行期通过 `storage::ConfigStore` 的 SQLite 适配器取连接锁；旧文件迁移由
+//! `db::migrate::config` 持有连接。配置值的映射与保留键规则由 `storage` 统一。
 //!
 //! ── 「删除多余键」为什么只在 `write_conn` 里 ──────────────────
 //! 这是**运行期整份写**才有的语义（对应文件形态的「整文件覆盖」），
@@ -43,8 +36,11 @@
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
+use super::storage::{encode_config_entry, stale_config_keys, ConfigSnapshot};
+pub(crate) use super::storage::KEY_CONFIG_MIGRATED;
+
+#[cfg(test)]
 use crate::server::db::schema;
-use crate::server::db::Db;
 
 #[cfg(test)]
 #[path = "sql_tests.rs"]
@@ -60,8 +56,6 @@ mod tests;
 /// （标记写了但写入只落了一半）」—— 那条反对在这里**不成立**：标记与数据在
 /// **同一个事务**里落（见 [`import_conn`]），不存在「标记写了数据没进去」的
 /// 中间态。完整论证见 `db::migrate::config` 的模块头。
-pub(crate) const KEY_CONFIG_MIGRATED: &str = "configMigrated";
-
 /// 读出全部配置键（库里属于配置的那些行）。
 ///
 /// 跳过 `is_reserved` 的键：`kv` 是**共享表**（账号的 `priorityScope`、日志的
@@ -71,26 +65,22 @@ pub(crate) const KEY_CONFIG_MIGRATED: &str = "configMigrated";
 /// 会把这些键**当成配置项原样回写**，而整份写的删除语义是「库里也删掉」，
 /// 于是某次写配置就可能把别人的状态删掉或覆盖（`db::schema` 模块头讲的
 /// 「两类键名绝不能相撞」就是这条约束的另一面）。
-pub(crate) fn read_conn(conn: &Connection) -> rusqlite::Result<Map<String, Value>> {
+#[cfg(test)]
+fn read_conn(conn: &Connection) -> rusqlite::Result<Map<String, Value>> {
+    read_snapshot_conn(conn).map(|snapshot| snapshot.raw)
+}
+
+pub(super) fn read_snapshot_conn(conn: &Connection) -> rusqlite::Result<ConfigSnapshot> {
     let mut statement = conn.prepare("SELECT key, value FROM kv")?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
     })?;
-    let mut raw = Map::new();
+    let mut snapshot = ConfigSnapshot::default();
     for row in rows {
         let (key, value) = row?;
-        if schema::is_reserved(&key) {
-            continue;
-        }
-        // 值不是合法 JSON（手工改库、别的写入方用了别的编码）→ 跳过这一项
-        // 而不是整份配置作废：跳过最坏是「这一项回落到默认值」，
-        // 整份作废会让用户看到的所有配置一起变回默认。
-        let Some(value) = value else { continue };
-        if let Ok(parsed) = serde_json::from_str::<Value>(&value) {
-            raw.insert(key, parsed);
-        }
+        snapshot.add_row(key, value);
     }
-    Ok(raw)
+    Ok(snapshot)
 }
 
 /// 运行期整份写：**逐键 UPSERT + 删掉新配置里已经没有的键**，整批一个事务。
@@ -180,11 +170,7 @@ pub(crate) fn import_conn(
 /// 报错至少能在日志里看到原因。这个分支在当前键集合下不可达（`db::schema`
 /// 模块头有逐项核对），留着是因为它一旦可达就是数据事故（覆盖别人的状态）。
 fn upsert(conn: &Connection, key: &str, value: &Value) -> Result<(), String> {
-    if schema::is_reserved(key) {
-        return Err(format!("配置键与保留键同名，拒绝写入: {key}"));
-    }
-    let text = serde_json::to_string(value)
-        .map_err(|error| format!("配置项 {key} 序列化失败: {error}"))?;
+    let text = encode_config_entry(key, value)?;
     conn.execute(
         "INSERT INTO kv (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -194,7 +180,6 @@ fn upsert(conn: &Connection, key: &str, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// 库里该删掉的配置键：非保留、且不在新配置里。
 fn stale_keys(conn: &Connection, raw: &Map<String, Value>) -> Result<Vec<String>, String> {
     let mut statement = conn
         .prepare("SELECT key FROM kv")
@@ -202,14 +187,10 @@ fn stale_keys(conn: &Connection, raw: &Map<String, Value>) -> Result<Vec<String>
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|error| format!("读取配置键清单失败: {error}"))?;
-    let mut stale: Vec<String> = Vec::new();
-    for row in rows {
-        let key = row.map_err(|error| format!("读取配置键清单失败: {error}"))?;
-        if !schema::is_reserved(&key) && !raw.contains_key(&key) {
-            stale.push(key);
-        }
-    }
-    Ok(stale)
+    let keys = rows
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .map_err(|error| format!("读取配置键清单失败: {error}"))?;
+    Ok(stale_config_keys(keys, raw))
 }
 
 /// 迁移完成标记在不在（迁移项的幂等闸门）。
@@ -225,36 +206,4 @@ pub(crate) fn marker_present_conn(conn: &Connection, marker: &str) -> rusqlite::
         )
         .ok();
     Ok(found.is_some())
-}
-
-// ─── 运行期的薄包装（只取锁 + 换错误形状）────────────────────
-
-/// 一次取锁读出「配置底稿 + 迁移标记在不在」。
-///
-/// 两者一起取而不是两次调用：`read_raw` 要用「标记在不在」决定要不要再回落
-/// 读旧文件，分两次取锁会在中间留一个窗口 —— 若迁移恰好在那期间提交，
-/// 第一次读到的 raw 是迁移前的、第二次读到的标记是迁移后的，于是**既不回落
-/// 旧文件、又拿着迁移前那份不全的 raw**。虽然实际时序上不可能（迁移与配置
-/// 初始化都在 `bootstrap` 的单线程路径上），但一次取锁就没有这个问题，
-/// 且少一次锁往返。
-pub(super) fn read_snapshot(db: &Db) -> Option<(Map<String, Value>, bool)> {
-    db.with(|conn| {
-        let raw = read_conn(conn).ok()?;
-        let migrated = marker_present_conn(conn, KEY_CONFIG_MIGRATED).unwrap_or(false);
-        Some((raw, migrated))
-    })
-    .flatten()
-}
-
-/// 写一份配置；库不可用按失败上报，由上层决定降级行为。
-///
-/// **持锁期间不写日志**：`Db::with` 拿的是全局唯一那把连接锁，而
-/// `logging::log` 要往同一个库写 `logs` 表 —— `std::sync::Mutex` 不可重入，
-/// 在闭包里打日志等于当场死锁。所以这里只把 `Result` 交出去，日志由调用方
-/// 在锁外记（`config::save_raw` 就是这么做的）。
-pub(super) fn write_all(db: &Db, raw: &Map<String, Value>) -> Result<(), String> {
-    match db.with(|conn| write_conn(conn, raw)) {
-        None => Err("数据库不可用".to_string()),
-        Some(result) => result,
-    }
 }

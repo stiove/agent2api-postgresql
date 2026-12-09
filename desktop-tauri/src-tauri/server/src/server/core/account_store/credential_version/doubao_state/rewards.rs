@@ -9,6 +9,13 @@ use super::{cached_key, RowProvider, RowSource};
 use crate::server::core::account_store::sql::credential_version::doubao_state::{rewards as sql, StateError, StateFailure};
 use crate::server::db::CodeArtsTransaction;
 
+#[cfg(feature = "postgres-backend")]
+use crate::server::core::account_store::sql::credential_version::doubao_state::{CommitAttempt, Outcome};
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::run_blocking;
+#[cfg(feature = "postgres-backend")]
+use super::notify_postgres_accounts_changed;
+
 pub(in crate::server::core) struct RewardSnapshot { original: Arc<RowSource>, memory: Value }
 pub(in crate::server::core) struct RewardPending { snapshot: RewardSnapshot, operation: String, allow_submission: bool }
 pub(in crate::server::core) struct RewardCheck<'a> {
@@ -19,21 +26,46 @@ pub(in crate::server::core) struct RewardCheck<'a> {
 #[must_use]
 pub(in crate::server::core) struct RewardFinal {
     confirmed: bool,
+    #[cfg(feature = "postgres-backend")]
+    postgres_changed: bool,
     _retained: [sql::Retained; 2],
     _deferred: [Option<Box<dyn Any + Send>>; 2],
 }
-impl RewardFinal { pub(in crate::server::core) fn confirmed(self) -> bool { self.confirmed } }
+impl RewardFinal {
+    pub(in crate::server::core) fn confirmed(self) -> bool { self.confirmed }
+}
+
+#[cfg(feature = "postgres-backend")]
+impl Drop for RewardFinal {
+    fn drop(&mut self) {
+        // The caller carries this result out of the original call gate.
+        if self.postgres_changed {
+            notify_postgres_accounts_changed();
+        }
+    }
+}
 
 impl RowSource {
     pub(in crate::server::core) fn read_doubao_rewards(self) -> Result<RewardSnapshot, StateError> {
         if self.provider() != RowProvider::DoubaoWork { return Err(StateError::State(StateFailure::WrongProvider)); }
         let key = cached_key().map_err(StateError::Account)?;
         let mut retained = sql::Retained::new();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(original) = self.postgres_doubao(&key) {
+            let outcome = {
+                let _account = self.store.guard();
+                let attempt = CommitAttempt::new();
+                run_blocking(|| original.reward_read(&mut retained, &attempt))
+            };
+            let memory = reward_outcome(outcome)?;
+            return Ok(RewardSnapshot { original: Arc::new(self), memory });
+        }
         let mut memory = None;
         let mut deferred = None;
         let mut action_unwind = None;
         let mut commit = None;
-        let attempt = catch_unwind(AssertUnwindSafe(|| self.store.bound_credential_transaction(&self.source, &mut commit, &mut |conn| {
+        let source = self.sqlite_source().ok_or(unavailable())?;
+        let attempt = catch_unwind(AssertUnwindSafe(|| self.store.bound_credential_transaction(source, &mut commit, &mut |conn| {
             match catch_unwind(AssertUnwindSafe(|| sql::read(conn, &key, &self.inner, &mut retained))) {
                 Ok(Ok(value)) => { memory = Some(value); true },
                 Ok(Err(_)) => false,
@@ -90,9 +122,22 @@ impl RewardSnapshot {
         let operation = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let next = sql::pending(&self.memory, group, item, task, &operation, crate::server::logging::now_ms())?;
         let mut retained = sql::Retained::new();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(original) = self.original.postgres_doubao(&key) {
+            let outcome = {
+                let _account = self.original.store.guard();
+                let attempt = CommitAttempt::new();
+                run_blocking(|| original.reward_begin(&self.memory, &next, &mut retained, &attempt))
+            };
+            reward_outcome(outcome)?;
+            notify_postgres_accounts_changed();
+            return Ok(RewardPending { snapshot: RewardSnapshot { original: self.original, memory: next },
+                operation, allow_submission: true });
+        }
         let mut commit = None;
         let mut action_unwind = None;
-        let outcome = self.original.store.bound_credential_transaction(&self.original.source, &mut commit, &mut |conn| {
+        let source = self.original.sqlite_source().ok_or(unavailable())?;
+        let outcome = self.original.store.bound_credential_transaction(source, &mut commit, &mut |conn| {
             match catch_unwind(AssertUnwindSafe(|| sql::write(conn, &key, &self.original.inner, &self.memory, &next, &mut retained))) {
                 Ok(Ok(())) => true, Ok(Err(_)) => false, Err(payload) => { action_unwind = Some(payload); false },
             }
@@ -123,7 +168,36 @@ impl RewardCheck<'_> {
         let mut consume = Some(consume);
         let original = &self.owner.snapshot.original;
         let expected = &self.owner.snapshot.memory;
-        let attempt = catch_unwind(AssertUnwindSafe(|| original.store.bound_credential_transaction(&original.source, &mut commit, &mut |conn| {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(pg) = original.postgres_doubao(&self.key) {
+            let attempt = catch_unwind(AssertUnwindSafe(|| {
+                let Some(_account) = original.store.try_credential_guard() else { return false; };
+                let attempt = CommitAttempt::new();
+                let Some(lease) = run_blocking(|| pg.reward_check(expected, &mut retained[0], &attempt))
+                else { return false; };
+                match catch_unwind(AssertUnwindSafe(|| consume.take().is_some_and(|consume| consume()))) {
+                    Ok(true) => run_blocking(|| {
+                        pg.reward_final(lease, expected, self.replacement.as_ref(), &mut retained[0], &attempt)
+                    }),
+                    Ok(false) => {
+                        let _closed = run_blocking(move || lease.rollback());
+                        false
+                    }
+                    Err(payload) => {
+                        action_unwind = Some(payload);
+                        let _closed = run_blocking(move || lease.rollback());
+                        false
+                    }
+                }
+            }));
+            let confirmed = match attempt {
+                Ok(confirmed) => confirmed,
+                Err(payload) => { deferred = Some(payload); false },
+            };
+            return RewardFinal { confirmed, postgres_changed: confirmed && self.replacement.is_some(),
+                _retained: retained, _deferred: [action_unwind, deferred] };
+        }
+        let attempt = catch_unwind(AssertUnwindSafe(|| original.store.bound_credential_transaction(original.sqlite_source().ok_or(())?, &mut commit, &mut |conn| {
             match catch_unwind(AssertUnwindSafe(|| {
                 sql::verify(conn, &self.key, &original.inner, expected, &mut retained[0])?;
                 if !consume.take().is_some_and(|consume| consume()) { return Err(StateError::State(StateFailure::Unavailable)); }
@@ -140,6 +214,25 @@ impl RewardCheck<'_> {
             Ok(Ok(CodeArtsTransaction::Committed { storage_closed: true, .. })) => consumed && commit == Some(true),
             Ok(_) => false, Err(payload) => { deferred = Some(payload); false },
         };
-        RewardFinal { confirmed, _retained: retained, _deferred: [action_unwind, deferred] }
+        RewardFinal {
+            confirmed,
+            #[cfg(feature = "postgres-backend")]
+            postgres_changed: false,
+            _retained: retained,
+            _deferred: [action_unwind, deferred],
+        }
+    }
+}
+
+fn unavailable() -> StateError {
+    StateError::State(StateFailure::Unavailable)
+}
+
+#[cfg(feature = "postgres-backend")]
+fn reward_outcome<T>(outcome: Outcome<T>) -> Result<T, StateError> {
+    match outcome {
+        Outcome::Committed(value) => Ok(value),
+        Outcome::NotEntered { error, .. } | Outcome::Rejected { error, .. }
+            | Outcome::CommitUnknown { error, .. } => Err(error),
     }
 }

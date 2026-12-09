@@ -17,8 +17,8 @@
 //! 这里只负责：句柄与锁、`AccountState` ↔ 表的两个端点、以及派生逻辑。
 //!
 //! ── 锁还在，但它保护的东西变了 ──────────────────────────────
-//! `guard()` 仍然是那把 `Mutex<()>`，`with_lock` / `load_locked` / `save_locked`
-//! 的签名也**必须**保持不变（`account_transfer` 直接用它们，见那边的模块头）。
+//! `guard()` 仍然是那把 `Mutex<()>`。账号传输通过 `with_lock` / `load_locked`
+//! 读取导出快照，通过 `merge_imported` 执行导入。
 //! 变化在于它保护的**不是文件**了：以前它串行化「整份文件读-改-写」，
 //! 现在它串行化「数据库上的一次读改写周期」。语义等价 —— 两边都是「同一时刻
 //! 只有一个账号域的写者」，而数据库自己的事务保证单次写入的原子性。
@@ -119,6 +119,8 @@ struct Inner {
     /// 与之相对，`Db::open` 失败**不阻断启动**（网关仍能跑转发、日志、模型）——
     /// 这是 `ServerState::bootstrap` 已有的决定，本层只是如实承接它的后果。
     db: Option<Db>,
+    #[cfg(feature = "postgres-backend")]
+    postgres: Option<crate::server::db::postgres::PostgresStore>,
     /// 库文件的**约定路径**（`{config_dir}/agent2api.db`）。
     ///
     /// 为什么单独存一份：`file()` / `file_string()` 的契约是「给出账号数据所在的
@@ -148,8 +150,35 @@ impl AccountStore {
             None => crate::server::config::config_dir().join(crate::server::db::FILE_NAME),
         };
         Self {
-            inner: Arc::new(Inner { db, file_path, lock: Mutex::new(()), cache: Default::default(), validation: Mutex::new(None) }),
+            inner: Arc::new(Inner {
+                db,
+                #[cfg(feature = "postgres-backend")]
+                postgres: None,
+                file_path,
+                lock: Mutex::new(()),
+                cache: Default::default(),
+                validation: Mutex::new(None),
+            }),
         }
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn with_postgres(postgres: crate::server::db::postgres::PostgresStore) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                db: None,
+                postgres: Some(postgres),
+                file_path: PathBuf::new(),
+                lock: Mutex::new(()),
+                cache: Default::default(),
+                validation: Mutex::new(None),
+            }),
+        }
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn postgres(&self) -> Option<&crate::server::db::postgres::PostgresStore> {
+        self.inner.postgres.as_ref()
     }
 
     // ── 改造中**删掉**的构造函数：`with_config_dir()` ──────────────
@@ -173,6 +202,10 @@ impl AccountStore {
     }
 
     pub fn file_string(&self) -> String {
+        #[cfg(feature = "postgres-backend")]
+        if self.postgres().is_some() {
+            return "PostgreSQL".to_string();
+        }
         self.inner.file_path.to_string_lossy().to_string()
     }
 
@@ -266,6 +299,10 @@ impl AccountStore {
     /// 这个分支（未登录、无可用账号）。反过来，**写入**路径一律返回
     /// `Result`，数据库不可用时明确报 500，绝不让写操作静默成功。
     pub(crate) fn load(&self, _guard: &MutexGuard<'_, ()>) -> AccountState {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return super::read_state::postgres_state(store);
+        }
         let Some(db) = self.inner.db.as_ref() else {
             return AccountState::default();
         };
@@ -279,8 +316,7 @@ impl AccountStore {
 
     /// 写回全部账号（**按差异写**，见 `sql::save_state`）。
     ///
-    /// 这个入口只服务「本来就是整份集合的操作」，眼下三处调用：
-    ///   - `account_transfer::import_accounts`（导入合并，经 `save_locked`）；
+    /// 这个入口只服务「本来就是整份集合的操作」，眼下两处调用：
     ///   - `promote_to_front`（置顶要整队重新编号，见 `store_crud.rs`）；
     ///   - `migrate_startup`（启动迁移的整队与拆池改名，见 `store_admin.rs`）。
     /// **不属于它的**：单条增删改（各自只碰一行，走 `sql::put` /
@@ -310,14 +346,31 @@ impl AccountStore {
         self.load(guard)
     }
 
-    /// 供导入导出子模块复用：整份输入没有逐行来源见证，CodeArts版本保守失效。
-    /// 内部可信运营改动使用save；两条路径都在实际账号写入的同一事务内处理版本。
+    /// SQLite 导入快照的差异写入，凭据版本在实际写入的事务内保守失效。
     pub fn save_locked(
         &self,
         state: &AccountState,
         guard: &MutexGuard<'_, ()>,
     ) -> Result<(), AccountStoreError> {
         self.with_conn_mut(guard, |conn| sql::save_imported_state(conn, state))
+    }
+
+    /// 导入没有逐行来源见证，凭据版本在实际写入的事务内保守失效。
+    pub(crate) fn merge_imported<T: Send>(
+        &self,
+        merge: impl FnOnce(&mut AccountState, &[i64]) -> T + Send,
+    ) -> Result<T, AccountStoreError> {
+        let guard = self.guard();
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return crate::server::db::postgres::run_blocking(|| async {
+                store.accounts().import_accounts(merge).await
+            });
+        }
+        let mut state = self.load_locked(&guard);
+        let result = merge(&mut state, &[]);
+        self.save_locked(&state, &guard)?;
+        Ok(result)
     }
 
     /// 供导入导出子模块复用：加锁后执行一个「读-改-写」周期
@@ -334,6 +387,10 @@ impl AccountStore {
     /// 是**每个请求**都会调到的（`rotate` 按 id 取会话、适配器按 id 取记录），
     /// 于是「每次转发少解析 20 条记录的 JSON」是这条改造里收益最直接的一处。
     pub(crate) fn record_by_id(&self, _guard: &MutexGuard<'_, ()>, id: &str) -> Option<StoredAccount> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return super::read_state::postgres_record(store, id);
+        }
         let db = self.inner.db.as_ref()?;
         let result = db.with(|conn| super::read_rows::by_id(conn, id));
         match result {
@@ -363,6 +420,10 @@ impl AccountStore {
         _guard: &MutexGuard<'_, ()>,
         provider: &str,
     ) -> Vec<StoredAccount> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(store) = self.postgres() {
+            return super::read_state::postgres_provider(store, provider);
+        }
         let Some(db) = self.inner.db.as_ref() else {
             return Vec::new();
         };

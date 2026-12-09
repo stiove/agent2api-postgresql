@@ -648,7 +648,7 @@ impl NewRequestEntry {
     /// 时间补全与数值夹取都集中在这里，于是 `record` 只处理「已合法」的数据。
     ///
     /// 普通失败沿用清零口径；辅助识图保留已报告的消耗，因为识读不完整不代表上游未计费。
-    pub(super) fn normalize(self) -> RequestEntry {
+    pub(crate) fn normalize(self) -> RequestEntry {
         let ts = self.ts.unwrap_or_else(super::clock::now_ms);
         // 「失败」= 非 2xx **或**带了错误摘要（与 `RequestEntry::is_success` 同一
         // 口径）：流式请求的 HTTP 200 在响应头阶段就发出去了，之后的上游断流/
@@ -1063,7 +1063,7 @@ pub struct DailyEntry {
 
 impl DailyEntry {
     /// 空格子（新建某一天时用）
-    pub(super) fn new(date: String) -> Self {
+    pub(crate) fn new(date: String) -> Self {
         Self {
             date,
             requests: 0,
@@ -1131,7 +1131,7 @@ fn model_accum_ceiling(list: &[ModelAccum]) -> usize {
 /// 「有真实 token 消耗优先 → 请求数 → token 数降序、名字升序」排一遍 —— 避免
 /// 大量 0-token 的 400/404 失败请求挤占名额 —— 保留排在前面、装得下的那些，其余
 /// 四个累计字段一并归入「其他」桶，各维之和仍等于总量。
-pub(super) fn bound_model_accum(list: &mut Vec<ModelAccum>) {
+pub(crate) fn bound_model_accum(list: &mut Vec<ModelAccum>) {
     let has_overflow = list.iter().any(|item| item.model == OVERFLOW_MODEL);
     let max_entries = MAX_MODEL_ENTRIES + usize::from(has_overflow);
     if list.len() <= max_entries
@@ -1373,6 +1373,84 @@ pub(super) struct RequestListRow {
     pub decode_status: String,
     pub downstream_request_id: String,
     pub upstream_request_id: String,
+}
+
+#[cfg(feature = "postgres-backend")]
+impl RequestListRow {
+    pub(super) fn from_entry(row_id: i64, entry: RequestEntry) -> Self {
+        let has_process_facts = entry.attempts > 1 || entry.attempt_details.iter()
+            .any(|attempt| !attempt.retries.is_empty() || attempt.notice.is_some());
+        let internal_retries = if entry.attempts <= 1 {
+            entry.attempt_details.first().map_or(0, |attempt| attempt.retries.len() as i64)
+        } else {
+            0
+        };
+        let privacy_action = ["block", "mask", "warn"]
+            .into_iter()
+            .find(|action| entry.privacy_hits.iter().any(|hit| hit.action == *action))
+            .unwrap_or("")
+            .to_string();
+        let vision_mode = entry.route.pointer("/visionCompatibility/mode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let evidence = entry.source.evidence.as_ref();
+        Self {
+            row_id,
+            id: entry.id,
+            ts: entry.ts,
+            model: entry.model,
+            account_id: entry.account_id,
+            account_name: entry.account_name,
+            status: entry.status,
+            duration_ms: entry.duration_ms,
+            first_response_ms: entry.first_response_ms,
+            attempts: entry.attempts,
+            error: entry.error,
+            prompt_tokens: entry.prompt_tokens,
+            completion_tokens: entry.completion_tokens,
+            total_tokens: entry.total_tokens,
+            cache_read_tokens: entry.cache_read_tokens,
+            cache_creation_tokens: entry.cache_creation_tokens,
+            cache_creation_1h_tokens: entry.cache_creation_1h_tokens,
+            cost_usd: entry.cost_usd,
+            provider: entry.provider,
+            client_model: entry.client_model,
+            upstream_model: entry.upstream_model,
+            client_reasoning: entry.client_reasoning,
+            upstream_reasoning: entry.upstream_reasoning,
+            phase: entry.phase,
+            phase_started_at: entry.phase_started_at,
+            is_test: entry.is_test,
+            client: entry.source.client,
+            api_key_id: entry.source.api_key.id,
+            api_key_name: entry.source.api_key.name,
+            api_key_source: entry.source.api_key.source,
+            credit: entry.credit,
+            has_route: !entry.route.is_null(),
+            vision_mode,
+            has_sensitive_hits: !entry.sensitive_hits.is_empty(),
+            sensitive_hit_count: entry.sensitive_hits.len() as i64,
+            has_privacy_hits: !entry.privacy_hits.is_empty(),
+            privacy_hit_count: entry.privacy_hits.len() as i64,
+            privacy_action,
+            has_process_facts,
+            internal_retries,
+            has_client_evidence: evidence.is_some_and(|value| !value.method.is_empty()),
+            recorded_client_name: evidence.map_or_else(String::new, |value| value.client_name.clone()),
+            client_user_agent: evidence.map_or_else(String::new, |value| value.user_agent.clone()),
+            origin: entry.origin,
+            client_protocol: entry.client_protocol,
+            upstream_protocol: entry.upstream_protocol,
+            is_stream: entry.is_stream,
+            reasoning_tokens: entry.reasoning_tokens,
+            decode_tokens: entry.decode_tokens,
+            decode_ms: entry.decode_ms,
+            decode_status: entry.decode_status,
+            downstream_request_id: entry.downstream_request_id,
+            upstream_request_id: entry.upstream_request_id,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -21,6 +21,14 @@ fn definition(value: &Value) -> Result<&'static agents::ClientDef, String> {
     agents::find(text(value, "clientId")).ok_or_else(|| "未知客户端".into())
 }
 
+fn profile_storage(state: &ServerState) -> agents::store::ProfileStorage<'_> {
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = state.postgres() {
+        return agents::store::ProfileStorage::Postgres(store);
+    }
+    agents::store::ProfileStorage::Sqlite(state.db())
+}
+
 fn response(result: Result<Value, String>) -> Response {
     match result {
         Ok(value) => ok_json(value),
@@ -120,11 +128,11 @@ pub async fn save_profiles(State(state): State<ServerState>, body: Bytes) -> Res
             return Ok(agents::snapshot(state.port));
         }
         if text(&payload, "action") == "config-save" {
-            agents::configuration_actions::save(def, &payload, state.db(), state.port)?;
+            agents::configuration_actions::save(def, &payload, profile_storage(&state), state.port)?;
             return Ok(agents::snapshot(state.port));
         }
         if text(&payload, "action") == "config-remove" {
-            agents::configuration_actions::remove_saved(def, &payload, state.db(), state.port)?;
+            agents::configuration_actions::remove_saved(def, &payload, profile_storage(&state), state.port)?;
             return Ok(agents::snapshot(state.port));
         }
         let current = agents::store::load_client(def.id)?;
@@ -157,7 +165,7 @@ pub async fn save_profiles(State(state): State<ServerState>, body: Bytes) -> Res
             }
             profiles.push(profile);
         }
-        agents::store::save_client(state.db(), def.id, &profiles, text(&payload, "revision"))?;
+        agents::store::save_client(profile_storage(&state), def.id, &profiles, text(&payload, "revision"))?;
         Ok(agents::snapshot(state.port))
     })
     .await
@@ -253,7 +261,7 @@ pub async fn apply_profile(State(state): State<ServerState>, body: Bytes) -> Res
         let path = agents::paths::detect(def).path;
         let action = text(&payload, "operation");
         let applied = if action.starts_with("config-") {
-            agents::configuration_actions::apply(def, &payload, state.store(), state.db(), state.port)?
+            agents::configuration_actions::apply(def, &payload, state.store(), profile_storage(&state), state.port)?
         } else if action == "native-edit" || action == "native-delete" {
             agents::native::apply(def, &path, &payload, state.port)?
         } else {
@@ -332,7 +340,7 @@ pub async fn import_client(State(state): State<ServerState>, body: Bytes) -> Res
             count += 1;
         }
         if count > 0 {
-            agents::store::save_client(state.db(), def.id, &merged, text(&payload, "revision"))?;
+            agents::store::save_client(profile_storage(&state), def.id, &merged, text(&payload, "revision"))?;
         }
         let mut snapshot = agents::snapshot(state.port);
         if let Some(object) = snapshot.as_object_mut() {

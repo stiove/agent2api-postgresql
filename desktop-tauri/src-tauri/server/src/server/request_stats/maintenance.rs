@@ -34,7 +34,7 @@ impl RequestStats {
     /// 只清两侧报文，或同时清理请求明细；无筛选删除明细时重置日报。
     pub fn clear_requests(&self, filter: &RequestQuery, raw_only: bool) -> Option<ClearResult> {
         let plan = sql::FilterPlan::of(filter);
-        let outcome = self.with_conn_mut(&self.guard(), |conn| {
+        let sqlite_clear = || self.with_conn_mut(&self.guard(), |conn| {
             let tx = conn.transaction()?;
             let raw = sql::delete_raw_matching(&tx, &plan)?;
             let deleted = if raw_only {
@@ -54,6 +54,24 @@ impl RequestStats {
                 upstream_raw: raw.upstream,
             })
         });
+        #[cfg(feature = "postgres-backend")]
+        let outcome = if let Some(postgres) = &self.postgres {
+            crate::server::db::postgres::run_blocking(|| async {
+                postgres.request_stats().clear_requests(filter, raw_only).await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 清理请求失败: {error}"))
+            .ok()
+            .map(|result| ClearResult {
+                deleted: result.deleted as usize,
+                raw: result.raw.requests as usize,
+                downstream_raw: result.raw.downstream as usize,
+                upstream_raw: result.raw.upstream as usize,
+            })
+        } else {
+            sqlite_clear()
+        };
+        #[cfg(not(feature = "postgres-backend"))]
+        let outcome = sqlite_clear();
         if let Some(result) = outcome {
             if !raw_only && result.deleted > 0 {
                 self.filters_cache.invalidate();
@@ -67,6 +85,23 @@ impl RequestStats {
     }
 
     pub fn clear_preview(&self, filter: &RequestQuery) -> Option<Value> {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            let preview = crate::server::db::postgres::run_blocking(|| async {
+                postgres.request_stats().clear_preview(filter).await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 读取请求清理预览失败: {error}"))
+            .ok()?;
+            return Some(json!({
+                "all": preview.matched,
+                "raw": preview.raw.requests,
+                "downstreamRaw": preview.raw.downstream,
+                "upstreamRaw": preview.raw.upstream,
+                "dbBytes": self.db_bytes(),
+                "vacuumRunning": self.vacuum.is_running(),
+                "lastVacuum": self.vacuum.last_finished(),
+            }));
+        }
         let plan = sql::FilterPlan::of(filter);
         let (all, raw) = self.with_conn(&self.guard(), |conn| {
             let all = sql::count_matching(conn, &plan)?;
@@ -90,6 +125,14 @@ impl RequestStats {
     /// 会把占用算小 —— 报「磁盘还剩多少可回收」的场景两个文件都要算。
     /// 读不到（文件不存在 / 无权限）按 0：设置页显示 0 字节比整个接口 500 好。
     pub fn db_bytes(&self) -> u64 {
+        #[cfg(feature = "postgres-backend")]
+        if let Some(postgres) = &self.postgres {
+            return crate::server::db::postgres::run_blocking(|| async {
+                postgres.request_stats().storage_bytes().await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 读取 PostgreSQL 存储大小失败: {error}"))
+            .unwrap_or(0);
+        }
         let file = self.file();
         file_size(&file) + file_size(&PathBuf::from(format!("{}-wal", file.to_string_lossy())))
     }

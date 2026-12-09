@@ -85,7 +85,7 @@ impl AccountStore {
     /// `reason` 给 `None` = 清除标记。账号不存在返回 false。
     pub fn set_needs_relogin(&self, id: &str, reason: Option<&str>) -> bool {
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return false;
         };
         match reason.filter(|text| !text.is_empty()) {
@@ -100,27 +100,27 @@ impl AccountStore {
             }
         }
         record.set_updated_at(logging::now_ms());
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))
+        self.save_account_edit(&_guard, &record, revision)
             .is_ok()
     }
 
     pub fn suspend_upstream_account(&self, id: &str, reason: &str) -> Result<(), String> {
         let guard = self.guard();
-        let mut record = self.record_by_id(&guard, id).ok_or_else(|| "账号不存在".to_string())?;
+        let (mut record, revision) = self.load_for_edit(&guard, id).map_err(|error| error.to_string())?;
         record.set_enabled(false);
         record.set("upstreamBlockedReason", Value::String(truncate_chars(reason, 300)));
         record.set_updated_at(logging::now_ms());
-        self.with_conn(&guard, |conn| sql::update_in_place(conn, &record)).map_err(|error| error.to_string())
+        self.save_account_edit(&guard, &record, revision).map_err(|error| error.to_string())
     }
 
     pub fn cooldown_upstream_account(&self, id: &str, until: i64, reason: &str) -> Result<(), String> {
         let guard = self.guard();
-        let mut record = self.record_by_id(&guard, id).ok_or_else(|| "账号不存在".to_string())?;
+        let (mut record, revision) = self.load_for_edit(&guard, id).map_err(|error| error.to_string())?;
         if until <= logging::now_ms() { return Ok(()); }
         record.set("upstreamCooldownUntil", Value::from(until));
         record.set("upstreamBlockedReason", Value::String(truncate_chars(reason, 300)));
         record.set_updated_at(logging::now_ms());
-        self.with_conn(&guard, |conn| sql::update_in_place(conn, &record)).map_err(|error| error.to_string())
+        self.save_account_edit(&guard, &record, revision).map_err(|error| error.to_string())
     }
 
     /// 账号是否被标记为「需要重新登录」（凭证维护据此跳过）。
@@ -141,7 +141,7 @@ impl AccountStore {
     /// 达阈值才标 `needsRelogin`。
     pub fn note_refresh_token_invalid(&self, id: &str) -> i64 {
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return 0;
         };
         let streak = record
@@ -151,7 +151,7 @@ impl AccountStore {
             .saturating_add(1);
         record.set("refreshTokenInvalidStreak", Value::from(streak));
         record.set_updated_at(logging::now_ms());
-        let _ = self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record));
+        let _ = self.save_account_edit(&_guard, &record, revision);
         streak
     }
 
@@ -161,7 +161,7 @@ impl AccountStore {
     /// 之前那些 12153 都是抖动，计数归零，避免「隔几天抖一次」慢慢攒到阈值。
     pub fn clear_refresh_token_invalid(&self, id: &str) {
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return;
         };
         if record.get("refreshTokenInvalidStreak").is_none() {
@@ -169,7 +169,7 @@ impl AccountStore {
         }
         record.remove("refreshTokenInvalidStreak");
         record.set_updated_at(logging::now_ms());
-        let _ = self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record));
+        let _ = self.save_account_edit(&_guard, &record, revision);
     }
 
     /// 账号刷新成功后回写新 token（账号不存在返回 false）
@@ -184,7 +184,7 @@ impl AccountStore {
         let _guard = self.guard();
         // 只读目标那一行：这是刷新链路每次都走的写入（token 一到期就触发），
         // 改造前它要把全部账号的 JSON 解析一遍只为改其中一条
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return false;
         };
         if let Some(token) = access_token.filter(|value| !value.is_empty()) {
@@ -202,7 +202,7 @@ impl AccountStore {
         }
         record.set_updated_at(logging::now_ms());
         // 原地更新：凭证回写不改账号在列表里的位置（与旧实现「在下标上改字段」一致）
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))
+        self.save_account_edit(&_guard, &record, revision)
             .is_ok()
     }
 
@@ -247,7 +247,7 @@ impl AccountStore {
         let _guard = self.guard();
         // 只读目标那一行。这一条在改造前是全量写盘里**最亏**的一个：一次 429
         // 就把 20 条账号记录整份重写一遍，而它只是给其中一条加一个 rateLimits 键。
-        let mut record = self.record_by_id(&_guard, id)?;
+        let (mut record, revision) = self.account_for_write(&_guard, id).ok().flatten()?;
         let now = logging::now_ms();
         let now_f = now as f64;
         let prev = record
@@ -314,7 +314,7 @@ impl AccountStore {
         record.set("rateLimits", Value::Object(limits));
         record.set_updated_at(now);
         if self
-            .with_conn(&_guard, |conn| sql::update_in_place(conn, &record))
+            .save_account_edit(&_guard, &record, revision)
             .is_err()
         {
             return None;
@@ -332,7 +332,7 @@ impl AccountStore {
             return false;
         }
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return false;
         };
         let Some(Value::Object(limits)) = record.get("rateLimits") else {
@@ -349,7 +349,7 @@ impl AccountStore {
             record.set("rateLimits", Value::Object(limits));
         }
         record.set_updated_at(logging::now_ms());
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))
+        self.save_account_edit(&_guard, &record, revision)
             .is_ok()
     }
 
@@ -357,7 +357,7 @@ impl AccountStore {
     /// 返回被清掉的模型数；账号不存在或本来就没有记录返回 0。
     pub fn clear_all_rate_limits(&self, id: &str) -> usize {
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return 0;
         };
         let count = match record.get("rateLimits") {
@@ -374,7 +374,7 @@ impl AccountStore {
         if record.enabled() { record.remove("upstreamBlockedReason"); }
         record.set_updated_at(logging::now_ms());
         if self
-            .with_conn(&_guard, |conn| sql::update_in_place(conn, &record))
+            .save_account_edit(&_guard, &record, revision)
             .is_err()
         {
             return 0;
@@ -633,14 +633,14 @@ impl AccountStore {
     /// 一次成功的签到报成失败。
     pub fn mark_checkin(&self, id: &str, at: i64) -> bool {
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return false;
         };
         record.set_checkin_at(at);
         // 注意**不**动 updatedAt：那是「记录被改过」的时间，会显示在账号页的
         // 「更新于 …」上；签到不是用户改配置那种「更新」，写进去会让这一栏
         // 在每天自动签到后集体跳动一次。
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))
+        self.save_account_edit(&_guard, &record, revision)
             .is_ok()
     }
 
@@ -655,7 +655,7 @@ impl AccountStore {
     /// 值没变时不写库 —— 签到链每次都会回读，同一天内多次签到不该反复落盘。
     pub fn mark_streak_days(&self, id: &str, days: i64) -> bool {
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return false;
         };
         let existing = record
@@ -668,7 +668,7 @@ impl AccountStore {
         record
             .fields_mut()
             .insert("streakDays".to_string(), Value::from(days));
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))
+        self.save_account_edit(&_guard, &record, revision)
             .is_ok()
     }
 
@@ -696,7 +696,7 @@ impl AccountStore {
             return false;
         }
         let _guard = self.guard();
-        let Some(mut record) = self.record_by_id(&_guard, id) else {
+        let Ok(Some((mut record, revision))) = self.account_for_write(&_guard, id) else {
             return false;
         };
         let existing = record.fields().get("onboardingSettled");
@@ -704,7 +704,7 @@ impl AccountStore {
             return true;
         }
         record.set_onboarding_settled(snapshot);
-        self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))
+        self.save_account_edit(&_guard, &record, revision)
             .is_ok()
     }
 

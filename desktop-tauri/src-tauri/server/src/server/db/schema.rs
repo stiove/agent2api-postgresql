@@ -223,13 +223,15 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     "accountWarmupState",
 ];
 
+pub(crate) const DOCS_BUNDLE_CACHE_KEY_PREFIX: &str = "docsBundleCache:v1:";
+
 /// 这个键是否属于「其它零散状态」（即不归网关配置管）。
 ///
 /// 唯一入口：`config::save_raw` 用它决定哪些行不参与「删除已不存在的键」。
 /// 做成函数而不是让调用方自己 `.contains()`：将来若固定键改成带前缀的命名，
 /// 改一处即可（与 `db::migrate` 各迁移项包一层 `sql::has_key` 同一手法）。
 pub fn is_reserved(key: &str) -> bool {
-    RESERVED_KV_KEYS.contains(&key)
+    RESERVED_KV_KEYS.contains(&key) || key.starts_with(DOCS_BUNDLE_CACHE_KEY_PREFIX)
 }
 
 /// 当前 schema 版本。加表 / 加列时 +1，并在 [`apply_version`] 里补一个分支。

@@ -49,6 +49,9 @@ pub async fn put_usage_schedule(State(_state): State<ServerState>, body: Bytes) 
         return errors::management_error(400, message);
     }
     if !config::set_usage_schedule(patch) {
+        if !config::allows_legacy_file() {
+            return errors::management_error(500, "余额自动查询调度策略保存失败");
+        }
         logging::log("[Config]", "⚠️  余额自动查询调度策略写入失败，本次运行内仍生效");
     }
     logging::log("[Config]", &change_note(&patch));

@@ -93,31 +93,19 @@ impl AccountStore {
         identity: &str,
         secret: &Value,
     ) -> Result<(String, Option<StoredAccount>), String> {
-        let mut records = self.with_conn(guard, |conn| {
+        let records = self.with_conn(guard, |conn| {
             let ids: Vec<String> = sql::queue_rows(conn)?.into_iter()
                 .filter(|row| Region::from_provider_id(&row.provider).is_some())
                 .map(|row| row.id).collect();
             ids.into_iter().map(|id| sql::load_by_id(conn, &id))
                 .collect::<rusqlite::Result<Vec<_>>>()
         }).map_err(|error| error.message)?;
-        let user_id = secret.as_object().and_then(user_id_of);
-        let existing = records.drain(..).flatten()
-            .filter(|record| migrated_region(record) == Some(region))
-            .filter(|record| match user_id.as_ref() {
-                Some(user_id) => record_user_id(record).as_ref() == Some(user_id),
-                None => record.id() == identity,
-            })
-            .min_by_key(|record| (record.added_at(), record.order_key(), record.id().to_string()));
-        if let Some(record) = existing {
-            return Ok((record.id().to_string(), Some(record)));
-        }
-        let id = format!("qoder-{}-{:x}", region.id(),
-            Sha256::digest(user_id.as_deref().unwrap_or(identity).as_bytes()));
-        if self.with_conn(guard, |conn| sql::load_by_id(conn, &id))
+        let (id, existing) = select_qoder_account(region, identity, secret, records.into_iter().flatten());
+        if existing.is_none() && self.with_conn(guard, |conn| sql::load_by_id(conn, &id))
             .map_err(|error| error.message)?.is_some() {
             return Err("Qoder 账号 ID 已被其它账号占用，请先核对账号记录".to_string());
         }
-        Ok((id, None))
+        Ok((id, existing))
     }
 
     /// 某一地区的账号记录：非空 id 按 id 直查（核对归属），空 id 取该地区
@@ -169,4 +157,26 @@ impl AccountStore {
         // `supports_chat()`，后者按 `store_util::max_concurrent_public_for`）。
         Value::Object(public)
     }
+}
+
+pub(super) fn select_qoder_account(
+    region: Region,
+    identity: &str,
+    secret: &Value,
+    records: impl Iterator<Item = StoredAccount>,
+) -> (String, Option<StoredAccount>) {
+    let user_id = secret.as_object().and_then(user_id_of);
+    let existing = records
+        .filter(|record| migrated_region(record) == Some(region))
+        .filter(|record| match user_id.as_ref() {
+            Some(user_id) => record_user_id(record).as_ref() == Some(user_id),
+            None => record.id() == identity,
+        })
+        .min_by_key(|record| (record.added_at(), record.order_key(), record.id().to_string()));
+    if let Some(record) = existing {
+        return (record.id().to_string(), Some(record));
+    }
+    let id = format!("qoder-{}-{:x}", region.id(),
+        Sha256::digest(user_id.as_deref().unwrap_or(identity).as_bytes()));
+    (id, None)
 }

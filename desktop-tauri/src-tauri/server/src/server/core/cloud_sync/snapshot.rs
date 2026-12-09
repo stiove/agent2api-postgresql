@@ -285,24 +285,7 @@ pub(crate) fn apply(
     snapshot: &Snapshot,
     key: Option<&[u8; 32]>,
 ) -> Result<(Value, String), String> {
-    if snapshot.format != SNAPSHOT_FORMAT {
-        return Err(format!(
-            "远端快照格式不兼容（format = {}）",
-            snapshot.format
-        ));
-    }
-    if snapshot.version != SNAPSHOT_VERSION {
-        return Err(format!(
-            "远端快照协议版本不兼容（v{}，本机 v{SNAPSHOT_VERSION}）",
-            snapshot.version
-        ));
-    }
-    if snapshot.schema_version > SCHEMA_VERSION {
-        return Err(format!(
-            "远端快照来自更新版本的应用（库版本 {} > 当前 {SCHEMA_VERSION}）",
-            snapshot.schema_version
-        ));
-    }
+    validate_snapshot(snapshot)?;
 
     if !crate::server::config::model_key_source::pre_replace() {
         return Err("模型Key原授权无法安全撤销，未应用同步快照".into());
@@ -327,6 +310,29 @@ pub(crate) fn apply(
             Err("数据库连接不可用，无法应用同步快照".to_string())
         }
     }
+}
+
+pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<(), String> {
+    if snapshot.format != SNAPSHOT_FORMAT {
+        return Err(format!(
+            "远端快照格式不兼容（format = {}）",
+            snapshot.format
+        ));
+    }
+    if snapshot.version != SNAPSHOT_VERSION {
+        return Err(format!(
+            "远端快照协议版本不兼容（v{}，本机 v{SNAPSHOT_VERSION}）",
+            snapshot.version
+        ));
+    }
+    if snapshot.schema_version > SCHEMA_VERSION {
+        return Err(format!(
+            "远端快照来自更新版本的应用（库版本 {} > 当前 {SCHEMA_VERSION}）",
+            snapshot.schema_version
+        ));
+    }
+
+    Ok(())
 }
 
 fn apply_conn(

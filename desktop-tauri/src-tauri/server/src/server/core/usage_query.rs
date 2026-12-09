@@ -517,11 +517,11 @@ async fn sweep_due(store: &AccountStore) {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    limiter::refresh(&all_accounts);
-    limiter::enforce_disable(store, &all_accounts);
+    if limiter::refresh(&all_accounts) {
+        limiter::enforce_disable(store, &all_accounts);
+    }
     let kinds = limiter::enabled_token_kinds(&all_accounts);
-    if !kinds.is_empty() {
-        limiter::refresh_token_facts(&kinds);
+    if !kinds.is_empty() && limiter::refresh_token_facts(&kinds) {
         enforce_token_disable(store, &all_accounts, now);
     }
     let records = usage_records::cached_snapshot();

@@ -25,6 +25,10 @@ use crate::server::logging;
 
 mod archive;
 mod keys;
+#[cfg(feature = "postgres-backend")]
+mod postgres_export;
+#[cfg(feature = "postgres-backend")]
+mod postgres_restore;
 mod restore;
 mod safety;
 mod sql_import;
@@ -37,6 +41,8 @@ mod tests;
 
 pub use archive::{BACKUP_EXTENSION, MAX_BACKUP_BYTES};
 pub use temp::transfer_file;
+#[cfg(feature = "postgres-backend")]
+pub use postgres_restore::restore_postgres_cold;
 use temp::TempRestoreDb;
 
 /// 导出文件的第一行。导入端只认带这个前缀的文件 —— 用户的其它 SQL
@@ -312,19 +318,28 @@ pub fn export_to_file(
     password: &str,
 ) -> Result<Value, String> {
     archive::validate_password(password, true)?;
+    export_file(target, |output| {
+        archive::export(
+            db,
+            output,
+            include_logs,
+            password,
+            &crate::paths::config_dir(),
+        )
+    })
+}
+
+fn export_file(
+    target: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> Result<Value, String>,
+) -> Result<Value, String> {
     let parent = target.parent().ok_or("备份路径缺少父目录")?;
     std::fs::create_dir_all(parent).map_err(|error| format!("创建备份目录失败: {error}"))?;
     let mut output = tempfile::Builder::new()
         .prefix(".agent2api-backup-")
         .tempfile_in(parent)
         .map_err(|error| format!("创建备份文件失败: {error}"))?;
-    let result = archive::export(
-        db,
-        output.as_file_mut(),
-        include_logs,
-        password,
-        &crate::paths::config_dir(),
-    )?;
+    let result = write(output.as_file_mut())?;
     output
         .as_file()
         .sync_all()
@@ -352,6 +367,35 @@ pub fn export_to_writer(
         password,
         &crate::paths::config_dir(),
     )
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn export_postgres_to_writer(
+    store: &super::postgres::PostgresStore,
+    writer: &mut impl Write,
+    include_logs: bool,
+    password: &str,
+) -> Result<Value, String> {
+    postgres_export::export(
+        store,
+        writer,
+        include_logs,
+        password,
+        &crate::paths::config_dir(),
+    )
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn export_postgres_to_file(
+    store: &super::postgres::PostgresStore,
+    target: &Path,
+    include_logs: bool,
+    password: &str,
+) -> Result<Value, String> {
+    archive::validate_password(password, true)?;
+    export_file(target, |output| {
+        export_postgres_to_writer(store, output, include_logs, password)
+    })
 }
 
 /// 主库 → 内存库的一致性快照（主连接锁只持拷贝那一下，见模块头）。

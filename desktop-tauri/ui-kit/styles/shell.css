@@ -22,13 +22,30 @@ body.has-titlebar .shell {
   border-right: 1px solid var(--sidebar-border);
 }
 
-.brand {
+.brand,
+.brand-row {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
+}
+
+.brand {
   padding: 2px 4px 12px;
   border-bottom: 1px solid var(--sidebar-border);
+}
+
+.brand-with-version {
+  flex-direction: column;
+  gap: 4px;
+}
+
+.brand-row { max-width: 100%; }
+
+.brand-version {
+  color: var(--sidebar-muted);
+  font-size: 11px;
+  line-height: 1.35;
 }
 
 .brand-logo {

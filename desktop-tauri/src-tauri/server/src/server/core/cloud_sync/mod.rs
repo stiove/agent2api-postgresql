@@ -59,6 +59,11 @@ pub(crate) fn install(db: Option<Db>) {
     settings::install(db);
 }
 
+#[cfg(feature = "postgres-backend")]
+pub(crate) fn install_postgres(store: crate::server::db::postgres::PostgresStore) -> Result<(), String> {
+    settings::install_postgres(store)
+}
+
 /// 全局同步锁（上传 / 下载 / 自动同步共用）
 pub(crate) fn sync_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -110,7 +115,7 @@ pub(crate) fn save_settings(input: settings::SaveInput) -> Result<Value, String>
 /// 理由见 `settings::validate_remote` 的注释（新机器第一次下载时本机还没有密码）。
 /// 真正需要密码的是上传（见 `upload_locked`），那里单独报错。
 fn require_enabled() -> Result<settings::CloudSyncSettings, String> {
-    let settings = settings::load();
+    let settings = settings::load_checked()?;
     if !settings.enabled {
         return Err("云同步未启用，请先在设置里打开开关".to_string());
     }
@@ -125,7 +130,7 @@ fn require_enabled() -> Result<settings::CloudSyncSettings, String> {
 pub(crate) async fn test_connection(input: settings::SaveInput) -> Result<Value, String> {
     // 用「当前已保存的密文 + 这次输入的明文」拼一份临时设置来测：
     // 用户改了密码但还没保存时，测的应该是新密码。
-    let mut probe = settings::load();
+    let mut probe = settings::load_checked()?;
     probe.provider = input.provider;
     probe.webdav.base_url = input.webdav_base_url;
     probe.webdav.username = input.webdav_username;
@@ -216,9 +221,26 @@ pub(crate) async fn upload(db: &Db) -> Result<Value, String> {
     let _guard = sync_lock().lock().await;
     let settings = require_enabled()?;
     let snapshot = snapshot::build(db)?;
+    upload_snapshot(&settings, snapshot).await
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) async fn upload_postgres(
+    store: &crate::server::db::postgres::PostgresStore,
+) -> Result<Value, String> {
+    let _guard = sync_lock().lock().await;
+    let settings = require_enabled()?;
+    let snapshot = crate::server::db::postgres::run_blocking(|| store.build_cloud_snapshot())?;
+    upload_snapshot(&settings, snapshot).await
+}
+
+async fn upload_snapshot(
+    settings: &settings::CloudSyncSettings,
+    snapshot: snapshot::Snapshot,
+) -> Result<Value, String> {
     let key = crypto::backup_key(SecretScope::Accounts)?.map(Zeroizing::new);
     let content_hash = snapshot.content_hash(key.as_deref())?;
-    upload_locked(&settings, snapshot, content_hash, key).await
+    upload_locked(settings, snapshot, content_hash, key).await
 }
 
 /// 上传本体（调用方已持锁）。自动同步也走这里，避免两处顺序漂移。
@@ -320,7 +342,23 @@ pub(crate) async fn upload_locked(
 pub(crate) async fn download(db: &Db, config_dir: &std::path::Path) -> Result<Value, String> {
     let _guard = sync_lock().lock().await;
     let settings = require_enabled()?;
-    download_locked(db, config_dir, &settings).await
+    download_locked(DownloadStorage::Sqlite(db), config_dir, &settings).await
+}
+
+#[cfg(feature = "postgres-backend")]
+pub(crate) async fn download_postgres(
+    store: &crate::server::db::postgres::PostgresStore,
+    config_dir: &std::path::Path,
+) -> Result<Value, String> {
+    let _guard = sync_lock().lock().await;
+    let settings = require_enabled()?;
+    download_locked(DownloadStorage::Postgres(store), config_dir, &settings).await
+}
+
+enum DownloadStorage<'a> {
+    Sqlite(&'a Db),
+    #[cfg(feature = "postgres-backend")]
+    Postgres(&'a crate::server::db::postgres::PostgresStore),
 }
 
 /// 下载本体（调用方已持锁）。
@@ -328,8 +366,8 @@ pub(crate) async fn download(db: &Db, config_dir: &std::path::Path) -> Result<Va
 /// 下载期间用 `auto_sync` 的抑制守卫包住「应用 + 重装」这一段：替换数据会写
 /// 三张表，若不抑制，自动同步会立刻把刚下载的内容再传一遍（白跑一趟，而且
 /// 若远端是别人传的，这一传就把「我刚下载的」变成「我覆盖的」）。
-pub(crate) async fn download_locked(
-    db: &Db,
+async fn download_locked(
+    storage: DownloadStorage<'_>,
     config_dir: &std::path::Path,
     settings: &settings::CloudSyncSettings,
 ) -> Result<Value, String> {
@@ -355,20 +393,42 @@ pub(crate) async fn download_locked(
     let snapshot: snapshot::Snapshot = serde_json::from_slice(&snapshot_bytes)
         .map_err(|error| format!("远端 snapshot.json 解析失败: {error}"))?;
 
-    // 安全备份：用**当前**数据构建一份快照写到 backups/
-    let safety = {
-        let current = snapshot::build(db)?;
-        snapshot::safety_backup(&current, config_dir)?
-    };
-
     let _suppress = auto_sync::SuppressionGuard::new();
-    let (applied, content_hash) = snapshot::apply(db, &snapshot, key.as_deref())?;
-    crate::server::config::reload();
+    let (applied, content_hash, safety) = match &storage {
+        DownloadStorage::Sqlite(db) => {
+            let current = snapshot::build(db)?;
+            let safety = snapshot::safety_backup(&current, config_dir)?;
+            let (applied, content_hash) = snapshot::apply(db, &snapshot, key.as_deref())?;
+            crate::server::config::reload();
+            (applied, content_hash, safety)
+        }
+        #[cfg(feature = "postgres-backend")]
+        DownloadStorage::Postgres(store) => {
+            snapshot::validate_snapshot(&snapshot)?;
+            crate::server::core::blocking::in_place(|| {
+                crate::server::config::with_postgres_replacement(|| {
+                    crate::server::db::postgres::run_blocking(|| async {
+                        let epoch = store.advance_cloud_account_epoch().await?;
+                        store.apply_cloud_snapshot(&snapshot, key.as_deref(), config_dir, &epoch).await
+                    })
+                })
+            })?
+        }
+    };
     crate::server::core::usage_records::reload_facts();
     crate::server::core::limiter::sources::reload();
     crate::server::core::limiter::counter::invalidate();
     crate::server::core::key_usage::invalidate();
-    if let Err(error) = crate::server::core::plugin_host::script::reconcile_after_restore(db).await {
+    let identity_result = match &storage {
+        DownloadStorage::Sqlite(db) => {
+            crate::server::core::plugin_host::script::reconcile_after_restore(db).await
+        }
+        #[cfg(feature = "postgres-backend")]
+        DownloadStorage::Postgres(store) => {
+            crate::server::core::plugin_host::script::reconcile_after_postgres_restore(store).await
+        }
+    };
+    if let Err(error) = identity_result {
         logging::log_with_level(
             "[CloudSync]",
             &format!("⚠️ 同步脚本插件身份映射失败：{error}"),

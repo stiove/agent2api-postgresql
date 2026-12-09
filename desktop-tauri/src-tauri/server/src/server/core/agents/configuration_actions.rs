@@ -2,7 +2,16 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::server::{core::account_store::AccountStore, db::Db};
+use crate::server::core::account_store::AccountStore;
+use super::store::ProfileStorage;
+
+fn backend_from_storage(storage: ProfileStorage<'_>) -> store::Backend<'_> {
+    match storage {
+        ProfileStorage::Sqlite(db) => store::Backend::Db(db),
+        #[cfg(feature = "postgres-backend")]
+        ProfileStorage::Postgres(db) => store::Backend::Postgres(db),
+    }
+}
 use super::{apply, catalog, clients, configurations, discover, model_config, native, paths, preview, store, validate, ClientDef, Profile};
 
 #[derive(Clone, Copy)]
@@ -77,8 +86,8 @@ fn validate_save(def: &ClientDef, path: &Path, profile: &Profile, live: Option<&
     Ok(())
 }
 
-pub fn save(def: &ClientDef, payload: &Value, db: Option<&Db>, port: u16) -> Result<(), String> {
-    save_with(def, payload, store::Backend::Db(db), port)
+pub(crate) fn save(def: &ClientDef, payload: &Value, db: ProfileStorage<'_>, port: u16) -> Result<(), String> {
+    save_with(def, payload, backend_from_storage(db), port)
 }
 
 pub fn save_with(def: &ClientDef, payload: &Value, backend: store::Backend<'_>, port: u16) -> Result<(), String> {
@@ -101,8 +110,8 @@ pub fn save_with(def: &ClientDef, payload: &Value, backend: store::Backend<'_>, 
     store::save_client_into(backend, def.id, &context.profiles, &context.revision)
 }
 
-pub fn remove_saved(def: &ClientDef, payload: &Value, db: Option<&Db>, port: u16) -> Result<(), String> {
-    remove_saved_with(def, payload, store::Backend::Db(db), port)
+pub(crate) fn remove_saved(def: &ClientDef, payload: &Value, db: ProfileStorage<'_>, port: u16) -> Result<(), String> {
+    remove_saved_with(def, payload, backend_from_storage(db), port)
 }
 
 pub fn remove_saved_with(def: &ClientDef, payload: &Value, backend: store::Backend<'_>, port: u16) -> Result<(), String> {
@@ -258,8 +267,8 @@ pub fn create_preview_with(
     preview::create_restore(def.id, &plan)
 }
 
-pub fn apply(def: &ClientDef, payload: &Value, accounts: &AccountStore, db: Option<&Db>, port: u16) -> Result<Value, String> {
-    apply_with(def, payload, store::Backend::Db(db), ModelValidator::Local(accounts), port)
+pub(crate) fn apply(def: &ClientDef, payload: &Value, accounts: &AccountStore, db: ProfileStorage<'_>, port: u16) -> Result<Value, String> {
+    apply_with(def, payload, backend_from_storage(db), ModelValidator::Local(accounts), port)
 }
 
 pub fn apply_with(

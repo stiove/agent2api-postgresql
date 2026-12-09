@@ -1,11 +1,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::server::{db::Db, logging};
+use crate::server::{core::kv_cache::CacheStorage, db::Db, logging};
+#[cfg(feature = "postgres-backend")]
+use crate::server::db::postgres::PostgresStore;
 
 mod defaults;
 mod network;
@@ -22,7 +23,7 @@ pub struct AdvertisementCache {
 }
 
 struct Inner {
-    db: Option<Db>,
+    storage: CacheStorage,
     state: Mutex<State>,
 }
 
@@ -47,19 +48,17 @@ struct Stored {
 
 impl AdvertisementCache {
     pub fn new(db: Option<Db>) -> Self {
-        let cached = db
-            .as_ref()
-            .and_then(|db| {
-                db.with(|conn| {
-                    conn.query_row("SELECT value FROM kv WHERE key = ?1", [CACHE_KEY], |row| {
-                        row.get::<_, String>(0)
-                    })
-                    .optional()
-                    .ok()
-                    .flatten()
-                })
-            })
-            .flatten()
+        Self::with_storage(CacheStorage::from(db))
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn new_postgres(db: PostgresStore) -> Self {
+        Self::with_storage(CacheStorage::Postgres(db))
+    }
+
+    fn with_storage(storage: CacheStorage) -> Self {
+        let cached = storage
+            .load(CACHE_KEY)
             .filter(|text| text.len() <= MAX_FEED_BYTES)
             .and_then(|text| serde_json::from_str::<Stored>(&text).ok())
             .filter(|stored| {
@@ -77,7 +76,7 @@ impl AdvertisementCache {
             .unwrap_or(0);
         Self {
             inner: Arc::new(Inner {
-                db,
+                storage,
                 state: Mutex::new(State {
                     cached,
                     observed_at: Some(monotonic_now),
@@ -198,14 +197,9 @@ impl AdvertisementCache {
                 .map_err(|_| "官网广告配置请求超时".to_string())
                 .and_then(|result| result);
             let accepted = cache.apply_fetch_result(result, started);
-            if let (Some(stored), Some(db)) = (accepted, cache.inner.db.clone()) {
+            if let Some(stored) = accepted {
                 if let Ok(text) = serde_json::to_string(&stored) {
-                    let _ = tokio::task::spawn_blocking(move || db.with(|conn| {
-                        conn.execute(
-                            "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                            [CACHE_KEY, &text],
-                        )
-                    })).await;
+                    cache.inner.storage.save_async(CACHE_KEY.to_string(), text).await;
                 }
             }
         });
