@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 
 use super::{RoutingProfile, RoutingProfiles, CONFIG, CONFIG_UPDATE_LOCK};
 use crate::server::core::{account_order, account_store::store::AccountStore, routing, routing_scope};
+use crate::server::core::account_store::state::StoredAccount;
+
+const GLOBAL_SETTINGS: [&str; 3] = [
+    super::KEY_ROUTING_STRATEGY,
+    super::KEY_ROUTING_STICKY,
+    super::KEY_ROUTING_PRIORITY,
+];
 
 pub fn revision(profile: &RoutingProfile, settings: super::RoutingSettings, customized: bool) -> String {
     let value = json!({
@@ -27,8 +34,81 @@ pub fn save_workspace(
     // 模型目录可能回读账号状态，必须在获取账号锁前解析。
     let available = (!model.is_empty()).then(|| crate::server::core::providers::catalog::forwarding_providers(model));
     let guard = store.guard();
-    let state = store.load(&guard);
-    let visible: Vec<Value> = state.accounts.iter()
+    let prepare = |accounts: &[StoredAccount]| prepare_workspace(
+        store, accounts, available, model, profile, expected,
+    );
+    #[cfg(feature = "postgres-backend")]
+    let next = if let Some(postgres) = store.postgres() {
+        crate::server::db::postgres::run_blocking(|| async {
+            postgres.accounts().edit_routing(|accounts| {
+                let (next, priorities) = prepare(accounts)?;
+                let priorities: HashMap<_, _> = priorities.into_iter().collect();
+                for account in accounts {
+                    if let Some(&priority) = priorities.get(account.id()) {
+                        account.set_priority(priority);
+                    }
+                }
+                let settings = workspace_settings(&next, model);
+                Ok((next, settings))
+            }).await
+        })?
+    } else {
+        save_sqlite(store, &guard, model, prepare)?
+    };
+    #[cfg(not(feature = "postgres-backend"))]
+    let next = save_sqlite(store, &guard, model, prepare)?;
+    crate::server::core::providers::catalog::invalidate();
+    *CONFIG.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(next);
+    crate::server::core::providers::catalog::invalidate();
+    drop(guard);
+    crate::server::core::cloud_sync::auto_sync::notify_change();
+    Ok(())
+}
+
+fn workspace_settings(next: &super::RuntimeConfig, model: &str) -> Vec<(&'static str, String)> {
+    let mut settings = vec![(super::KEY_ROUTING_PROFILES, next.raw[super::KEY_ROUTING_PROFILES].to_string())];
+    if model.is_empty() {
+        settings.extend(GLOBAL_SETTINGS.into_iter().filter_map(|key| {
+            next.raw.get(key).map(|value| (key, value.to_string()))
+        }));
+    }
+    settings
+}
+
+fn save_sqlite(
+    store: &AccountStore,
+    guard: &std::sync::MutexGuard<'_, ()>,
+    model: &str,
+    prepare: impl FnOnce(&[StoredAccount]) -> Result<(super::RuntimeConfig, Vec<(String, i64)>), String>,
+) -> Result<super::RuntimeConfig, String> {
+    let state = store.load(guard);
+    let (next, priorities) = prepare(&state.accounts)?;
+    let settings = workspace_settings(&next, model);
+    store.with_conn_mut(guard, |conn| {
+        let tx = conn.transaction()?;
+        for (key, value) in &settings {
+            tx.execute(
+                "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                rusqlite::params![key, value],
+            )?;
+        }
+        if model.is_empty() {
+            crate::server::core::account_store::sql::apply_priorities(&tx, &priorities)?;
+        }
+        tx.commit()
+    }).map_err(|error| error.message)?;
+    Ok(next)
+}
+
+fn prepare_workspace(
+    store: &AccountStore,
+    accounts: &[StoredAccount],
+    available: Option<Vec<String>>,
+    model: &str,
+    profile: Option<RoutingProfile>,
+    expected: &str,
+) -> Result<(super::RuntimeConfig, Vec<(String, i64)>), String> {
+    let visible: Vec<Value> = accounts.iter()
         .filter(|record| crate::server::core::account_store::store_view::account_visible(&record.provider()))
         .map(|record| store.public_account(record)).collect();
     let available = available.unwrap_or_else(|| routing_scope::available_providers(&visible));
@@ -69,7 +149,7 @@ pub fn save_workspace(
             for group in &mut groups { if positions.contains_key(group.0.as_str()) { if let Some(next) = replacement.next() { *group = next; } } }
             let mut ids = groups.into_iter().flat_map(|(_, members)| members.into_iter().filter_map(|account| routing::account_id(&account).map(str::to_string)));
             let visible_ids: std::collections::HashSet<_> = sorting.account_order.values().flatten().cloned().collect();
-            let mut records: Vec<_> = state.accounts.iter().collect();
+            let mut records: Vec<_> = accounts.iter().collect();
             records.sort_by_key(|record| record.order_key());
             priorities = records.into_iter().enumerate().map(|(index, record)| {
                 (if visible_ids.contains(record.id()) { ids.next().unwrap_or_else(|| record.id().to_string()) } else { record.id().to_string() }, index as i64)
@@ -87,23 +167,7 @@ pub fn save_workspace(
     } else if let Some(profile) = profile { profiles.models.insert(model.to_string(), profile); }
     else { profiles.models.remove(model); }
     let serialized = serde_json::to_value(&profiles).map_err(|error| error.to_string())?;
-    next.raw.insert("routingProfiles".into(), serialized.clone());
-    store.with_conn_mut(&guard, |conn| {
-        let tx = conn.transaction()?;
-        tx.execute("INSERT INTO kv(key,value) VALUES('routingProfiles',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![serialized.to_string()])?;
-        if model.is_empty() {
-            for key in [super::KEY_ROUTING_STRATEGY, super::KEY_ROUTING_STICKY, super::KEY_ROUTING_PRIORITY] {
-                if let Some(value) = next.raw.get(key) { tx.execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![key, value.to_string()])?; }
-            }
-            crate::server::core::account_store::sql::apply_priorities(&tx, &priorities)?;
-        }
-        tx.commit()
-    }).map_err(|error| error.to_string())?;
+    next.raw.insert(super::KEY_ROUTING_PROFILES.into(), serialized);
     next.routing_profiles = Arc::new(profiles);
-    crate::server::core::providers::catalog::invalidate();
-    *CONFIG.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(next);
-    crate::server::core::providers::catalog::invalidate();
-    drop(guard);
-    crate::server::core::cloud_sync::auto_sync::notify_change();
-    Ok(())
+    Ok((next, priorities))
 }

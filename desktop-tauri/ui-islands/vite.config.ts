@@ -39,7 +39,7 @@ export default defineConfig({
    */
   define: {
     'process.env.NODE_ENV': JSON.stringify('production'),
-    __AGENT2API_DISPLAY_VERSION__: JSON.stringify(`${version}-pg-stiove0.1`),
+    __AGENT2API_DISPLAY_VERSION__: JSON.stringify(`${version}-pg-stiove0.2`),
   },
   build: {
     outDir: '../ui/islands',

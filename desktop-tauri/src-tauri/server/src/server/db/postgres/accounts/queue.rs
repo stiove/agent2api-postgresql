@@ -11,6 +11,61 @@ use super::{
 };
 
 impl AccountRepository<'_> {
+    pub(crate) async fn edit_routing<T>(
+        &self,
+        edit: impl FnOnce(&mut [StoredAccount]) -> Result<(T, Vec<(&'static str, String)>), String>,
+    ) -> Result<T, String> {
+        let mut tx = self.begin_write().await?;
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, provider, data FROM agent2api.accounts ORDER BY storage_order FOR UPDATE",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        let mut accounts = Vec::with_capacity(rows.len());
+        for (id, provider, data) in &rows {
+            let record = decode_data(data).map_err(|error| error.describe().to_owned())?;
+            if record.id() != id || record.provider() != *provider {
+                return Err("账号记录与数据库不一致，路由配置未保存".into());
+            }
+            accounts.push(record);
+        }
+        let original_fields: Vec<_> = accounts.iter()
+            .map(|record| (record.enabled(), record.priority())).collect();
+        let (output, settings) = edit(&mut accounts)?;
+        let changes: Vec<_> = accounts.iter().zip(&rows).zip(original_fields)
+            .filter(|((record, _), old)| (record.enabled(), record.priority()) != *old)
+            .collect();
+        if !changes.is_empty() {
+            let epoch: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM agent2api.kv WHERE key = 'accountCredentialEpoch' FOR SHARE",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+            let triggers = external_triggers(&mut tx).await?;
+            for ((record, (_, provider, data)), _) in &changes {
+                write_existing(&mut tx, record, provider, data, epoch.as_deref(), triggers).await?;
+            }
+        }
+        for (key, value) in settings {
+            sqlx::query(
+                "INSERT INTO agent2api.kv (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind(key)
+            .bind(value)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        }
+        tx.commit().await.map_err(storage_error)?;
+        if !changes.is_empty() {
+            panel_events::notify(Change::Accounts);
+        }
+        Ok(output)
+    }
+
     /// Read, validate and persist one queue edit under the account writer lock.
     /// Existing accounts stay in their original physical storage order.
     pub(crate) async fn edit_queue<T>(
