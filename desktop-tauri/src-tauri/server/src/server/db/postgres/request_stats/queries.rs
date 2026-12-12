@@ -12,6 +12,7 @@ use crate::server::request_stats::SummaryMode;
 #[derive(Debug)]
 pub struct RequestPage {
     pub entries: Vec<RequestRecord>,
+    pub local_devices: std::collections::HashMap<String, (String, String)>,
     pub total: i64,
     pub matched: i64,
     pub running: i64,
@@ -78,6 +79,7 @@ impl RequestStatsRepository<'_> {
     pub async fn query_page(&self, filter: &RequestQuery) -> Result<RequestPage, String> {
         let mut tx = begin_request_read(self.pool).await?;
         let entries = list_requests(&mut tx, filter).await?;
+        let local_devices = super::local_direct::devices_for_page(&mut tx, &entries).await?;
         let summary = if filter.list_only && filter.summary_mode != SummaryMode::None {
             let base_filter = RequestQuery {
                 status: None,
@@ -106,6 +108,7 @@ impl RequestStatsRepository<'_> {
         tx.commit().await.map_err(storage_error)?;
         Ok(RequestPage {
             entries,
+            local_devices,
             total,
             matched,
             running,

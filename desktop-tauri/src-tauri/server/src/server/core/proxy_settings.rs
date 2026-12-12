@@ -10,7 +10,7 @@ use crate::server::db::Db;
 use crate::server::db::postgres::run_blocking;
 
 pub const KV_KEY: &str = "proxySettings";
-pub const DEFAULT_TEST_URL: &str = "https://www.google.com/";
+pub const DEFAULT_TEST_URL: &str = "https://www.google.com/generate_204";
 const MAX_URL_LENGTH: usize = 2048;
 static DB: OnceLock<Option<Db>> = OnceLock::new();
 

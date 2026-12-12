@@ -77,7 +77,7 @@ fn check_cold_restore(url: &str) -> Result<(), String> {
     })?;
 
     let restored = restore_postgres_cold(target_url.as_str(), &valid, PASSWORD)?;
-    assert_eq!(restored["schemaVersion"], 17);
+    assert_eq!(restored["schemaVersion"], RESTORED_SCHEMA);
     assert_eq!(restored["tables"], 32);
     assert!(restore_postgres_cold(target_url.as_str(), &valid, PASSWORD).is_err());
     run_blocking(|| async {

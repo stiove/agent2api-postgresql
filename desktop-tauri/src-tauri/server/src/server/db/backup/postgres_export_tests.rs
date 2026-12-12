@@ -56,14 +56,14 @@ fn check_roundtrip(url: &str) -> Result<(), String> {
 
     let restored =
         archive::read_payload(&source, password, config.path(), archive::POSTGRES_FORMAT)?;
-    assert_eq!(restored.schema_version, Some(17));
+    assert_eq!(restored.schema_version, Some(crate::server::db::postgres::SCHEMA_VERSION));
     let source_keys = restored.keys.expect("backup contains key artifacts");
     assert!(source_keys
         .names()
         .contains(&SecretScope::Accounts.key_file().to_owned()));
     let mut payload = restored.sql;
     let (index, data_end) = read_index(&mut payload)?;
-    assert_eq!(index.schema_version, 17);
+    assert_eq!(index.schema_version, crate::server::db::postgres::SCHEMA_VERSION);
     assert_eq!(index.tables.len(), 32);
     assert_eq!(index.sequences.len(), 10);
     let last_log = index

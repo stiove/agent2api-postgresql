@@ -23,7 +23,50 @@ const REF_COLUMNS: &str = "request_id, agent_id, root_kind, source_key, conversa
     conversation_title, workspace_uri, db_path, transcript_path, step_index, response_id, ts,
     created_at, device_id, device_name";
 
+pub(super) async fn devices_for_page(
+    conn: &mut PgConnection,
+    entries: &[RequestRecord],
+) -> Result<HashMap<String, (String, String)>, String> {
+    let ids: Vec<&[u8]> = entries.iter()
+        .filter(|row| row.entry.origin.as_bytes() == LOCAL && !row.entry.id.is_empty())
+        .map(|row| row.entry.id.as_bytes())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT request_id, device_id, device_name FROM agent2api.local_direct_refs
+         WHERE request_id = ANY($1::bytea[])",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await
+    .map_err(storage_error)?;
+    rows.into_iter().map(|(id, device, name)| {
+        Ok((text(id)?, (text(device)?, text(name)?)))
+    }).collect()
+}
+
 impl RequestStatsRepository<'_> {
+    pub(crate) async fn rename_local_direct_device(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<usize, String> {
+        let mut tx = begin_request_transaction(self.pool).await?;
+        let updated = sqlx::query(
+            "UPDATE agent2api.local_direct_refs SET device_name = $1 WHERE device_id = $2",
+        )
+        .bind(name.as_bytes())
+        .bind(id.as_bytes())
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?
+        .rows_affected();
+        tx.commit().await.map_err(storage_error)?;
+        Ok(updated as usize)
+    }
+
     pub(crate) async fn detail(
         &self,
         row_id: Option<i64>,

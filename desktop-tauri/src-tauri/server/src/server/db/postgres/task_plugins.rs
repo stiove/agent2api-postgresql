@@ -55,16 +55,19 @@ impl<'a> TaskPluginsRepository<'a> {
                 id, name, description, version, source, signed, enabled, icon,
                 default_cron, default_timezone, default_timeout, domains_json,
                 declares_notify, notify_allowed, fields_json, actions_json,
-                status_fields_json, script_body, created_at, updated_at, source_info_json
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+                status_fields_json, script_body, created_at, updated_at, source_info_json,
+                declares_captcha, captcha_allowed
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
              ON CONFLICT (id) DO UPDATE SET
                 name=EXCLUDED.name, description=EXCLUDED.description, version=EXCLUDED.version,
                 source=EXCLUDED.source, signed=EXCLUDED.signed,
-                enabled=CASE WHEN $22 THEN p.enabled ELSE EXCLUDED.enabled END,
+                enabled=CASE WHEN $24 THEN p.enabled ELSE EXCLUDED.enabled END,
                 icon=EXCLUDED.icon, default_cron=EXCLUDED.default_cron,
                 default_timezone=EXCLUDED.default_timezone, default_timeout=EXCLUDED.default_timeout,
                 domains_json=EXCLUDED.domains_json, declares_notify=EXCLUDED.declares_notify,
-                notify_allowed=CASE WHEN $22 THEN p.notify_allowed ELSE EXCLUDED.notify_allowed END,
+                notify_allowed=CASE WHEN $24 THEN p.notify_allowed ELSE EXCLUDED.notify_allowed END,
+                declares_captcha=EXCLUDED.declares_captcha,
+                captcha_allowed=CASE WHEN $24 THEN p.captcha_allowed ELSE EXCLUDED.captcha_allowed END,
                 fields_json=EXCLUDED.fields_json, actions_json=EXCLUDED.actions_json,
                 status_fields_json=EXCLUDED.status_fields_json, script_body=EXCLUDED.script_body,
                 updated_at=EXCLUDED.updated_at, source_info_json=EXCLUDED.source_info_json
@@ -91,6 +94,8 @@ impl<'a> TaskPluginsRepository<'a> {
         .bind(plugin.created_at)
         .bind(plugin.updated_at)
         .bind(plugin.source_info.as_ref().map(json_bytes).transpose()?.unwrap_or_default())
+        .bind(i64::from(plugin.declares_captcha))
+        .bind(i64::from(plugin.captcha_allowed))
         .bind(preserve_permissions)
         .fetch_one(self.pool)
         .await
@@ -103,17 +108,19 @@ impl<'a> TaskPluginsRepository<'a> {
         id: &str,
         enabled: Option<bool>,
         notify_allowed: Option<bool>,
+        captcha_allowed: Option<bool>,
         now: i64,
     ) -> Result<TaskPlugin, String> {
         sqlx::query(
             "UPDATE agent2api.task_plugins SET
                 enabled=COALESCE($2, enabled), notify_allowed=COALESCE($3, notify_allowed),
-                updated_at=$4
+                captcha_allowed=COALESCE($4, captcha_allowed), updated_at=$5
              WHERE id=$1 RETURNING *",
         )
         .bind(id.as_bytes())
         .bind(enabled.map(i64::from))
         .bind(notify_allowed.map(i64::from))
+        .bind(captcha_allowed.map(i64::from))
         .bind(now)
         .fetch_optional(self.pool)
         .await
@@ -240,6 +247,8 @@ fn decode_plugin(row: PgRow) -> Result<TaskPlugin, String> {
         domains: json_default(&row, "domains_json")?,
         declares_notify: integer(&row, "declares_notify")? != 0,
         notify_allowed: integer(&row, "notify_allowed")? != 0,
+        declares_captcha: integer(&row, "declares_captcha")? != 0,
+        captcha_allowed: integer(&row, "captcha_allowed")? != 0,
         fields: json_default(&row, "fields_json")?,
         actions: json_default(&row, "actions_json")?,
         status_fields: json_default(&row, "status_fields_json")?,

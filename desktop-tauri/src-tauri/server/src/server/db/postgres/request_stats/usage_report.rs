@@ -33,6 +33,13 @@ struct UsageFields {
     prompt_tokens: i64,
     completion_tokens: i64,
     cost_usd: Option<f64>,
+    origin: String,
+    is_stream: Option<bool>,
+    decode_tokens: Option<i64>,
+    decode_ms: Option<i64>,
+    decode_status: String,
+    duration_ms: i64,
+    first_response_ms: Option<i64>,
 }
 
 impl RequestStatsRepository<'_> {
@@ -99,6 +106,13 @@ impl RequestStatsRepository<'_> {
                         prompt_tokens: usage.prompt_tokens,
                         completion_tokens: usage.completion_tokens,
                         successful: (200..300).contains(&status) && !failed,
+                        origin: usage.origin,
+                        is_stream: usage.is_stream,
+                        decode_tokens: usage.decode_tokens,
+                        decode_ms: usage.decode_ms,
+                        decode_status: usage.decode_status,
+                        duration_ms: usage.duration_ms,
+                        first_response_ms: usage.first_response_ms,
                     });
                 }
             }

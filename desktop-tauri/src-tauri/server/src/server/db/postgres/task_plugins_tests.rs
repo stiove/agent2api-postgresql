@@ -21,13 +21,15 @@ fn fixture(url: &str) -> Result<(), String> {
     let pg = run_blocking(|| PostgresStore::connect(url))?;
     store::install_postgres(pg.clone())?;
     let mut plugin: TaskPlugin = serde_json::from_value(json!({
-        "id": "fixture-task-plugin", "name": "Fixture", "declaresNotify": true,
+        "id": "fixture-task-plugin", "name": "Fixture", "declaresNotify": true, "declaresCaptcha": true,
         "fields": [{"key": "pass", "label": "Pass", "type": "password"}],
         "actions": [{"id": "check", "label": "Check past state"}]
     })).map_err(|error| error.to_string())?;
     plugin = store::upsert_plugin(plugin, false)?;
-    store::patch_plugin(&plugin.id, None, Some(false))?;
-    assert!(!store::upsert_plugin(plugin.clone(), true)?.notify_allowed);
+    assert!(plugin.declares_captcha && plugin.captcha_allowed);
+    store::patch_plugin(&plugin.id, None, Some(false), Some(false))?;
+    let updated = store::upsert_plugin(plugin.clone(), true)?;
+    assert!(!updated.notify_allowed && !updated.captcha_allowed);
 
     let job = store::save_job(store::JobUpsertInput {
         id: None,

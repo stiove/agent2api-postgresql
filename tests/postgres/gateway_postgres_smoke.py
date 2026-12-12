@@ -197,7 +197,7 @@ def initialize_schema(cleanup, image, postgres, binary_volume):
                       "PostgreSQL schema-only initialization failed")
     receipt = postgres_client(
         postgres, ROLE,
-        "SELECT min(version) = 1 AND count(*) = max(version) AND max(version) >= 17 "
+        "SELECT min(version) = 1 AND count(*) = max(version) AND max(version) >= 18 "
         "AND NOT EXISTS (SELECT 1 FROM agent2api.kv) "
         "AND NOT EXISTS (SELECT 1 FROM agent2api.accounts) "
         "FROM agent2api.schema_migrations", password=APP_PASSWORD,
@@ -612,6 +612,32 @@ def verify_maintenance(gateway, headers, run_id):
                   "Completed local maintenance was missing from history")
 
 
+def fixture_credit_history(postgres):
+    # The second account switched wallet types. Its daily total must use one series only.
+    postgres_value(postgres, """
+        INSERT INTO agent2api.account_credit_snapshots
+            (account_id, wallet_type, ts, credit_used, credit_remaining, credit_total)
+        SELECT id::bytea, wallet::bytea, 1704110400000 + minutes * 60000, used, remaining, 0
+        FROM (VALUES
+            ('balance-only', 'balance:remaining', 0, 0, 100),
+            ('balance-only', 'balance:remaining', 5, 0, 92),
+            ('balance-only', 'balance:remaining', 10, 0, 130),
+            ('balance-only', 'balance:remaining', 15, 0, 124.5),
+            ('mixed', 'balance:remaining', 0, 0, 105),
+            ('mixed', 'balance:remaining', 5, 0, 90),
+            ('mixed', 'meter:usageTotalPackageCredit', 10, 10, 90),
+            ('mixed', 'meter:usageTotalPackageCredit', 15, 13, 87)
+        ) samples(id, wallet, minutes, used, remaining);
+    """)
+
+
+def verify_credit_history(gateway, headers):
+    report = gateway.require("/api/stats/credits?range=all", headers=headers)
+    totals = {row["id"]: (row["creditUsed"], row["resets"]) for row in report["accounts"]}
+    require_check(totals == {"balance-only": (13.5, 0), "mixed": (3, 0)},
+                  "Balance-only credits, recharge handling or cumulative-wallet priority differed")
+
+
 def verify_database_state(postgres, account_count=1):
     observed = postgres_value(postgres, """
         SELECT (SELECT count(*) FROM agent2api.accounts),
@@ -674,6 +700,8 @@ def smoke(
         fixture_requests(gateway, headers, provider, account)
         fixture_assistant(gateway, headers)
         run_id = fixture_maintenance(gateway, headers)
+        fixture_credit_history(postgres)
+        verify_credit_history(gateway, headers)
         verify_database_state(postgres, account_count=3 if account_import else 1)
         gateway.assert_no_sqlite()
         gateway.verify_open_trace(1)
@@ -693,6 +721,7 @@ def smoke(
         verify_history(gateway, headers, account, provider)
         verify_assistant(gateway, headers)
         verify_maintenance(gateway, headers, run_id)
+        verify_credit_history(gateway, headers)
         verify_database_state(postgres, account_count=3 if account_import else 1)
         gateway.verify_open_trace(2)
 

@@ -136,7 +136,7 @@ def smoke(image, postgres_image, binary_volume):
             status, stdout, stderr = run_restore(cleanup, image, postgres, binary_volume, target_url,
                                                   directory, password, secrets_to_check)
             require_check(status == "0" and not stderr, "Valid cold restore failed")
-            require_check(json.loads(stdout) == {"schemaVersion": 17, "tables": 32}, "Cold restore receipt differs")
+            require_check(json.loads(stdout) == {"schemaVersion": 18, "tables": 32}, "Cold restore receipt differs")
 
             require_check(target_value(postgres, account_hash_sql) == original_account,
                           "Cold restore changed the encrypted account data")

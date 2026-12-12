@@ -7,9 +7,9 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use crate::server::core::{
     account_store::sql::decode_data,
     credit_snapshots::{
-        build_report, daily_usage, date_key, day_bounds, day_of_local, day_start, parse_day,
-        should_write_sample, AccountDays, CreditSnapshot, DayUsage, RETENTION_DAYS,
-        ROLLUP_BATCH_DAYS, TOTAL_WALLET,
+        build_report, daily_usage_for_series, date_key, day_bounds, day_of_local, day_start,
+        parse_day, primary_snapshot, should_write_sample, AccountDays, CreditSnapshot, DaySeries,
+        DayUsage, SeriesKind, BALANCE_WALLET, RETENTION_DAYS, ROLLUP_BATCH_DAYS, TOTAL_WALLET,
     },
 };
 use crate::server::request_stats::DailyEntry;
@@ -35,18 +35,18 @@ impl<'a> CreditRepository<'a> {
     ) -> Result<bool, String> {
         let mut tx = self.write_transaction().await?;
         let account = account_id.as_bytes();
-        let total = snapshots.iter().find(|snapshot| snapshot.wallet_type == TOTAL_WALLET);
-        if let Some(total) = total {
+        let primary = primary_snapshot(snapshots);
+        if let Some(wallet) = primary {
             let last = sqlx::query_as(
-                "SELECT ts, credit_used FROM agent2api.account_credit_snapshots
+                "SELECT ts, credit_used, credit_remaining FROM agent2api.account_credit_snapshots
                  WHERE account_id = $1 AND wallet_type = $2 ORDER BY ts DESC LIMIT 1",
             )
             .bind(account)
-            .bind(TOTAL_WALLET.as_bytes())
+            .bind(wallet.wallet_type.as_bytes())
             .fetch_optional(&mut *tx)
             .await
             .map_err(storage_error)?;
-            if !should_write_sample(last, total.credit_used, now) {
+            if !should_write_sample(last, wallet, now) {
                 return Ok(false);
             }
         }
@@ -70,15 +70,16 @@ impl<'a> CreditRepository<'a> {
             .await
             .map_err(storage_error)?;
         }
-        if total.is_some() {
+        if let Some(wallet) = primary {
             sqlx::query(
                 "INSERT INTO agent2api.account_credit_seen (account_id, first_ts)
                  SELECT $1, MIN(ts) FROM agent2api.account_credit_snapshots
                  WHERE account_id = $1 AND wallet_type = $2
-                 ON CONFLICT (account_id) DO NOTHING",
+                 ON CONFLICT (account_id) DO UPDATE SET first_ts = EXCLUDED.first_ts
+                 WHERE EXCLUDED.first_ts < agent2api.account_credit_seen.first_ts",
             )
             .bind(account)
-            .bind(TOTAL_WALLET.as_bytes())
+            .bind(wallet.wallet_type.as_bytes())
             .execute(&mut *tx)
             .await
             .map_err(storage_error)?;
@@ -191,10 +192,11 @@ async fn refresh_rollups(conn: &mut PgConnection, now: i64) -> Result<(), String
         sqlx::query(
             "INSERT INTO agent2api.account_credit_seen (account_id, first_ts)
              SELECT account_id, MIN(ts) FROM agent2api.account_credit_snapshots
-             WHERE wallet_type = $1 GROUP BY account_id
+             WHERE wallet_type IN ($1, $2) GROUP BY account_id
              ON CONFLICT (account_id) DO NOTHING",
         )
         .bind(TOTAL_WALLET.as_bytes())
+        .bind(BALANCE_WALLET.as_bytes())
         .execute(&mut *conn)
         .await
         .map_err(storage_error)?;
@@ -221,7 +223,7 @@ async fn refresh_rollups(conn: &mut PgConnection, now: i64) -> Result<(), String
         let Some(day) = next.filter(|day| *day < today) else { break };
         let key = date_key(day).into_bytes();
         for (account, series) in day_series(conn, day).await? {
-            let Some(usage) = daily_usage(&series, day_of_local).remove(&day) else { continue };
+            let Some(usage) = daily_usage_for_series(&series, day_of_local).remove(&day) else { continue };
             sqlx::query(
                 "INSERT INTO agent2api.account_credit_daily (account_id, day, credit_used, resets, samples)
                  VALUES ($1, $2, $3, $4, $5)
@@ -232,7 +234,7 @@ async fn refresh_rollups(conn: &mut PgConnection, now: i64) -> Result<(), String
             .bind(&key)
             .bind(usage.credit_used)
             .bind(i64::from(usage.resets))
-            .bind(series.len() as i64)
+            .bind(series.points.len() as i64)
             .execute(&mut *conn)
             .await
             .map_err(storage_error)?;
@@ -249,26 +251,34 @@ async fn refresh_rollups(conn: &mut PgConnection, now: i64) -> Result<(), String
     Ok(())
 }
 
-type AccountSeries = BTreeMap<String, Vec<(i64, f64)>>;
+type AccountSeries = BTreeMap<String, DaySeries>;
 
 async fn day_series(conn: &mut PgConnection, day: NaiveDate) -> Result<AccountSeries, String> {
     let Some((start, end)) = day_bounds(day) else { return Ok(BTreeMap::new()) };
-    let rows: Vec<(Vec<u8>, i64, f64)> = sqlx::query_as(
-        "SELECT s.account_id, s.ts, s.credit_used
+    // Prefer a cumulative wallet for the whole account-day, just like SQLite.
+    let rows: Vec<(Vec<u8>, bool, i64, f64)> = sqlx::query_as(
+        "SELECT s.account_id, s.wallet_type = $1 AS cumulative, s.ts,
+                CASE WHEN s.wallet_type = $1 THEN s.credit_used ELSE s.credit_remaining END
          FROM agent2api.account_credit_seen a JOIN agent2api.account_credit_snapshots s
            ON s.account_id = a.account_id
-         WHERE a.first_ts < $3 AND s.wallet_type = $1 AND s.ts >= $2 AND s.ts < $3
-         ORDER BY s.account_id, s.ts",
+         WHERE a.first_ts < $3 AND s.wallet_type IN ($1, $4) AND s.ts >= $2 AND s.ts < $3
+         ORDER BY s.account_id, cumulative DESC, s.ts",
     )
     .bind(TOTAL_WALLET.as_bytes())
     .bind(start)
     .bind(end)
+    .bind(BALANCE_WALLET.as_bytes())
     .fetch_all(conn)
     .await
     .map_err(storage_error)?;
     let mut out: AccountSeries = BTreeMap::new();
-    for (account, timestamp, used) in rows {
-        out.entry(utf8(account)?).or_default().push((timestamp, used));
+    for (account, cumulative, timestamp, reading) in rows {
+        let kind = if cumulative { SeriesKind::Used } else { SeriesKind::Remaining };
+        let series = out.entry(utf8(account)?)
+            .or_insert_with(|| DaySeries { kind, points: Vec::new() });
+        if series.kind == kind {
+            series.points.push((timestamp, reading));
+        }
     }
     Ok(out)
 }
@@ -311,13 +321,13 @@ async fn usage_by_day(
         let present = actual_days(conn, start, last).await?;
         for day in present.into_iter().filter(|day| !rolled.contains(day)) {
             for (account_id, series) in day_series(conn, day).await? {
-                out.entry(account_id).or_default().extend(daily_usage(&series, day_of_local));
+                out.entry(account_id).or_default().extend(daily_usage_for_series(&series, day_of_local));
             }
         }
     }
     if start <= today && today <= end {
         for (account_id, series) in day_series(conn, today).await? {
-            out.entry(account_id).or_default().extend(daily_usage(&series, day_of_local));
+            out.entry(account_id).or_default().extend(daily_usage_for_series(&series, day_of_local));
         }
     }
     Ok(out)

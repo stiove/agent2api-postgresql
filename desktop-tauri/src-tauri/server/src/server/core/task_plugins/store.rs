@@ -115,6 +115,8 @@ fn plugin_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskPlugin> {
         domains: serde_json::from_str(&domains_json).unwrap_or_default(),
         declares_notify: row.get::<_, i64>(12)? != 0,
         notify_allowed: row.get::<_, i64>(13)? != 0,
+        declares_captcha: row.get::<_, i64>(21)? != 0,
+        captcha_allowed: row.get::<_, i64>(22)? != 0,
         fields: serde_json::from_str::<Vec<TaskFieldDef>>(&fields_json).unwrap_or_default(),
         actions: serde_json::from_str::<Vec<TaskActionDef>>(&actions_json).unwrap_or_default(),
         status_fields: serde_json::from_str::<Vec<TaskStatusFieldDef>>(&status_json)
@@ -137,7 +139,8 @@ pub fn list_plugins() -> Result<Vec<TaskPlugin>, String> {
                 "SELECT id, name, description, version, source, signed, enabled, icon,
                         default_cron, default_timezone, default_timeout, domains_json,
                         declares_notify, notify_allowed, fields_json, actions_json,
-                        status_fields_json, script_body, created_at, updated_at, source_info_json
+                        status_fields_json, script_body, created_at, updated_at, source_info_json,
+                        declares_captcha, captcha_allowed
                  FROM task_plugins
                  ORDER BY updated_at DESC, id ASC",
             )
@@ -165,7 +168,8 @@ pub fn get_plugin(id: &str) -> Result<Option<TaskPlugin>, String> {
             "SELECT id, name, description, version, source, signed, enabled, icon,
                     default_cron, default_timezone, default_timeout, domains_json,
                     declares_notify, notify_allowed, fields_json, actions_json,
-                    status_fields_json, script_body, created_at, updated_at, source_info_json
+                    status_fields_json, script_body, created_at, updated_at, source_info_json,
+                    declares_captcha, captcha_allowed
              FROM task_plugins WHERE id = ?1",
             [id],
             plugin_from_row,
@@ -194,6 +198,7 @@ pub fn upsert_plugin(plugin: TaskPlugin, preserve_permissions: bool) -> Result<T
         if preserve_permissions {
             plugin.enabled = prev.enabled;
             plugin.notify_allowed = prev.notify_allowed;
+            plugin.captcha_allowed = prev.captcha_allowed;
         }
     } else {
         plugin.created_at = now;
@@ -217,8 +222,9 @@ pub fn upsert_plugin(plugin: TaskPlugin, preserve_permissions: bool) -> Result<T
                 id, name, description, version, source, signed, enabled, icon,
                 default_cron, default_timezone, default_timeout, domains_json,
                 declares_notify, notify_allowed, fields_json, actions_json,
-                status_fields_json, script_body, created_at, updated_at, source_info_json
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                status_fields_json, script_body, created_at, updated_at, source_info_json,
+                declares_captcha, captcha_allowed
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, description=excluded.description, version=excluded.version,
                 source=excluded.source, signed=excluded.signed, enabled=excluded.enabled,
@@ -228,7 +234,8 @@ pub fn upsert_plugin(plugin: TaskPlugin, preserve_permissions: bool) -> Result<T
                 notify_allowed=excluded.notify_allowed, fields_json=excluded.fields_json,
                 actions_json=excluded.actions_json, status_fields_json=excluded.status_fields_json,
                 script_body=excluded.script_body, updated_at=excluded.updated_at,
-                source_info_json=excluded.source_info_json",
+                source_info_json=excluded.source_info_json,
+                declares_captcha=excluded.declares_captcha, captcha_allowed=excluded.captcha_allowed",
             params![
                 plugin.id,
                 plugin.name,
@@ -251,6 +258,8 @@ pub fn upsert_plugin(plugin: TaskPlugin, preserve_permissions: bool) -> Result<T
                 plugin.created_at,
                 plugin.updated_at,
                 source_info_json,
+                i64::from(plugin.declares_captcha),
+                i64::from(plugin.captcha_allowed),
             ],
         )
         .map_err(|error| format!("保存定时任务插件失败：{error}"))
@@ -264,11 +273,12 @@ pub fn patch_plugin(
     id: &str,
     enabled: Option<bool>,
     notify_allowed: Option<bool>,
+    captcha_allowed: Option<bool>,
 ) -> Result<TaskPlugin, String> {
     #[cfg(feature = "postgres-backend")]
     if let Some(store) = postgres() {
         return run_blocking(|| async {
-            store.task_plugins().patch_plugin(id, enabled, notify_allowed, logging::now_ms()).await
+            store.task_plugins().patch_plugin(id, enabled, notify_allowed, captcha_allowed, logging::now_ms()).await
         });
     }
     let mut plugin = get_plugin(id)?.ok_or_else(|| "定时任务插件不存在".to_string())?;
@@ -277,6 +287,9 @@ pub fn patch_plugin(
     }
     if let Some(value) = notify_allowed {
         plugin.notify_allowed = value;
+    }
+    if let Some(value) = captcha_allowed {
+        plugin.captcha_allowed = value;
     }
     upsert_plugin(plugin, false)
 }
@@ -449,11 +462,15 @@ pub fn save_job(input: JobUpsertInput) -> Result<TaskJobView, String> {
     if !(1..=300).contains(&input.timeout_seconds) {
         return Err("超时时间必须在 1–300 秒之间".to_string());
     }
-    let proxy_id = input.proxy_id.trim().to_string();
-    if !proxy_id.is_empty() && proxy_id != "direct" {
-        crate::server::core::proxy_pool::resolve_reference(&proxy_id)?;
-    }
-    let proxy_id = if proxy_id == "direct" { String::new() } else { proxy_id };
+    let raw_proxy = input.proxy_id.trim();
+    let proxy_id = if raw_proxy.is_empty() || raw_proxy.eq_ignore_ascii_case("system") {
+        String::new()
+    } else if raw_proxy.eq_ignore_ascii_case("direct") {
+        "direct".to_string()
+    } else {
+        crate::server::core::proxy_pool::resolve_reference(raw_proxy)?;
+        raw_proxy.to_string()
+    };
 
     let now = logging::now_ms();
     let existing = match input.id.as_deref() {
@@ -584,8 +601,10 @@ pub fn patch_job_inline(
     let next_proxy = match proxy_id {
         Some(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed == "direct" {
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
                 String::new()
+            } else if trimmed.eq_ignore_ascii_case("direct") {
+                "direct".to_string()
             } else {
                 crate::server::core::proxy_pool::resolve_reference(trimmed)?;
                 trimmed.to_string()
