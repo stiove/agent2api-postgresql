@@ -136,7 +136,7 @@ async fn clear_deduplicates_raw_by_id_keeps_daily_and_removes_local_refs() -> Re
     };
     assert_eq!(raw_counts(&mut tx, &filter, false).await?, expected_raw);
     assert_eq!(
-        clear_in(&mut tx, &filter, true).await?,
+        clear_in(&mut tx, &filter, ClearOptions { clear_raw: true, ..Default::default() }).await?,
         RequestClearResult {
             deleted: 1,
             raw: expected_raw
@@ -163,7 +163,7 @@ async fn clear_deduplicates_raw_by_id_keeps_daily_and_removes_local_refs() -> Re
     assert_eq!(matching_counts(&mut tx, &filter).await?, (2, 0));
 
     assert_eq!(
-        clear_in(&mut tx, &filter, false).await?,
+        clear_in(&mut tx, &filter, ClearOptions { clear_requests: true, ..Default::default() }).await?,
         RequestClearResult {
             deleted: 2,
             raw: TrafficCounts::default(),
@@ -178,7 +178,7 @@ async fn clear_deduplicates_raw_by_id_keeps_daily_and_removes_local_refs() -> Re
             .map_err(storage_error)?;
     assert!(!reference_exists);
     let surviving_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM agent2api.requests WHERE id = $1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent2api.requests WHERE id = $1 AND NOT log_cleared")
             .bind(id.as_bytes())
             .fetch_one(&mut *tx)
             .await

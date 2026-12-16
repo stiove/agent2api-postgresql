@@ -88,6 +88,7 @@ pub mod checkin_history;
 pub mod checkin_records;
 pub mod checkin_schedules;
 pub mod clash;
+pub mod claude_desktop_models;
 pub mod client;
 pub(crate) mod compact_routing;
 // 客户端标题生成请求的识别与模型改写（配置在 `config::title_routes`）
@@ -119,6 +120,7 @@ pub mod model_meta;
 pub mod model_pricing;
 pub mod model_rules;
 pub mod models;
+pub mod service_tier;
 pub mod notifications;
 pub mod panel_oauth;
 /// 提供商插件宿主：子进程监管 + RPC 客户端 + 包安装。

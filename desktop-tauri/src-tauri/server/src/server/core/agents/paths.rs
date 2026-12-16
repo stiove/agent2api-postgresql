@@ -65,9 +65,25 @@ pub fn save_override(def: &ClientDef, raw: &str) -> Result<(), String> {
             "antigravity" => path.file_name().is_some_and(|name| {
                 name == "config.json" || name == "mcp_config.json" || name == "settings.json"
             }),
+            "claude-desktop" => super::claude_desktop_paths::validate_override_path(&path),
             _ => path.file_name().is_some_and(|name| name == "settings.json"),
         };
         if !valid_name {
+            if def.id == "dsh"
+                && path.file_name().and_then(|name| name.to_str()).is_some_and(
+                    |name| {
+                        matches!(
+                            name,
+                            "desktop-next.cordis.patch.json" | "desktop-next.runtime.patch.json"
+                        )
+                    },
+                )
+            {
+                return Err(
+                    "DSH NEXT 的 desktop-next.*.patch.json 会在启动时自动重写，请选择同目录的 cordis.patch.yml"
+                        .into(),
+                );
+            }
             return Err("文件名与这个客户端的配置文件不匹配".into());
         }
         preferences
@@ -110,6 +126,7 @@ pub fn candidates(def: &ClientDef) -> Vec<PathBuf> {
     let dir = |env: &str, fallback: &str| env_dir(env).unwrap_or_else(|| home.join(fallback));
     match def.id {
         "claude-code" => vec![dir("CLAUDE_CONFIG_DIR", ".claude").join("settings.json")],
+        "claude-desktop" => vec![super::claude_desktop_paths::default_paths().normal_config_path],
         "codex" => vec![dir("CODEX_HOME", ".codex").join("config.toml")],
         "gemini-cli" => vec![env_dir("GEMINI_CLI_HOME")
             .unwrap_or_else(|| home.clone())
@@ -441,6 +458,9 @@ pub fn detect_with_context(
             path.with_file_name("settings.json").display()
         ));
     }
+    if def.id == "claude-desktop" {
+        evidence.extend(super::claude_desktop_paths::extra_detection_evidence(&path));
+    }
     if def.id == "antigravity" {
         let home = home();
         for (dir, label) in [
@@ -505,6 +525,7 @@ fn app_path(def: &ClientDef) -> Option<PathBuf> {
     let mut paths = Vec::new();
     if cfg!(target_os = "macos") {
         for name in match def.id {
+            "claude-desktop" => vec!["Claude"],
             "zcode" => vec!["ZCode"],
             "workbuddy" => vec!["WorkBuddy", "CodeBuddy"],
             "codex" => vec!["Codex"],
@@ -525,9 +546,20 @@ fn app_path(def: &ClientDef) -> Option<PathBuf> {
             PathBuf::from("/usr/lib/antigravity/antigravity"),
         ]);
     }
+    if cfg!(target_os = "linux") && def.id == "claude-desktop" {
+        paths.extend([
+            PathBuf::from("/usr/bin/claude-desktop"),
+            PathBuf::from("/opt/Claude/claude-desktop"),
+        ]);
+    }
     if cfg!(windows) {
         if let Some(local) = env_dir("LOCALAPPDATA") {
             for (folder, exe) in match def.id {
+                "claude-desktop" => vec![
+                    ("AnthropicClaude", "claude.exe"),
+                    ("Claude", "Claude.exe"),
+                    ("claude", "Claude.exe"),
+                ],
                 "zcode" => vec![("ZCode", "ZCode.exe")],
                 "workbuddy" => vec![
                     ("WorkBuddy", "WorkBuddy.exe"),

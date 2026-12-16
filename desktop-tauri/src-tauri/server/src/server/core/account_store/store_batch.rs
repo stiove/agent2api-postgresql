@@ -478,6 +478,8 @@ impl AccountStore {
         for (id, provider) in removed_owners {
             self.invalidate_catpaw_sessions(&id, &provider);
         }
+        let deleted_ids: Vec<_> = targets.into_iter().map(|(id, _)| id.to_owned()).collect();
+        self.cleanup_deleted_accounts(&deleted_ids);
         Ok(json!({ "removed": removed, "failed": failed, "list": snapshot }))
     }
 

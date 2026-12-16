@@ -398,6 +398,9 @@ impl ProviderAccountUpsert<'_> {
             record.set("id", Value::String(id.to_string()));
             record.set("name", Value::String(name.to_string()));
             record.set("source", Value::String(source.to_string()));
+            if crate::server::config::new_accounts_disabled_by_default() {
+                record.set_enabled(false);
+            }
             record.set("addedAt", Value::from(logging::now_ms()));
             record.set_priority(priority);
             record
@@ -945,5 +948,67 @@ impl AccountStore {
             }
         }
         Value::Object(public)
+    }
+}
+
+#[cfg(test)]
+mod new_accounts_disabled_tests {
+    use serde_json::json;
+
+    use crate::server::config;
+    use crate::server::core::account_store::AccountStore;
+
+    #[test]
+    fn new_accounts_disabled_by_default_applies_only_to_newly_created_accounts() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::new_accounts_disabled_by_default_applies_only_to_newly_created_accounts"),
+            || {
+                let (db, _temp_db) = crate::server::db::test_temp::TempDb::open("new-accounts-disabled");
+                config::init(Some(db.clone()));
+                let store = AccountStore::with_db(Some(db));
+                assert!(!config::new_accounts_disabled_by_default());
+
+                // 默认关闭：新建账号为启用状态
+                let existing = store
+                    .plugin_upsert_account(
+                        "demo-old",
+                        "demo",
+                        "老账号",
+                        &json!({ "token": "t1" }),
+                        &json!({}),
+                        false,
+                    )
+                    .expect("默认关闭时新建账号应成功");
+                assert_eq!(existing.get("enabled").and_then(|v| v.as_bool()), Some(true));
+
+                // 开启后：新建账号默认禁用，但老账号重新登录/更新仍保持原启用状态
+                config::set_new_accounts_disabled_by_default(true);
+                assert!(config::new_accounts_disabled_by_default());
+
+                let fresh = store
+                    .plugin_upsert_account(
+                        "demo-new",
+                        "demo",
+                        "新账号",
+                        &json!({ "token": "t2" }),
+                        &json!({}),
+                        false,
+                    )
+                    .expect("开启后新建账号应成功");
+                assert_eq!(fresh.get("enabled").and_then(|v| v.as_bool()), Some(false));
+
+                let updated_old = store
+                    .plugin_upsert_account(
+                        "demo-old",
+                        "demo",
+                        "老账号",
+                        &json!({ "token": "t1-refreshed" }),
+                        &json!({}),
+                        false,
+                    )
+                    .expect("老账号重新写入应成功");
+                assert_eq!(updated_old.get("enabled").and_then(|v| v.as_bool()), Some(true));
+            },
+        );
     }
 }

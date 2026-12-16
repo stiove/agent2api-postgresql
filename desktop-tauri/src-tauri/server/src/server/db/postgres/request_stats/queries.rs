@@ -7,7 +7,7 @@ use super::{
     Transaction,
 };
 use crate::server::db::postgres::TrafficCounts;
-use crate::server::request_stats::SummaryMode;
+use crate::server::request_stats::{ClearOptions, SummaryMode};
 
 #[derive(Debug)]
 pub struct RequestPage {
@@ -38,6 +38,9 @@ pub struct RequestSummary {
 pub struct RequestClearPreview {
     pub matched: i64,
     pub raw: TrafficCounts,
+    pub report_days: i64,
+    pub report_tokens: i64,
+    pub credit_rows: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +59,7 @@ impl RequestStatsRepository<'_> {
                     MIN(ts), MAX(ts),
                     (SELECT COUNT(*) FROM agent2api.request_raw),
                     (SELECT COUNT(*) FROM agent2api.debug_traffic)
-             FROM agent2api.requests",
+             FROM agent2api.requests WHERE NOT log_cleared",
         )
         .fetch_one(self.pool)
         .await
@@ -100,7 +103,7 @@ impl RequestStatsRepository<'_> {
         let total = match (filter.has_filters(), filter.summary_mode) {
             (false, _) => matched,
             (true, SummaryMode::None) => 0,
-            (true, _) => sqlx::query_scalar("SELECT COUNT(*) FROM agent2api.requests")
+            (true, _) => sqlx::query_scalar("SELECT COUNT(*) FROM agent2api.requests WHERE NOT log_cleared")
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(storage_error)?,
@@ -123,8 +126,23 @@ impl RequestStatsRepository<'_> {
         let mut tx = begin_request_read(self.pool).await?;
         let (matched, _) = matching_counts(&mut tx, filter).await?;
         let raw = raw_counts(&mut tx, filter, false).await?;
+        #[derive(Deserialize)]
+        struct DayTotal {
+            #[serde(default)]
+            tokens: i64,
+        }
+        let days = sqlx::query_scalar::<_, String>("SELECT entry FROM agent2api.request_daily")
+            .fetch_all(&mut *tx).await.map_err(storage_error)?;
+        let mut report_tokens = 0_i64;
+        for day in &days {
+            report_tokens = report_tokens.saturating_add(decode::<DayTotal>(day)?.tokens);
+        }
+        let credit_rows = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM agent2api.account_credit_daily)
+                  + (SELECT count(*) FROM agent2api.account_credit_snapshots)",
+        ).fetch_one(&mut *tx).await.map_err(storage_error)?;
         tx.commit().await.map_err(storage_error)?;
-        Ok(RequestClearPreview { matched, raw })
+        Ok(RequestClearPreview { matched, raw, report_days: days.len() as i64, report_tokens, credit_rows })
     }
 
     /// Delete captured traffic and optional details as one lifecycle operation.
@@ -135,8 +153,20 @@ impl RequestStatsRepository<'_> {
         filter: &RequestQuery,
         raw_only: bool,
     ) -> Result<RequestClearResult, String> {
+        self.clear_with_options(filter, ClearOptions {
+            clear_raw: true,
+            clear_requests: !raw_only,
+            clear_reports: !raw_only && !filter.has_filters(),
+        }).await
+    }
+
+    pub(crate) async fn clear_with_options(
+        &self,
+        filter: &RequestQuery,
+        options: ClearOptions,
+    ) -> Result<RequestClearResult, String> {
         let mut tx = begin_request_transaction(self.pool).await?;
-        let result = clear_in(&mut tx, filter, raw_only).await?;
+        let result = clear_in(&mut tx, filter, options).await?;
         tx.commit().await.map_err(storage_error)?;
         Ok(result)
     }
@@ -241,15 +271,44 @@ async fn total_cost(conn: &mut PgConnection, filter: &RequestQuery) -> Result<Op
 async fn clear_in(
     conn: &mut PgConnection,
     filter: &RequestQuery,
-    raw_only: bool,
+    options: ClearOptions,
 ) -> Result<RequestClearResult, String> {
-    let raw = raw_counts(conn, filter, true).await?;
-    if raw_only {
-        return Ok(RequestClearResult {
-            deleted: raw.requests as u64,
-            raw,
-        });
+    if options.clear_reports && filter.has_filters() {
+        return Err("存在筛选条件时不支持部分重置用量统计与报表".to_owned());
     }
+    let raw = if options.clear_raw || options.clear_requests {
+        raw_counts(conn, filter, true).await?
+    } else {
+        TrafficCounts::default()
+    };
+    let deleted = if options.clear_requests {
+        hide_log_entries(conn, filter, options.clear_reports).await?
+    } else {
+        raw.requests as u64
+    };
+    if options.clear_reports {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(i64::from_be_bytes(*b"a2credit"))
+            .execute(&mut *conn).await.map_err(storage_error)?;
+        sqlx::raw_sql(
+            "DELETE FROM agent2api.request_daily;
+             DELETE FROM agent2api.requests WHERE log_cleared;
+             UPDATE agent2api.requests SET stats_cleared = true WHERE NOT stats_cleared AND status <> 0;
+             DELETE FROM agent2api.account_credit_daily;
+             DELETE FROM agent2api.account_credit_snapshots;
+             DELETE FROM agent2api.account_credit_seen;
+             DELETE FROM agent2api.account_credit_daily_days;
+             DELETE FROM agent2api.account_credit_meta;",
+        ).execute(&mut *conn).await.map_err(storage_error)?;
+    }
+    Ok(RequestClearResult { deleted, raw })
+}
+
+async fn hide_log_entries(
+    conn: &mut PgConnection,
+    filter: &RequestQuery,
+    clear_reports: bool,
+) -> Result<u64, String> {
     let mut references = QueryBuilder::<Postgres>::new("DELETE FROM agent2api.local_direct_refs");
     if filter.has_filters() {
         references.push(" WHERE request_id IN (SELECT id FROM agent2api.requests WHERE true");
@@ -261,21 +320,49 @@ async fn clear_in(
         .execute(&mut *conn)
         .await
         .map_err(storage_error)?;
-    let mut query = QueryBuilder::<Postgres>::new("DELETE FROM agent2api.requests WHERE true");
+    if clear_reports {
+        return sqlx::query("DELETE FROM agent2api.requests")
+            .execute(conn).await.map(|result| result.rows_affected()).map_err(storage_error);
+    }
+    let mut query = QueryBuilder::<Postgres>::new("DELETE FROM agent2api.requests WHERE stats_cleared");
     apply_filters(&mut query, filter);
-    let deleted = query
+    let mut deleted = query
         .build()
         .execute(&mut *conn)
         .await
         .map_err(storage_error)?
         .rows_affected();
-    if !filter.has_filters() {
-        sqlx::query("DELETE FROM agent2api.request_daily")
-            .execute(conn)
-            .await
-            .map_err(storage_error)?;
+    // Never cast the entire stored entry to jsonb. Diagnostic strings can contain escaped NULs.
+    loop {
+        let mut batch = QueryBuilder::<Postgres>::new(
+            "SELECT row_id, entry FROM agent2api.requests WHERE NOT stats_cleared",
+        );
+        apply_filters(&mut batch, filter);
+        batch.push(" ORDER BY row_id LIMIT 500 FOR UPDATE");
+        let rows: Vec<(i64, String)> = batch.build_query_as()
+            .fetch_all(&mut *conn).await.map_err(storage_error)?;
+        if rows.is_empty() { break; }
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut entries = Vec::with_capacity(rows.len());
+        for (id, text) in rows {
+            let mut entry: serde_json::Map<String, serde_json::Value> = decode(&text)?;
+            for field in ["route", "attemptDetails", "sensitiveHits", "privacyHits",
+                          "downstreamRequestId", "upstreamRequestId", "clientEvidence"] {
+                entry.remove(field);
+            }
+            ids.push(id);
+            entries.push(super::encode(&entry)?);
+        }
+        deleted += sqlx::query(
+            "UPDATE agent2api.requests r SET log_cleared = true, entry = cleaned.entry
+             FROM unnest($1::bigint[], $2::text[]) AS cleaned(row_id, entry)
+             WHERE r.row_id = cleaned.row_id",
+        )
+        .bind(ids)
+        .bind(entries)
+        .execute(&mut *conn).await.map_err(storage_error)?.rows_affected();
     }
-    Ok(RequestClearResult { deleted, raw })
+    Ok(deleted)
 }
 
 async fn raw_counts(

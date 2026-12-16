@@ -40,6 +40,8 @@ export type RequestEntry = {
   promptTokens?: number; completionTokens?: number; totalTokens?: number; cacheReadTokens?: number
   cacheCreationTokens?: number; cacheCreation1hTokens?: number
   costUsd?: number | null; costPriced?: boolean; priceSource?: ModelPricingInfo['source']
+  requestedServiceTier?: string; outboundServiceTier?: string; responseServiceTier?: string
+  effectiveServiceTier?: string; serviceTierAdaptation?: string
   credit?: number | null
   route?: unknown
   attempts?: number; attemptDetails?: unknown[]; sensitiveHits?: unknown[]; privacyHits?: unknown[]
@@ -58,6 +60,7 @@ export type RequestEntry = {
   isTest?: boolean
   phase?: string; phaseElapsedMs?: number | null; phaseStartedAt?: number | null
   client?: string
+  clientIp?: string
   clientLabel?: string
   clientEvidence?: import('../../../../ui-shared/client-identification').ClientEvidence
   apiKeyId?: string; apiKeyName?: string; apiKeySource?: string
@@ -540,6 +543,19 @@ export function RequestCell({
       )
     }
 
+    case 'clientIp': {
+      const ip = String(entry.clientIp ?? '').trim()
+      return (
+        <span
+          key={key}
+          className={`${className} font-mono text-[11px] truncate${ip ? '' : ' text-muted-foreground'}`}
+          title={ip || t('未记录 IP')}
+        >
+          {ip || '—'}
+        </span>
+      )
+    }
+
     case 'id': {
       const upstream = String(entry.upstreamRequestId ?? '').trim()
       const downstream = String(entry.downstreamRequestId ?? '').trim()
@@ -664,12 +680,35 @@ export function RequestCell({
       ) : null
       const speedCls = !showRate
         ? ' is-dim'
-        : speedInfo!.estimated
-          ? ' is-estimated'
-          : toneClass(speedTone(speedInfo!.rate))
+        : toneClass(speedTone(speedInfo!.rate))
+      const tier = entry.effectiveServiceTier || entry.outboundServiceTier || entry.requestedServiceTier
+      const tierBadge = tier === 'ultrafast' ? (
+        <span
+          className='inline-flex items-center rounded px-1 py-0 text-[10px] font-semibold bg-amber-500/20 text-amber-600 dark:text-amber-400'
+          title={t('超高速档位 (Ultrafast) · 客户端：{req} / 出站：{out} / 上游回传：{resp}', {
+            req: entry.requestedServiceTier || 'default',
+            out: entry.outboundServiceTier || 'default',
+            resp: entry.responseServiceTier || '—',
+          })}
+        >
+          ⚡⚡ Ultrafast
+        </span>
+      ) : tier === 'priority' ? (
+        <span
+          className='inline-flex items-center rounded px-1 py-0 text-[10px] font-semibold bg-amber-500/15 text-amber-600 dark:text-amber-400'
+          title={t('快速档位 (Fast) · 客户端：{req} / 出站：{out} / 上游回传：{resp}', {
+            req: entry.requestedServiceTier || 'default',
+            out: entry.outboundServiceTier || 'default',
+            resp: entry.responseServiceTier || '—',
+          })}
+        >
+          ⚡ Fast
+        </span>
+      ) : null
       return (
         <span key={key} className={className} title={tip}>
           {modePill}
+          {tierBadge}
           <span className={`req-speed-val${speedCls}`}>
             {showRate ? speedInfo!.text : '—'}
           </span>
@@ -796,12 +835,12 @@ export function RequestCell({
   }
 }
 
-export function headRow(columns: VisibleColumn[], namesHidden: boolean): React.ReactNode {
+export function headRow(columns: VisibleColumn[], namesHidden: boolean, headerAlign: 'left' | 'center' | 'right' = 'center'): React.ReactNode {
   return (
     <div className='req-head' key='__head'>
       {columns.map(column => (
         <span key={column.key} data-col={column.key}
-          className={`${column.sel.slice(1)}${column.key === 'dur' || column.key === 'speed' || column.key === 'billing' ? ' req-num' : ''}`}
+          className={`${column.sel.slice(1)}${column.key === 'dur' || column.key === 'speed' || column.key === 'billing' ? ' req-num' : ''} ta-${headerAlign}`}
           title={column.key === 'speed' ? SPEED_HEADER_TIP : undefined}>
           {column.key === 'target' ? (
             <span className='req-target-label'>

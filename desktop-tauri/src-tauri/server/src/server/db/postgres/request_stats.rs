@@ -203,7 +203,7 @@ impl<'a> RequestStatsRepository<'a> {
     }
 
     pub async fn load(&self, row_id: i64) -> Result<Option<RequestRecord>, String> {
-        sqlx::query_as("SELECT row_id, entry::text FROM agent2api.requests WHERE row_id = $1")
+        sqlx::query_as("SELECT row_id, entry::text FROM agent2api.requests WHERE row_id = $1 AND NOT log_cleared")
             .bind(row_id)
             .fetch_optional(self.pool)
             .await
@@ -362,6 +362,11 @@ pub(super) async fn begin_request_transaction(
 }
 
 fn apply_filters<'a>(query: &mut QueryBuilder<'a, Postgres>, filter: &'a RequestQuery) {
+    query.push(" AND NOT log_cleared");
+    if let Some(ip) = filter.client_ip.as_deref().map(str::trim).filter(|ip| !ip.is_empty()) {
+        let ip = if ip == "__unknown__" { "" } else { ip };
+        query.push(" AND client_ip = ").push_bind(ip.as_bytes());
+    }
     if let Some(model) = filter
         .model
         .as_deref()
@@ -621,10 +626,10 @@ async fn persist_request(
         "INSERT INTO agent2api.requests (
             row_id, entry, id, ts, model, upstream_model, provider, status, has_error,
             is_test, origin, client, api_key_source, api_key_id, is_stream, had_retry,
-            had_sensitive, had_privacy
+            had_sensitive, had_privacy, client_ip
          ) VALUES (
             COALESCE($1, nextval(pg_get_serial_sequence('agent2api.requests', 'row_id'))),
-            $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+            $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
          )
          ON CONFLICT (row_id) DO UPDATE SET
             entry = EXCLUDED.entry, id = EXCLUDED.id, ts = EXCLUDED.ts, model = EXCLUDED.model,
@@ -633,8 +638,8 @@ async fn persist_request(
             origin = EXCLUDED.origin, client = EXCLUDED.client, api_key_source = EXCLUDED.api_key_source,
             api_key_id = EXCLUDED.api_key_id, is_stream = EXCLUDED.is_stream,
             had_retry = EXCLUDED.had_retry, had_sensitive = EXCLUDED.had_sensitive,
-            had_privacy = EXCLUDED.had_privacy
-         WHERE $19
+            had_privacy = EXCLUDED.had_privacy, client_ip = EXCLUDED.client_ip
+         WHERE $20
          RETURNING row_id",
     )
         .bind(row_id)
@@ -655,6 +660,7 @@ async fn persist_request(
         .bind(row.had_retry)
         .bind(row.had_sensitive)
         .bind(row.had_privacy)
+        .bind(entry.source.client_ip.as_bytes())
         .bind(replace)
         .fetch_optional(conn)
         .await

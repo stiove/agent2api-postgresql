@@ -662,6 +662,88 @@ export function removeModelMapping(payload: {
   return apiCall<ManageView>('/api/models/mappings/remove', { method: 'POST', body: payload })
 }
 
+export type CustomProviderModelRecord = {
+  id: string
+  kind?: string
+  enabled?: boolean
+  reasoning?: string
+  protocol?: string
+  imagesEditStyle?: string
+  capabilities?: Record<string, unknown>
+  supports_image_generation?: boolean
+  supports_image_editing?: boolean
+  supports_embeddings?: boolean
+  supports_rerank?: boolean
+  supports_decisions?: boolean
+  reasoningLevels?: string[] | null
+  pricing?: import('./pricing').ModelPricingInfo | null
+}
+
+export type CustomProviderMappingRecord = {
+  alias: string
+  target: string
+  enabled?: boolean
+  reasoning?: string
+}
+
+export type CustomProviderRecord = CustomProviderSummary
+
+export function createCustomProvider(payload: {
+  name: string
+  protocol: string
+  baseUrl: string
+  urlSuffix?: string
+  presetKey?: string
+  headers?: Record<string, string>
+  anthropicToolType?: string
+  clientEmulation?: string
+  balanceScheme?: string
+  apiKey?: string
+  noAuth?: boolean
+  accountName?: string
+  models?: Array<{ id: string; enabled?: boolean; reasoning?: string; protocol?: string }>
+}): Promise<{ provider?: CustomProviderRecord; account?: Account }> {
+  return apiCall<{ provider?: CustomProviderRecord; account?: Account }>('/api/custom-providers', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function addCustomProviderAccount(payload: {
+  provider: string
+  name?: string
+  apiKey?: string
+  noAuth?: boolean
+}): Promise<{ account?: Account }> {
+  return apiCall<{ account?: Account }>('/api/accounts', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function saveCustomProviderModels(payload: {
+  providerId: string
+  models: Array<{
+    id: string
+    enabled: boolean
+    reasoning: string
+    protocol?: string
+    imagesEditStyle?: string
+    capabilities?: Record<string, unknown>
+  }>
+  mappings: Array<{
+    alias: string
+    target: string
+    enabled: boolean
+    reasoning: string
+  }>
+}): Promise<{ provider?: CustomProviderRecord }> {
+  return apiCall<{ provider?: CustomProviderRecord }>('/api/custom-providers/models', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
 export type ModelTestImage = {
   id: string
   url?: string
@@ -818,10 +900,16 @@ export type GatewayKey = {
   masked?: string
   enabled?: boolean
   createdAt?: number
+  expiresAt?: number | null
+  expired?: boolean
   allowedProviders?: string[]
   allowedAccounts?: string[]
   allowedRoutingGroups?: string[]
   allowedModels?: string[]
+  providerListMode?: 'allow' | 'deny'
+  accountListMode?: 'allow' | 'deny'
+  routingGroupListMode?: 'allow' | 'deny'
+  modelListMode?: 'allow' | 'deny'
   maxConcurrent?: number | null
   inFlight?: number
   usageLimit?: KeyUsageLimit | null
@@ -835,6 +923,7 @@ export type KeysPayload = {
   accounts?: KeyAccountOption[]
   routingGroups?: KeyRoutingGroupOption[]
   modelsByProvider?: Record<string, string[]>
+  created?: GatewayKey
 }
 
 export function fetchKeys(signal?: AbortSignal): Promise<KeysPayload> {
@@ -848,6 +937,11 @@ export function createKey(payload: {
   allowedAccounts?: string[]
   allowedRoutingGroups?: string[]
   allowedModels: string[]
+  providerListMode?: 'allow' | 'deny'
+  accountListMode?: 'allow' | 'deny'
+  routingGroupListMode?: 'allow' | 'deny'
+  modelListMode?: 'allow' | 'deny'
+  expiresAt?: number | null
   maxConcurrent?: number | null
   usageLimit?: KeyUsageLimit | null
 }): Promise<KeysPayload & { created?: GatewayKey }> {
@@ -863,6 +957,11 @@ export function updateKey(
     allowedAccounts?: string[]
     allowedRoutingGroups?: string[]
     allowedModels?: string[]
+    providerListMode?: 'allow' | 'deny'
+    accountListMode?: 'allow' | 'deny'
+    routingGroupListMode?: 'allow' | 'deny'
+    modelListMode?: 'allow' | 'deny'
+    expiresAt?: number | null
     maxConcurrent?: number | null
     usageLimit?: KeyUsageLimit | null
   },
@@ -875,6 +974,13 @@ export function updateKey(
 
 export function deleteKey(id: string): Promise<KeysPayload> {
   return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function cloneKey(id: string): Promise<KeysPayload> {
+  return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}/clone`, {
+    method: 'POST',
+    body: {},
+  })
 }
 
 export function resetKeyUsage(id: string): Promise<KeysPayload> {
@@ -905,10 +1011,20 @@ export type GatewayConfig = {
   apiKeySet?: boolean
   locale?: string | null
   defaultModel?: string | null
+  newAccountsDisabledByDefault?: boolean
 }
 
 export function fetchGatewayConfig(signal?: AbortSignal): Promise<GatewayConfig> {
   return apiCall<GatewayConfig>('/api/config', { signal })
+}
+
+export function saveGatewayConfig(
+  patch: { newAccountsDisabledByDefault?: boolean },
+): Promise<GatewayConfig> {
+  return apiCall<GatewayConfig>('/api/config', {
+    method: 'POST',
+    body: patch,
+  })
 }
 
 export type CustomProviderSummary = {
@@ -917,9 +1033,14 @@ export type CustomProviderSummary = {
   label?: string
   protocol?: string
   baseUrl?: string
+  urlSuffix?: string
+  presetKey?: string
+  enabled?: boolean
   headers?: Record<string, string>
   extraBody?: Record<string, unknown>
   extraBodyMode?: 'default' | 'override' | string
+  models?: CustomProviderModelRecord[]
+  mappings?: CustomProviderMappingRecord[]
 }
 
 export function fetchCustomProviders(signal?: AbortSignal): Promise<{ providers?: CustomProviderSummary[] }> {

@@ -79,6 +79,7 @@ pub async fn chat_completions(
     key_scope: Option<Extension<crate::server::core::key_scope::KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
@@ -86,7 +87,7 @@ pub async fn chat_completions(
     let started_at = logging::now_ms();
     // 请求来源客户端（UA 识别，见 `core::client`）：在 headers 被 move 进转发层
     // 之前先判好，早失败路径与收尾记账共用同一个值
-    let request_source = pipeline::request_source(&headers, key_identity);
+    let request_source = pipeline::request_source(&headers, key_identity, client_ip);
     // ① body 必须是 JSON 对象（数组/标量/null 都算非法）
     let parsed = serde_json::from_slice::<Value>(&body).ok();
     let Some(mut payload) = parsed.filter(Value::is_object) else {
@@ -405,6 +406,21 @@ pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -
         return json_response(anthropic_models_view(&body));
     }
     raw_json(body)
+}
+
+/// GET /claude-desktop/v1/models —— Claude Desktop 3P 专用模型发现入口。
+/// 与 `/v1/models` 共用可选 Key 鉴权与 `KeyScope` 过滤，并将非 Claude 角色模型无状态编码为
+/// Claude Desktop 认可的安全路由 ID，避免触发客户端 fail-all 校验拒收整组模型。
+pub async fn list_claude_desktop_models(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    let scope = if headers.contains_key("x-api-key") || headers.contains_key(axum::http::header::AUTHORIZATION) {
+        match super::model_access::authenticate(&headers, "") {
+            Ok(access) => access.scope,
+            Err(error) => return error.payload_response(),
+        }
+    } else { None };
+    let body = crate::server::core::providers::catalog::models_response(state.store(), scope.as_ref());
+    spawn_catalog_refresh(&state);
+    json_response(crate::server::core::claude_desktop_models::desktop_models_view(&body))
 }
 
 /// 把聚合目录的 OpenAI 形态转成 Anthropic 原生列表形态。

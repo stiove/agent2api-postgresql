@@ -125,6 +125,8 @@ pub(crate) fn is_relogin_refresh_error(error: &GatewayError) -> bool {
                 | "codearts_refresh_token_missing"
                 | "quwork_model_expired"
                 | "kiro_auth"
+                | "accio_auth"
+                | "accio_refresh_unconfirmed"
         )
     )
 }
@@ -183,6 +185,10 @@ pub async fn refresh_checked(
         (before, after)
     {
         if expires_after <= expires_before && updated_after <= updated_before {
+            if matches!(adapter.check_credentials_expiring(store, id).await, Ok(false)) {
+                note_refresh_success(store, id);
+                return Ok(token);
+            }
             return Err(GatewayError::with_status(
                 502,
                 format!(
@@ -534,5 +540,16 @@ mod tests {
         let (_, _, long_lived_recovered) =
             crate::server::core::accounts_list::expiry_flags(&recovered_public, &long_lived_feature, 1_700_000_000_000);
         assert!(long_lived_recovered);
+
+        for (code, status, message) in [
+            ("accio_auth", 401, "NOT_LOGIN"),
+            ("accio_refresh_unconfirmed", 409, "上次续期结果尚未确认"),
+        ] {
+            let current = store.credential_stamp(id);
+            let err = GatewayError::with_status(status, message).with_code(code);
+            assert!(note_refresh_failure(&store, id, current, &err));
+            assert!(store.needs_relogin(id));
+            note_refresh_success(&store, id);
+        }
     }
 }

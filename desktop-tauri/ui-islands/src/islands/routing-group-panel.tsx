@@ -6,6 +6,7 @@ import { displayNameOf } from './accounts-domain'
 import { RoutingDragOverlay, reorderRoute, useRoutingDrag, type RoutingDrop } from './routing-drag'
 import { RoutingGroupDialog, RoutingMemberAccounts, RoutingMemberDialog } from './routing-group-dialogs'
 import { groupDirty, type RouteGroupEditor } from './routing-group-state'
+import { matcherLabel } from './routing-group-form'
 import { RoutingSelect } from './routing-select'
 import { RoutingActions } from './routing-canvas-controls'
 import { RoutingCanvasLayout, RoutingDraftFooter, RoutingRefreshError } from './routing-canvas-layout'
@@ -64,6 +65,14 @@ export function RoutingGroupPanel({ editor, accounts, lastUsed, reserved, baseUr
   const label = (provider: string) => editor.data?.catalog.find(choice => choice.provider === provider)?.providerLabel || provider
   const name = (member: RouteMember) => editor.data?.catalog.find(choice => choice.provider === member.provider && choice.model.toLowerCase() === member.model.toLowerCase())?.name || member.model
   const editMember = (id: string, mutate: (member: RouteMember) => void) => update(next => { const member = next.members.find(item => item.id === id); if (member) mutate(member) })
+  const removeMember = (id: string) => {
+    if (group.members.length <= 1) return
+    update(next => {
+      if (next.members.length <= 1) return
+      next.members = next.members.filter(member => member.id !== id)
+    })
+    setAccountMember(current => current === id ? null : current)
+  }
   const move = (id: string, direction: number) => {
     const peers = orderingPeers(id), target = peers[peers.findIndex(member => member.id === id) + direction]
     if (target) drop({ kind: 'member', provider: '', id, target: target.id, after: direction > 0 })
@@ -100,12 +109,12 @@ export function RoutingGroupPanel({ editor, accounts, lastUsed, reserved, baseUr
   const allOpen = expandable.length > 0 && expandable.every(member => isOpen(member.id))
   const renderMember = (member: RouteMember) => <RoutingMemberCard key={member.id} member={member} accounts={accounts} name={name(member)} label={label(member.provider)}
     index={active.indexOf(member)} first={orderingPeers(member.id)[0]?.id === member.id} last={orderingPeers(member.id).at(-1)?.id === member.id}
-    open={isOpen(member.id)} locked={locked} query={query} drag={drag} activity={activity}
+    open={isOpen(member.id)} locked={locked} canRemove={group.members.length > 1} query={query} drag={drag} activity={activity}
     onOpen={open => setOpened(current => ({ ...current, [member.id]: open }))} onJoin={on => editMember(member.id, next => { next.included = on })}
     onMove={direction => move(member.id, direction)} onAccounts={() => setAccountMember(member.id)} onMoveAccount={(id, direction) => moveAccount(member, id, direction)}
     onToggleAccount={id => editMember(member.id, next => { next.accounts = next.accounts.includes(id) ? next.accounts.filter(key => key !== id) : [...next.accounts, id] })}
     onOrderMode={mode => setMemberOrderMode(member, mode)}
-    onAccount={onAccount} sorting={sorting} now={now} onSort={() => onSort(member.provider)} />
+    onAccount={onAccount} sorting={sorting} now={now} onSort={() => onSort(member.provider)} onRemove={() => removeMember(member.id)} />
   const selectedAccountMember = group.members.find(member => member.id === accountMember)
   const members = <section className='routing-groups-column'>
     <div className='routing-column-head'><RouteIcon name='plugins' size={14} /><b>{t('成员模型')}</b><span>{t('{n} 项参与', { n: active.length })}</span>
@@ -138,7 +147,7 @@ export function RoutingGroupPanel({ editor, accounts, lastUsed, reserved, baseUr
         </Collapsible> : null
       })}
       {query && !group.members.some(matches) ? <Empty>{t('没有匹配的候选')}</Empty> : null}
-      <Button variant='dashed' className='routing-add-member' disabled={locked} onClick={() => setDialog('add')}><RouteIcon name='plus' size={14} />{t('添加模型')}</Button>
+      <Button variant='dashed' className='routing-add-member' disabled={locked} onClick={() => { void editor.refresh(); setDialog('add') }}><RouteIcon name='plus' size={14} />{t('添加模型')}</Button>
     </div>
   </section>
   return <>
@@ -147,7 +156,7 @@ export function RoutingGroupPanel({ editor, accounts, lastUsed, reserved, baseUr
         <div className='routing-config-card-scroll'>
           <header className='routing-config-head'><div><span className='routing-config-eyebrow'>{t('跨模型组合')}</span><h2>{group.name}</h2></div>
             <RoutingActions label={t('路由配置操作')} actions={[
-              { label: t('编辑路由组'), icon: 'settings', disabled: locked, onClick: () => setDialog('edit') },
+              { label: t('编辑路由组'), icon: 'settings', disabled: locked, onClick: () => { void editor.refresh(); setDialog('edit') } },
               { label: t('调用示例'), disabled: locked, onClick: () => setDialog('example') },
               { label: t('删除路由组'), destructive: true, disabled: locked, onClick: () => void editor.remove() },
             ]} />
@@ -155,6 +164,12 @@ export function RoutingGroupPanel({ editor, accounts, lastUsed, reserved, baseUr
           {group.description ? <p className='routing-config-note'>{group.description}</p> : null}
           <div className='routing-config-alias'><span>{t('对外模型 ID')}</span><code title={group.model}>{group.model}</code>
             <IconButton name='copy' title={t('复制')} onClick={() => void copy(group.model)} /></div>
+          {group.matchers?.length ? <div className='space-y-1 text-sm'>
+            <span className='text-muted-foreground'>{t('模型别名与重定向')}</span>
+            {group.matchers.map((matcher, index) => <div className='flex gap-2' key={index}>
+              <span>{matcherLabel(matcher.mode)}</span><code className='break-all'>{matcher.pattern}</code>
+            </div>)}
+          </div> : null}
           <div className='routing-config-rules'>
             <div className='routing-rule-field'><Label>{t('路由策略')}</Label><RoutingSelect label={t('路由策略')} value={group.strategy} disabled={locked}
               options={[[ 'order', t('顺序优先') ], ['rotate', t('负载均衡')], ['provider', t('成员内轮询')]]} onChange={value => update(next => { next.strategy = value })} /></div>
@@ -228,7 +243,8 @@ export function RoutingGroupPanel({ editor, accounts, lastUsed, reserved, baseUr
       onChange={next => update(target => { target.priority = next })}
       onClose={() => setDialog(null)}
     /> : null}
-    {dialog === 'edit' ? <RoutingGroupDialog group={group} reserved={reserved} onSave={group => update(next => Object.assign(next, group))} onClose={() => setDialog(null)} /> : null}
+    {dialog === 'edit' ? <RoutingGroupDialog group={group} choices={(editor.data?.catalog || []).filter(choice => choice.model.toLowerCase() !== group.model.toLowerCase()
+      && !Object.values(editor.drafts).some(draft => draft.group.model.toLowerCase() === choice.model.toLowerCase()))} accounts={accounts} lastUsed={lastUsed} reserved={reserved} onSave={group => update(next => Object.assign(next, group))} onClose={() => setDialog(null)} /> : null}
     {dialog === 'add' ? <RoutingMemberDialog choices={(editor.data?.catalog || []).filter(choice => choice.model.toLowerCase() !== group.model.toLowerCase()
       && !Object.values(editor.drafts).some(draft => draft.group.model.toLowerCase() === choice.model.toLowerCase()))} members={group.members} accounts={accounts} lastUsed={lastUsed} onAdd={members => update(next => { next.members.push(...members) })} onClose={() => setDialog(null)} /> : null}
     {selectedAccountMember ? <RoutingMemberAccounts member={selectedAccountMember} accounts={accounts} sorting={sorting} onSave={ids => editMember(selectedAccountMember.id, member => { member.accounts = ids })} onClose={() => setAccountMember(null)} /> : null}

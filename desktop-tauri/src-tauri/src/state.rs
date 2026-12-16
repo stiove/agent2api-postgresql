@@ -57,6 +57,10 @@ pub struct WindowState {
     pub close_to_tray: AtomicBool,
     /// 轻量模式：关窗时销毁窗口（释放 WebView2 内存）而不是隐藏
     pub lightweight: AtomicBool,
+    /// macOS 是否隐藏顶部菜单栏托盘图标（内部取反存储以配合 Default = false → 默认显示托盘）
+    hide_tray_icon: AtomicBool,
+    /// macOS 隐藏到托盘时是否同时隐藏底部程序坞（Dock）图标
+    hide_dock_when_minimized: AtomicBool,
     /// 主窗口当前是否处于隐藏或最小化状态（用于去重派发显隐变更事件）。
     hidden: AtomicBool,
     /// 窗口重建期间保留托盘请求，页面就绪后只领取一次。
@@ -79,6 +83,10 @@ pub struct WindowState {
     browser_exited: Arc<Notify>,
     /// 是否已收到 WebView2 Evergreen 运行时热更新通知（`NewBrowserVersionAvailable`）。
     webview_update_pending: AtomicBool,
+    /// 建窗后已应用自定义还原位置，待真正展示窗口时再执行最大化（避免 Windows 隐藏态提前弹出）。
+    pending_maximize: AtomicBool,
+    /// 主窗口几何状态（位置、尺寸、最大化）追踪与持久化。
+    pub geometry: crate::window_state::WindowGeometryTracker,
 }
 
 impl WindowState {
@@ -90,12 +98,41 @@ impl WindowState {
         self.close_to_tray.load(Ordering::SeqCst)
     }
 
+    pub fn set_pending_maximize(&self, value: bool) {
+        self.pending_maximize.store(value, Ordering::SeqCst);
+    }
+
+    pub fn is_pending_maximize(&self) -> bool {
+        self.pending_maximize.load(Ordering::SeqCst)
+    }
+
+    pub fn take_pending_maximize(&self) -> bool {
+        self.pending_maximize.swap(false, Ordering::SeqCst)
+    }
+
     pub fn set_lightweight(&self, value: bool) {
         self.lightweight.store(value, Ordering::SeqCst);
     }
 
     pub fn lightweight(&self) -> bool {
         self.lightweight.load(Ordering::SeqCst)
+    }
+
+    pub fn set_show_tray_icon(&self, value: bool) {
+        self.hide_tray_icon.store(!value, Ordering::SeqCst);
+    }
+
+    pub fn show_tray_icon(&self) -> bool {
+        !self.hide_tray_icon.load(Ordering::SeqCst)
+    }
+
+    pub fn set_hide_dock_when_minimized(&self, value: bool) {
+        self.hide_dock_when_minimized.store(value, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn hide_dock_when_minimized(&self) -> bool {
+        self.hide_dock_when_minimized.load(Ordering::SeqCst)
     }
 
     pub fn set_hidden(&self, value: bool) -> bool {
@@ -290,6 +327,7 @@ pub struct AppState {
     pub login: Mutex<Option<ActiveLogin>>,
     pub login_cancel: Mutex<Option<PendingLoginControl>>,
     pub window: WindowState,
+    pub deep_links: crate::deep_link::DeepLinkQueue,
     pub(crate) exit: Arc<crate::exit::Coordinator>,
 }
 

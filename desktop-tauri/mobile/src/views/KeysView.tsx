@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { deleteKey, fetchKeys, updateKey, type GatewayKey, type KeysPayload } from '../core/api'
+import { cloneKey, deleteKey, fetchKeys, updateKey, type GatewayKey, type KeysPayload } from '../core/api'
 import { copyText, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
 import { serverIdentity } from '../core/servers'
@@ -73,6 +73,21 @@ export function KeysView() {
       store.toast(t('已删除 Key'), 'success')
     } catch (err) {
       store.toast(err instanceof Error ? err.message : t('删除 Key 失败'), 'danger')
+    }
+  }
+
+  const handleCloneKey = async (item: GatewayKey) => {
+    if (!item.id) return
+    try {
+      const updated = await cloneKey(item.id)
+      setKeysData(updated)
+      const createdName = updated.created?.name?.trim()
+      store.toast(
+        createdName ? t('已克隆为「{name}」', { name: createdName }) : t('Key 已克隆'),
+        'success',
+      )
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('克隆 Key 失败'), 'danger')
     }
   }
 
@@ -175,8 +190,23 @@ export function KeysView() {
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {item.expired || (item.expiresAt && item.expiresAt <= Date.now()) ? (
+                    <TonalChip tone='danger'>{t('已过期')}</TonalChip>
+                  ) : item.expiresAt ? (
+                    <TonalChip tone='neutral'>
+                      {t('到期 {date}', {
+                        date: new Date(item.expiresAt).toLocaleString([], {
+                          month: '2-digit',
+                          day: '2-digit',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        }),
+                      })}
+                    </TonalChip>
+                  ) : null}
                   {provList.length > 0 ? (
-                    <TonalChip tone='primary'>
+                    <TonalChip tone={item.providerListMode === 'deny' ? 'danger' : 'primary'}>
+                      {item.providerListMode === 'deny' ? `${t('排除')} ` : ''}
                       {provList.slice(0, 2).map(p => providerDisplayName(p)).join('、')}
                       {provList.length > 2 ? ` +${provList.length - 2}` : ''}
                     </TonalChip>
@@ -184,13 +214,25 @@ export function KeysView() {
                     <TonalChip>{t('全提供商可用')}</TonalChip>
                   )}
                   {(item.allowedRoutingGroups?.length || 0) > 0 ? (
-                    <TonalChip tone='primary'>{t('限 {n} 路由组', { n: item.allowedRoutingGroups?.length || 0 })}</TonalChip>
+                    <TonalChip tone={item.routingGroupListMode === 'deny' ? 'danger' : 'primary'}>
+                      {item.routingGroupListMode === 'deny'
+                        ? t('排除 {n} 路由组', { n: item.allowedRoutingGroups?.length || 0 })
+                        : t('限 {n} 路由组', { n: item.allowedRoutingGroups?.length || 0 })}
+                    </TonalChip>
                   ) : null}
                   {(item.allowedAccounts?.length || 0) > 0 ? (
-                    <TonalChip tone='primary'>{t('限 {n} 账号', { n: item.allowedAccounts?.length || 0 })}</TonalChip>
+                    <TonalChip tone={item.accountListMode === 'deny' ? 'danger' : 'primary'}>
+                      {item.accountListMode === 'deny'
+                        ? t('排除 {n} 账号', { n: item.allowedAccounts?.length || 0 })
+                        : t('限 {n} 账号', { n: item.allowedAccounts?.length || 0 })}
+                    </TonalChip>
                   ) : null}
                   {(item.allowedModels?.length || 0) > 0 ? (
-                    <TonalChip>{t('限 {n} 模型', { n: item.allowedModels?.length || 0 })}</TonalChip>
+                    <TonalChip tone={item.modelListMode === 'deny' ? 'danger' : 'neutral'}>
+                      {item.modelListMode === 'deny'
+                        ? t('排除 {n} 模型', { n: item.allowedModels?.length || 0 })
+                        : t('限 {n} 模型', { n: item.allowedModels?.length || 0 })}
+                    </TonalChip>
                   ) : null}
                   {item.maxConcurrent && item.maxConcurrent > 0 ? (
                     <TonalChip
@@ -227,7 +269,7 @@ export function KeysView() {
                   ) : null}
                 </div>
 
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {item.key ? (
                     <button
                       type='button'
@@ -251,6 +293,14 @@ export function KeysView() {
                       <span>{t('复制')}</span>
                     </button>
                   ) : null}
+                  <button
+                    type='button'
+                    className='fc-btn is-sm is-pill'
+                    onClick={() => void handleCloneKey(item)}
+                    aria-label={t('克隆')}
+                  >
+                    <span>{t('克隆')}</span>
+                  </button>
                   <button
                     type='button'
                     className='fc-btn is-sm is-pill'

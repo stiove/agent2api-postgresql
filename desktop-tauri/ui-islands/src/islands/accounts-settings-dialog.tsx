@@ -3,7 +3,8 @@
 import * as React from 'react'
 import {
   Badge, BadgeDot, Button, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader,
-  DialogTitle, Input, NavList, NavItem, Sidebar, Switch,
+  DialogTitle, Input, NavList, NavItem, Select, SelectContent, SelectItem, SelectTrigger,
+  SelectValue, Sidebar, Switch,
   Field, FieldDescription, FieldLabel,
 } from '@ui'
 import '../styles/accounts-settings-dialog.css'
@@ -35,9 +36,11 @@ import {
   AccountSettingsIcon, BalanceTokenField, CustomCredentialFields, ProviderSection, SettingGroup,
   type ProviderSettings,
 } from './accounts-settings-fields'
+import { AccountsCredentialReveal } from './accounts-credential-reveal'
 import {
   extraBodyEqual, formatExtraBodyDraft, headersEqual, headersRecordToRows, normalizeExtraBodyMode,
-  parseExtraBodyDraft, parseHeaderRows, type CustomHeaderRow, type ExtraBodyMode,
+  normalizeImagesEditStyle, parseExtraBodyDraft, parseHeaderRows,
+  type CustomHeaderRow, type ExtraBodyMode, type ImagesEditStyle,
 } from '../../../ui-shared/custom-provider-payload'
 
 type AccountLike = AccountRecord
@@ -80,6 +83,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
   const [providerHeaders, setProviderHeaders] = React.useState<CustomHeaderRow[]>([])
   const [providerExtraBodyText, setProviderExtraBodyText] = React.useState('')
   const [providerExtraBodyMode, setProviderExtraBodyMode] = React.useState<ExtraBodyMode>('default')
+  const [providerImagesEditStyle, setProviderImagesEditStyle] = React.useState<ImagesEditStyle>('multipart')
   /** 自定义账号的凭证草稿：新 Key（留空 = 不改，走「清除」按钮）与「无需鉴权」勾选 */
   const [apiKeyDraft, setApiKeyDraft] = React.useState('')
   const [noAuthDraft, setNoAuthDraft] = React.useState(account?.noAuth === true)
@@ -102,13 +106,14 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
   const [rpmWaitDraft, setRpmWaitDraft] = React.useState(() =>
     String(typeof account?.rpmWaitSeconds === 'number' ? account.rpmWaitSeconds : RPM_WAIT_DEFAULT),
   )
+  const [codexTierDraft, setCodexTierDraft] = React.useState(() => String(account?.codexServiceTier || ''))
   const [confirming, setConfirming] = React.useState(false)
   const actionLock = React.useRef(false)
   const paneScroll = React.useRef<HTMLDivElement | null>(null)
   const panePositions = React.useRef<Partial<Record<PaneId, number>>>({})
   const initial = React.useRef({
     enabled, allowRouteSkip, name, userAgent, proxyDraft, planChannel, usageDraft,
-    balanceQueryDraft, limiterDraft, concDraft, rpmDraft, rpmWaitDraft, noAuthDraft,
+    balanceQueryDraft, limiterDraft, concDraft, rpmDraft, rpmWaitDraft, codexTierDraft, noAuthDraft,
   })
   const credentialLabel = providerOf(account).startsWith('custom-') ? t('凭证设置') : t('凭证与套餐')
   const paneInfo: Record<PaneId, { title: string; description: string; icon: string }> = {
@@ -147,6 +152,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
       setProviderHeaders(headersRecordToRows(found.headers))
       setProviderExtraBodyText(formatExtraBodyDraft(found.extraBody))
       setProviderExtraBodyMode(normalizeExtraBodyMode(found.extraBodyMode))
+      setProviderImagesEditStyle(normalizeImagesEditStyle(found.imagesEditStyle))
     }).catch(() => { /* 目录不可用：退化成「不是自定义家」，不注入那一段 */ })
     return () => { alive = false }
   }, [id])
@@ -205,10 +211,14 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
   const providerExtraBodyModeDirty = Boolean(
     provider && providerExtraBodyMode !== normalizeExtraBodyMode(provider.extraBodyMode),
   )
+  const providerImagesEditStyleDirty = Boolean(
+    provider && providerImagesEditStyle !== normalizeImagesEditStyle(provider.imagesEditStyle),
+  )
   const dirtyPanes: Record<PaneId, boolean> = {
     basic: enabled !== before.enabled || allowRouteSkip !== before.allowRouteSkip
       || (name.trim() || before.name) !== before.name || userAgent.trim() !== before.userAgent
-      || concDraft !== before.concDraft || rpmDraft !== before.rpmDraft || rpmWaitDraft !== before.rpmWaitDraft,
+      || concDraft !== before.concDraft || rpmDraft !== before.rpmDraft || rpmWaitDraft !== before.rpmWaitDraft
+      || codexTierDraft !== before.codexTierDraft,
     credential: Boolean(balanceToken.trim() || apiKeyDraft.trim())
       || noAuthDraft !== before.noAuthDraft || planChannel !== before.planChannel,
     query: !same(usageDraft, before.usageDraft) || !same(balanceQueryDraft, before.balanceQueryDraft),
@@ -217,7 +227,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
     provider: Boolean(provider && (
       providerName.trim() !== (provider.name || '') || providerProtocol !== (provider.protocol || 'chat_completions')
       || providerBaseUrl.trim() !== (provider.baseUrl || '') || providerEmulation !== (provider.clientEmulation || '')
-      || providerHeadersDirty || providerExtraBodyDirty || providerExtraBodyModeDirty
+      || providerHeadersDirty || providerExtraBodyDirty || providerExtraBodyModeDirty || providerImagesEditStyleDirty
     )),
   }
   const dirtyCount = Object.values(dirtyPanes).filter(Boolean).length
@@ -392,6 +402,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
   function readProviderPatch(): { error: string } | {
     id: string; name: string; protocol: string; baseUrl: string; clientEmulation: string
     headers: Record<string, string>; extraBody: Record<string, unknown>; extraBodyMode: ExtraBodyMode
+    imagesEditStyle: ImagesEditStyle
   } | null {
     if (!provider) return null
     const nextName = providerName.trim()
@@ -409,12 +420,14 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
     if ('error' in parsedExtraBody) return { error: parsedExtraBody.error }
     const beforeEmulation = typeof provider.clientEmulation === 'string' ? provider.clientEmulation : ''
     const beforeMode = normalizeExtraBodyMode(provider.extraBodyMode)
+    const beforeEditStyle = normalizeImagesEditStyle(provider.imagesEditStyle)
     if (
       provider.name === nextName && provider.protocol === providerProtocol
       && provider.baseUrl === nextBase && beforeEmulation === providerEmulation
       && headersEqual(provider.headers, parsedHeaders.headers)
       && extraBodyEqual(provider.extraBody, parsedExtraBody.extraBody)
       && beforeMode === providerExtraBodyMode
+      && beforeEditStyle === providerImagesEditStyle
     ) return null
     return {
       id: provider.id, name: nextName, protocol: providerProtocol,
@@ -422,6 +435,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
       headers: parsedHeaders.headers,
       extraBody: parsedExtraBody.extraBody,
       extraBodyMode: providerExtraBodyMode,
+      imagesEditStyle: providerImagesEditStyle,
     }
   }
 
@@ -518,6 +532,10 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
       // 空串 = 清除自定义 UA（后端 `apply_patch` 把空串解释成「回到该家默认」）。
       // 只在真的改了时带上，避免每次保存都多一条「User-Agent → 默认」的变更日志。
       const nextUserAgent = userAgent.trim()
+      const codexTierPatch = providerOf(target) === 'codex-subscription'
+        && codexTierDraft !== String(target.codexServiceTier || '')
+        ? { codexServiceTier: codexTierDraft }
+        : {}
       const saved = await updateAccountConfirmed(id, {
         ...(nextName !== target.name ? { name: nextName } : {}),
         ...(uaEditable && nextUserAgent !== (target.userAgent || '').trim() ? { userAgent: nextUserAgent } : {}),
@@ -526,6 +544,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
         proxy,
         ...balancePatch,
         ...planPatch,
+        ...codexTierPatch,
         ...credentialPatch,
         ...concPatch,
         ...rpmPatch,
@@ -583,7 +602,8 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
   }).wbApp?.getState?.()?.accountVerificationProviders) ?? []
   const supportsAccountVerification = verificationProviders.includes(providerOf(target))
   const concDefault = Number(providerFeatures(providerOf(target)).concurrencyDefault) || 0
-  const hasCredentialPane = isCatpaw || isCustomAccount || supportsPlanChannel(target) || supportsAccountVerification
+  const canRevealCredentials = target.desktop !== true
+  const hasCredentialPane = canRevealCredentials || isCatpaw || isCustomAccount || supportsPlanChannel(target) || supportsAccountVerification
   const accountPanes: PaneId[] = ['basic', ...(hasCredentialPane ? ['credential' as const] : []),
     ...(supportsUsage(target) ? ['query' as const] : []), 'limiter', 'network']
   const providerLabel = provider?.name || shared().wbProviders?.labelOf?.(providerOf(target)) || providerOf(target)
@@ -709,6 +729,27 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
                           <Input id='account-rpm-wait-input' type='number' min={0} max={RPM_WAIT_MAX} step={1}
                             value={rpmWaitDraft} onChange={event => setRpmWaitDraft(event.currentTarget.value)} />
                         </Field> : null}
+                        {providerOf(account) === 'codex-subscription' ? <Field className='acct-dlg-concurrency'>
+                          <div><FieldLabel>{t('Codex 推理速度档位')}</FieldLabel>
+                            <FieldDescription>{t('覆盖该账号的转发速度与切号默认档位（Fast 约 2×、Ultrafast 约 6× 消耗）。')}</FieldDescription>
+                          </div>
+                          <Select value={codexTierDraft || '__follow__'} onValueChange={v => setCodexTierDraft(!v || v === '__follow__' ? '' : v)}>
+                            <SelectTrigger className='w-[180px]'>
+                              <SelectValue>
+                                {codexTierDraft === 'priority' ? t('快速 (Fast)')
+                                  : codexTierDraft === 'ultrafast' ? t('超高速 (Ultrafast)')
+                                    : codexTierDraft === 'default' ? t('标准 (Standard)')
+                                      : t('跟随默认')}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value='__follow__'>{t('跟随默认')}</SelectItem>
+                              <SelectItem value='default'>{t('标准 (Standard)')}</SelectItem>
+                              <SelectItem value='priority'>{t('快速 (Fast)')}</SelectItem>
+                              <SelectItem value='ultrafast'>{t('超高速 (Ultrafast)')}</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </Field> : null}
                       </SettingGroup>
                       <p className='detail acct-dlg-hint'>{concDefault > 0
                         ? t('并发 0 = 按本家默认 {default}；速率 0 = 不限', { default: concDefault }) : t('0 = 不限')}</p>
@@ -741,6 +782,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
                     {supportsAccountVerification ? <SettingGroup title={t('人机验证令牌池')}>
                       <ZcodeCaptchaStatus accountId={target.id} disabled={interactionBusy} />
                     </SettingGroup> : null}
+                    {canRevealCredentials ? <AccountsCredentialReveal accountId={target.id} disabled={interactionBusy} /> : null}
                     {provider ? <div className='acct-dlg-related'>
                       <AccountSettingsIcon name='agent' size={18} />
                       <div><h3>{t('要修改连接地址或协议？')}</h3><p>{t('{count} 个账号共用提供商的连接配置。', { count: providerCount })}</p></div>
@@ -780,9 +822,11 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
                     name={providerName} protocol={providerProtocol} baseUrl={providerBaseUrl}
                     accountBaseUrl={target.baseUrl || ''} emulation={providerEmulation}
                     headers={providerHeaders} extraBodyText={providerExtraBodyText} extraBodyMode={providerExtraBodyMode}
+                    imagesEditStyle={providerImagesEditStyle}
                     onName={setProviderName} onProtocol={setProviderProtocol} onBaseUrl={setProviderBaseUrl}
                     onEmulation={setProviderEmulation} onHeaders={setProviderHeaders}
                     onExtraBodyText={setProviderExtraBodyText} onExtraBodyMode={setProviderExtraBodyMode}
+                    onImagesEditStyle={setProviderImagesEditStyle}
                     onClearAccountBaseUrl={() => void clearAccountBaseUrl()}
                     disabled={interactionBusy} onRemove={() => void removeProvider()} onModels={() => void openModels()} /> : null}
                 </div>

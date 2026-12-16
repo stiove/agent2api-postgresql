@@ -149,6 +149,27 @@ Agent2API 通过三类独立沙箱插件扩展网关能力。所有插件均与�
 
 ## 五、协议与分发变更记录
 
+### 2026-12（3.6.11 之后）：提供商插件 `wasm.json` 支持静态声明专属关键词替换规则（`sanitize_rules`）
+
+- **变更内容**：
+  - 提供商插件（Agent / 网页）的 `wasm.json` 新增可选字段 `sanitize_rules`（最多 32 条、每条匹配/替换文本各最多 1024 字符，支持 `literal` / `regex`、正则删除重复清理与 `roles` 角色限定），用于向主程序声明该平台专属的出站关键词替换规则。
+  - 插件声明的规则仅对该插件自身生效，受全局「关键词替换」总开关统一控制；用户可在「设置 → 安全 → 关键词替换」中按插件查看、启停、编辑、删除或恢复默认，删改在插件升级与重启后持久化保留，卸载插件时自动清理。
+- **生效版本**：主程序 `3.6.11` 之后的发布版本与内置「Agent2API 插件制作」Skill（`1.0.10`）。
+- **兼容性与迁移**：
+  - 既有插件 **100% 向后兼容**，无需修改；
+  - 声明了 `sanitize_rules` 的新版插件在 `<= 3.6.11` 的旧版主程序上会被清单校验拒绝，安装前需先升级主程序。
+
+### 2026-12（3.6.8 之后）：全面放宽通用网页授权登录回调（多阶段回调、自定义参数/无 `state`、`POST` 表单回调、双通道轮询完成与路径绑定网关回调）
+
+- **变更内容**：
+  - **托管登录本地回调（`managed_login.custom_loopback_profiles`）**：上限增至 8 组，新增可选字段 `callback_method`（`"get"` / `"post_form"`，支持仅限已声明 `authorization_origins` 的 CORS 锁定 `POST` 表单与 `OPTIONS` 预检）、`require_state`（设为 `false` 时强制 `ports: [0]` 随机高位端口防 CSRF）、`state_param`、`code_param`、`redirect_in_query`、`redirect_param` 与 `allow_poll_completion`（开启后允许浏览器步骤发布后由 `login.poll` 原子收尾）；仅声明自定义配置时可省略顶层 `authorization_origins`。
+  - **多阶段链式回调**：在 `login.callback` 消费本步输入后，支持继续申请下一阶段本地回调端口并发布下一步浏览器/人机验证步骤（单次登录最多切换 6 步）。
+  - **网关内置回调（`login.callback.v1`）**：新增路径绑定路由 `GET /api/session/login/wasm-callback/{flow}`，并在 `login.start` 中一并注入 `callback_url_with_flow` 与 `callback_origin`，兼容上游不回传 `state` 或自带独立 `state` 的平台；`agent2api-wasm-sdk` 同步补充 `publish_browser_with_options`、`CallbackInput` 与 `take_callback_input`。
+- **生效版本**：主程序 `3.6.8` 之后的发布版本、更新后的 `agent2api-wasm-sdk` 与内置「Agent2API 插件制作」Skill（`1.0.9`）。
+- **兼容性与迁移**：
+  - 既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 与既有字段默认值不变）；
+  - 使用新增 `custom_loopback_profiles` 字段或 `/api/session/login/wasm-callback/{flow}` 的新版插件在 `<= 3.6.8` 的旧版主程序上会被清单校验拒绝或缺少该路径路由，安装前请先升级主程序。
+
 ### 2026-12（3.6.6 之后）：全面开放提供商宿主能力，定时任务插件新增交互式人机验证通道
 
 - **变更内容**：

@@ -3,6 +3,7 @@
 pub mod apply;
 mod backups;
 pub mod catalog;
+pub mod claude_desktop_paths;
 mod clients;
 pub mod configurations;
 pub mod configuration_actions;
@@ -21,6 +22,7 @@ pub mod paths;
 pub mod preview;
 pub mod registry;
 pub mod resources;
+pub mod source_edit;
 pub mod store;
 mod toml_editing;
 pub mod types;
@@ -32,6 +34,17 @@ pub use types::{active_profile, Model, Profile};
 pub use validate::{GatewayContext, GatewayKeyRecord};
 
 use serde_json::{json, Value};
+
+/// 在执行配置操作的阻塞线程上统一快照、预览、写入及校验所用的网关地址。
+/// 本机客户端直连网关，不能用外部请求的 Host 或反代协议覆盖回环地址。
+pub(crate) fn with_local_gateway<T>(state: &crate::server::ServerState, action: impl FnOnce() -> T) -> T {
+    if state.local_scheme() == "http" {
+        return action();
+    }
+    let mut ctx = local_gateway_context(state.port);
+    ctx.base_url = format!("https://127.0.0.1:{}", state.port);
+    validate::with_gateway_context(&ctx, action)
+}
 
 pub fn local_gateway_context(port: u16) -> GatewayContext {
     let current = crate::server::config::current();
@@ -47,6 +60,7 @@ pub fn local_gateway_context(port: u16) -> GatewayContext {
             allowed_providers: key.allowed_providers,
             allowed_accounts: key.allowed_accounts,
             allowed_routing_groups: key.allowed_routing_groups,
+            list_modes: key.list_modes,
         })
         .collect();
     if let Some(env_key) = crate::server::config::parse::env_api_key_value() {
@@ -58,10 +72,11 @@ pub fn local_gateway_context(port: u16) -> GatewayContext {
             allowed_providers: Vec::new(),
             allowed_accounts: Vec::new(),
             allowed_routing_groups: Vec::new(),
+            list_modes: crate::server::core::api_keys::KeyListModes::default(),
         });
     }
     GatewayContext {
-        base_url: format!("http://127.0.0.1:{port}"),
+        base_url: validate::gateway_base_or(port),
         default_model: default_model.to_string(),
         keys,
         allow_remote_host: false,
@@ -98,6 +113,10 @@ pub fn snapshot_with_context(
                 "allowedProviders": key.allowed_providers,
                 "allowedAccounts": key.allowed_accounts,
                 "allowedRoutingGroups": key.allowed_routing_groups,
+                "providerListMode": key.list_modes.providers.as_str(),
+                "accountListMode": key.list_modes.accounts.as_str(),
+                "routingGroupListMode": key.list_modes.routing_groups.as_str(),
+                "modelListMode": key.list_modes.models.as_str(),
             })
         })
         .collect::<Vec<_>>();
@@ -247,6 +266,7 @@ fn client_view_with(
     view["supportsEffort"] = json!(def.effort && !(def.id == "kimi-code" && paths::kimi_legacy(&detection.path)));
     view["configTargets"] = json!(detection.config_targets);
     view["configLayout"] = json!(if def.id == "dsh" { if dsh_paths::is_patch(&detection.path) { "profile" } else { "legacy" } } else { "" });
+    view["conflicts"] = json!(source_edit::detect_conflicts(def, &detection.path));
     view
 }
 

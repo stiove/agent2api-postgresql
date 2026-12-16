@@ -104,6 +104,7 @@ my-provider-plugin/
 - `memory_mib`：合法范围 `8`–`256`，推荐统一填写 `128`。主程序运行期会兜底抬高（普通调用保底 `128` MiB、对话调用保底 `256` MiB），并按入站消息体积放大（每 1 MiB 消息按 8 MiB 计，封顶 1 GiB）；上限只是封顶，实例仍按实际需要增长，包自身声明得更高时以声明为准。
 - **单条消息上限**：主程序与插件之间一次调用的单条消息（入站请求、插件输出、插件发起的宿主调用、宿主回应）最大 **128 MiB**。SDK 通过 `a2a_message_limit` 导出向主程序上报该上限（由 `sdk::export_provider!` 自动生成）；用旧版 SDK 构建、没有这个导出的插件仍按 **16 MiB** 运行。详见[第六节](#六协议变更记录)。
 - **单次调用资源池**：经 `resources.v1` 分片写入、由主程序持有原字节的大正文，每次调用合计最大 **128 MiB**；SDK 在正文超过 1 MiB 时自动切换到该通道。
+- `sanitize_rules`（可选，3.6.11 之后支持）：静态声明该提供商专属的出站关键词替换规则（无需额外声明 `requires` 能力）。规则**仅对该插件自身生效**，不影响全局词表或其他提供商；单插件最多 **32 条**，每条 `id` 为 1–64 位字母/数字/`-`/`_` 且插件内唯一，`name` 最多 128 字符，`pattern` 非空且最多 1024 字符，`replacement` 最多 1024 字符（留空表示删除），`matchType` 支持 `"literal"`（默认）或 `"regex"`，`repeat` 仅正则删除可设为 `true`，`roles` 可选限定消息角色（`system` / `developer` / `user` / `assistant` / `tool` / `function`）。用户可在「设置 → 安全 → 关键词替换」查看、启停、编辑、删除或一键恢复插件默认规则，且用户删改不会被插件升级或重启覆盖。
 - `verified`：包级验收标记；未通过真实账号全链路验证前应设为 `false`。
 - `requires`：按需声明宿主能力，常用通用能力如下（有前置依赖的能力须一并声明）：
 
@@ -115,9 +116,9 @@ my-provider-plugin/
 | `resources.v1` / `resources.inbound-images.v1` / `resources.fetch-public.v1` | 大正文分片资源通道、入站对话图片资源化读取（全提供商开放）及安全拉取公网图片（不带账号 Cookie、拦截内网 IP） | 后两项依赖 `resources.v1` |
 | `accounts.cas.v1` / `accounts.identity.v1` | 安全读写本插件账号凭据（带原值比较写回）与账号身份 | `accounts.identity.v1` 依赖 `accounts.cas.v1` |
 | `catalog.v1` / `catalog.accounts.v1` | 写入全局或按账号隔离的模型目录 | `catalog.accounts.v1` 依赖 `catalog.v1`、`accounts.cas.v1` |
-| `login.forms.v1` / `login.interaction.v1` / `login.callback.v1` / `login.device.v1` / `login.sms.v1` | 声明式登录表单、交互式登录（支持离线文本 / 内联图片 / 白名单 URL 通用二维码）、网关回调、设备码与短信登录 | `login.interaction.v1`、`login.sms.v1` 依赖 `login.forms.v1`、`state.v1` |
+| `login.forms.v1` / `login.interaction.v1` / `login.callback.v1` / `login.device.v1` / `login.sms.v1` | 声明式登录表单、交互式登录（支持离线文本 / 内联图片 / 白名单 URL 通用二维码）、网关回调（含 `callback_url`、`callback_origin` 与 3.6.8 之后新增的路径绑定 `callback_url_with_flow` → `/api/session/login/wasm-callback/{flow}`）、设备码与短信登录 | `login.interaction.v1`、`login.sms.v1` 依赖 `login.forms.v1`、`state.v1` |
 | `login.captcha.aliyun.v1` / `login.captcha.geetest.v1` / `login.captcha.alicom4.v1` / `login.sms.alicom4.v1` | 登录与短信流程中的跨端人机验证（阿里云 V2/V3、极验、Alicom4 自定义 `captchaId`） | `login.captcha.aliyun.v1` 依赖 `login.managed.v1` / `login.interaction.v1` / `login.sms.v1` 任一；`login.sms.alicom4.v1` 依赖 `login.sms.v1` |
-| `login.managed.v1` / `login.loopback.v1` | 受控自定义本机 OAuth 回调端口（在 `wasm.json` 声明 `managed_login.custom_loopback_profiles`，仅 `127.0.0.1`/`localhost`、端口 `0` 或 `1024–65535`、公网 HTTPS 授权源、标准 OAuth2 `code`+`state` 校验） | `login.managed.v1` 依赖 `login.forms.v1`、`state.v1` |
+| `login.managed.v1` / `login.loopback.v1` | 受控自定义本机 OAuth 回调端口（`wasm.json` `managed_login.custom_loopback_profiles`，最多 8 组，仅 `127.0.0.1`/`localhost`、端口 `0` 或 `1024–65535`、公网 HTTPS 授权源；3.6.8 之后支持 `callback_method: "get" \| "post_form"`、无 `state` 模式 `require_state: false`〔限 `ports: [0]`〕、自定义参数名 `state_param`/`code_param`/`redirect_param`/`redirect_in_query`、多阶段链式回调与双通道 `allow_poll_completion: true`） | `login.managed.v1` 依赖 `login.forms.v1`、`state.v1` |
 | `verification.claim.v1` / `verification.account.v1` | 签到/领取流程交互式阿里云人机验证（V2/V3）；账号/模型请求人机验证令牌池（自动接入三端插件设置与账号设置） | `verification.account.v1` 建议配合 `accounts.cas.v1` |
 | `tasks.v1` / `desktop.launch.v1` | 注册插件私有周期后台任务；本地桌面/CLI 客户端凭据切换与启动（`desktop_launch`） | `desktop.launch.v1` 依赖 `accounts.cas.v1` |
 | `settings.v1` / `settings.schema.v1` | 插件设置读写与可视化设置表单 | `settings.schema.v1` 依赖 `settings.v1` |
@@ -304,7 +305,51 @@ my-demo-provider-0.1.0-wasm32-unknown-unknown.zip
 
 ## 六、协议变更记录
 
+### 2026-12（3.6.11-beta.1 之后）：脚本插件提供商支持图片生成与图片编辑通道，模型能力覆盖开放生图/修图开关
+
+**变更内容**
+
+1. **脚本插件宿主新增图片通道**：
+   - 脚本插件宿主现已实现 `images.capabilities`、`images.generate` 与 `images.edit` 操作；
+   - 网关 `/v1/images/generations` 与 `/v1/images/edits` 会将请求路由到脚本插件宿主的 `(options.fetch || fetch)`，按标准 OpenAI 图片生成（JSON）与图片编辑（`multipart/form-data` 或 JSON 回退）发送至 `{baseURL}/images/generations` / `{baseURL}/images/edits`，支持插件在 `auth.loader` 的自定义 `fetch` 中拦截处理，并经分片流式回传响应（上限 96 MiB）；
+   - 脚本模型目录缓存恢复时不再强制覆盖 `output_modalities` 为纯文本，完整保留模型的 `kind`、`input_modalities` 与 `output_modalities`。
+2. **模型能力覆盖接口开放图片生成/编辑开关**：
+   - `POST /api/models/capabilities` 新增支持 `supportsImageGeneration` 与 `supportsImageEditing`（同时兼容 `supports_image_generation`、`supports_image_editing` 别名），允许为任意非自定义提供商模型显式开启或关闭生图/修图能力。
+
+**生效版本**：主程序 `3.6.11-beta.1` 之后的下一个发布版本。
+
+**兼容性**
+
+- 现有脚本插件无需修改协议或重新打包：只要模型在目录中声明了 `output_modalities: ["image"]` 或 `kind: "image"`（或用户在模型能力覆盖中显式开启 `supportsImageGeneration` / `supportsImageEditing`），即可直接通过 `/v1/images/generations` 与 `/v1/images/edits` 调用。
+- 不涉及 WASM `pack.json` / `wasm.json` 格式变化，旧插件与旧配置完全兼容。
+
 每次调整插件协议、宿主能力或体积 / 资源上限，都在这里记录「变了什么、从哪个版本起生效、旧插件怎么办」。
+
+### 2026-12（3.6.11 之后）：提供商插件 `wasm.json` 新增静态关键词替换声明（`sanitize_rules`）
+
+- **变更内容**
+  - `wasm.json` 新增可选字段 `sanitize_rules`（无需新增 `requires` 能力），允许提供商插件静态声明专属出站关键词替换规则（单插件最多 32 条，匹配与替换内容各最多 1024 字符，支持 `literal` / `regex`、正则删除重复清理与 `roles` 角色限定）。
+  - 严格隔离生效范围：插件声明的规则**仅对该插件自身生效**，不受全局「应用提供商范围」限制、也不污染全局词表或其他提供商；若全局词表同时作用于该提供商，按「全局词表 → 插件规则」顺序执行；全局关键词替换总开关关闭时一并停用。
+  - 透明可控与持久化：用户可在「设置 → 安全 → 关键词替换 → 插件自带规则」按来源查看、启停、编辑、删除或一键恢复插件默认规则；用户的修改与删除按规则 ID 持久化，插件升级或重启不会覆盖，卸载插件时自动清理。
+- **生效版本**：主程序 `3.6.11` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.10`）。
+- **兼容性与迁移**
+  - **既有插件 100% 向后兼容**：`pack.json`（`protocol: 1`）与 `wasm.json`（`abi: 1`）无破坏性变更，未声明 `sanitize_rules` 的插件行为完全不变。
+  - **声明 `sanitize_rules` 的插件 + 旧版主程序（`<= 3.6.11`）**：旧版主程序加载清单时会因严格字段校验拒绝未知字段 `sanitize_rules`，请先升级主程序再安装此类插件。
+
+### 2026-12（3.6.8 之后）：放宽通用网页授权登录回调（多阶段回调、自定义参数/无 `state`、`POST` 表单回调、双通道轮询完成与路径绑定网关回调）
+
+- **变更内容**
+  - **扩展 `wasm.json` `managed_login.custom_loopback_profiles`**（最多 8 组；仅使用自定义配置时可省略顶层 `authorization_origins`）：
+    - `callback_method`：支持 `"get"`（默认）与 `"post_form"`（仅接收来自已声明 `authorization_origins` 的 `POST application/x-www-form-urlencoded` 表单及受控 `OPTIONS` 预检，要求 `manualCallback: false`）；
+    - `require_state`（默认 `true`；设为 `false` 时强制 `ports: [0]` 使用系统随机高位端口防 CSRF）与自定义参数名 `state_param`（默认 `"state"`）、`code_param`（默认 `"code"`）、`redirect_in_query`（默认 `true`）、`redirect_param`（默认 `"redirect_uri"`）；
+    - `allow_poll_completion`（默认 `false`）：设为 `true` 时，发布浏览器步骤后允许 `login.poll` 原子完成登录并关闭未触发的本地监听（支持本地回调 + 上游轮询双通道）。
+  - **多阶段链式浏览器/验证回调**：插件在 `login.callback` 通过 `login.input.take` 消费完当前步回调输入后，允许继续调用 `login.loopback.open` 并 `login.step.publish` 发布下一阶段浏览器或人机验证步骤（单次登录最多切换 6 步）；调用结束时未发布的残留监听租约自动回收。
+  - **网关内置回调路径绑定（`login.callback.v1`）**：新增 `GET /api/session/login/wasm-callback/{flow}` 路由（与原 `?state={flow}` 共存），`login.start` 同步注入 `callback_url_with_flow` 与 `callback_origin`，满足上游不回传 `state` 或自带自有 `state` 时的复用需求。
+  - **SDK 同步（`agent2api-wasm-sdk`）**：`login::managed` 新增 `publish_browser_with_options`、`CallbackInput` 与 `take_callback_input`。
+- **生效版本**：主程序 `3.6.8` 之后的发布版本及同步更新后的 `agent2api-wasm-sdk`（内置 Skill `1.0.9`）。
+- **兼容性与迁移**
+  - **既有插件 100% 向后兼容**：`pack.json`（`protocol: 1`）与 `wasm.json`（`abi: 1`）无破坏性变更，新增配置项均带原有严格默认值，旧版 `/api/session/login/wasm-callback?state=<flow>` 保持不变。
+  - **使用新配置项或路径绑定回调的插件 + 旧版主程序（`<= 3.6.8`）**：旧版主程序加载时会因不识别新增清单字段而拒绝或缺少 `/api/session/login/wasm-callback/{flow}` 路由，请先升级主程序再安装此类插件。
 
 ### 2026-12（3.6.6 之后）：向第三方插件全面开放多组宿主能力（人机验证、通用二维码、入站图片、验证令牌池与受控本机 OAuth 回调）
 

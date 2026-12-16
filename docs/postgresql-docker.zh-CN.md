@@ -2,6 +2,10 @@
 
 使用仓库中的 `docker-compose.postgres.yml`。它构建含 PostgreSQL 支持的网关，使用独立 PostgreSQL 18 数据卷和数据库所有者账号。数据库只接入 Compose 的内部网络，网关另接可访问提供商的网络。SQLite 部署仍可使用原有 Compose 文件。
 
+## 已有 PostgreSQL 实例升级
+
+`3.6.11-pg-stiove0.4` 首次启动时自动将应用表结构升级至 v19。沿用原 Compose 项目、数据库、网关资产目录和账号密钥，更新网关镜像即可。后台会根据保留的请求记录补齐历史客户端模型统计，缺少来源地址的记录显示为“未记录 IP”。旧版网关会拒绝打开 v19 库。
+
 ## 初始化
 
 在仓库外建一个受保护的目录，存放部署环境文件、迁移副本和备份。创建一个独立的空目录作为新的网关资产目录。在环境文件设置以下变量。
@@ -14,6 +18,9 @@
 | `AGENT2API_BIND_IP` | 默认 `127.0.0.1`。正式供局域网访问时使用实际宿主机地址，例如 `192.168.31.25` |
 | `AGENT2API_PORT` | 默认 `3065`。如需同时验证，用独立的端口和隔离数据 |
 | `AGENT2API_ACCOUNT_KEY` | 旧部署若已使用此变量，保留原值 |
+| `TZ` | 新部署默认 `Asia/Shanghai`，已有部署指定原时区可保持报表日期边界一致 |
+| `AGENT2API_TRUSTED_PROXIES` | 可选，可信反向代理的 CIDR 列表，多个网段用逗号分隔。默认使用直连地址 |
+| `AGENT2API_TLS_CERT`、`AGENT2API_TLS_KEY` | 可选，启用 Compose 中的证书目录挂载后，同时设置两个容器内路径，例如 `/tls/fullchain.pem` 和 `/tls/privkey.pem` |
 
 Windows PowerShell 可用 `[Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))` 生成应用数据库密码。先确认该项目的 PostgreSQL 卷是新建的。已有项目的角色密码由 PostgreSQL 管理，改环境文件不会改库内密码。
 

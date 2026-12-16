@@ -33,7 +33,7 @@ impl RequestStatsRepository<'_> {
 
         let mut days = BTreeSet::new();
         let mut timestamps = sqlx::query_scalar::<_, i64>(
-            "SELECT DISTINCT ts FROM agent2api.requests WHERE status <> 0",
+            "SELECT DISTINCT ts FROM agent2api.requests WHERE status <> 0 AND NOT stats_cleared",
         )
         .fetch(self.pool);
         while let Some(ts) = timestamps.try_next().await.map_err(storage_error)? {
@@ -71,7 +71,7 @@ impl RequestStatsRepository<'_> {
         let mut tx = begin_request_transaction(self.pool).await?;
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "SELECT row_id, entry FROM agent2api.requests
-             WHERE ts >= $1 AND ts < $2 AND status <> 0 ORDER BY ts, row_id FOR UPDATE",
+             WHERE ts >= $1 AND ts < $2 AND status <> 0 AND NOT stats_cleared ORDER BY ts, row_id FOR UPDATE",
         )
         .bind(start)
         .bind(end)

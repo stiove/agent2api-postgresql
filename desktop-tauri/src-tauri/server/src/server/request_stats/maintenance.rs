@@ -14,7 +14,14 @@ use crate::server::logging;
 
 use super::clock::now_ms;
 use super::record::RequestQuery;
-use super::{daily, sql, RequestStats};
+use super::{sql, RequestStats};
+
+#[derive(Clone, Copy, Default)]
+pub struct ClearOptions {
+    pub clear_raw: bool,
+    pub clear_requests: bool,
+    pub clear_reports: bool,
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct ClearResult {
@@ -22,6 +29,7 @@ pub struct ClearResult {
     pub raw: usize,
     pub downstream_raw: usize,
     pub upstream_raw: usize,
+    pub reports_cleared: bool,
 }
 
 impl RequestQuery {
@@ -31,20 +39,51 @@ impl RequestQuery {
 }
 
 impl RequestStats {
-    /// 只清两侧报文，或同时清理请求明细；无筛选删除明细时重置日报。
+    /// 兼容旧调用：只清两侧报文，或同时清理请求明细（无筛选时连同重置报表）。
     pub fn clear_requests(&self, filter: &RequestQuery, raw_only: bool) -> Option<ClearResult> {
         let plan = sql::FilterPlan::of(filter);
+        self.clear_requests_with_options(
+            filter,
+            ClearOptions {
+                clear_raw: true,
+                clear_requests: !raw_only,
+                clear_reports: !raw_only && plan.is_empty(),
+            },
+        )
+    }
+
+    /// 多选清理：按需组合清理报文原文、请求记录、用量统计与报表。
+    /// 清理请求记录但未勾选报表时，保留报表所需的轻量统计底表，确保报表所有图表完整不丢。
+    pub fn clear_requests_with_options(
+        &self,
+        filter: &RequestQuery,
+        options: ClearOptions,
+    ) -> Option<ClearResult> {
+        let plan = sql::FilterPlan::of(filter);
+        let clear_raw = options.clear_raw || options.clear_requests;
+        let clear_reports = options.clear_reports && plan.is_empty();
         let sqlite_clear = || self.with_conn_mut(&self.guard(), |conn| {
             let tx = conn.transaction()?;
-            let raw = sql::delete_raw_matching(&tx, &plan)?;
-            let deleted = if raw_only {
-                raw.requests
-            } else if plan.is_empty() {
+            let raw = if clear_raw {
+                sql::delete_raw_matching(&tx, &plan)?
+            } else {
+                Default::default()
+            };
+            let deleted = if options.clear_requests && clear_reports {
                 let removed = sql::delete_all_requests(&tx)?;
-                daily::delete_all_daily(&tx)?;
+                sql::clear_reports_data(&tx)?;
                 removed
             } else {
-                sql::delete_matching(&tx, &plan)?
+                let mut removed = 0;
+                if options.clear_requests {
+                    removed = sql::hide_requests_from_logs(&tx, &plan)?;
+                } else if clear_raw {
+                    removed = raw.requests;
+                }
+                if clear_reports {
+                    sql::clear_reports_data(&tx)?;
+                }
+                removed
             };
             tx.commit()?;
             Ok(ClearResult {
@@ -52,12 +91,13 @@ impl RequestStats {
                 raw: raw.requests,
                 downstream_raw: raw.downstream,
                 upstream_raw: raw.upstream,
+                reports_cleared: clear_reports,
             })
         });
         #[cfg(feature = "postgres-backend")]
         let outcome = if let Some(postgres) = &self.postgres {
             crate::server::db::postgres::run_blocking(|| async {
-                postgres.request_stats().clear_requests(filter, raw_only).await
+                postgres.request_stats().clear_with_options(filter, options).await
             })
             .inspect_err(|error| eprintln!("[Stats] 清理请求失败: {error}"))
             .ok()
@@ -66,6 +106,7 @@ impl RequestStats {
                 raw: result.raw.requests as usize,
                 downstream_raw: result.raw.downstream as usize,
                 upstream_raw: result.raw.upstream as usize,
+                reports_cleared: clear_reports,
             })
         } else {
             sqlite_clear()
@@ -73,11 +114,11 @@ impl RequestStats {
         #[cfg(not(feature = "postgres-backend"))]
         let outcome = sqlite_clear();
         if let Some(result) = outcome {
-            if !raw_only && result.deleted > 0 {
+            if options.clear_requests || clear_reports {
                 self.filters_cache.invalidate();
                 self.origin_daily_cache.invalidate();
             }
-            if result.deleted > 0 || result.raw > 0 {
+            if result.deleted > 0 || result.raw > 0 || result.reports_cleared {
                 crate::server::core::panel_events::notify_requests();
             }
         }
@@ -97,22 +138,30 @@ impl RequestStats {
                 "raw": preview.raw.requests,
                 "downstreamRaw": preview.raw.downstream,
                 "upstreamRaw": preview.raw.upstream,
+                "reportDays": preview.report_days,
+                "reportTokens": preview.report_tokens,
+                "creditRows": preview.credit_rows,
                 "dbBytes": self.db_bytes(),
                 "vacuumRunning": self.vacuum.is_running(),
                 "lastVacuum": self.vacuum.last_finished(),
             }));
         }
         let plan = sql::FilterPlan::of(filter);
-        let (all, raw) = self.with_conn(&self.guard(), |conn| {
-            let all = sql::count_matching(conn, &plan)?;
-            let raw = sql::count_raw_matching(conn, &plan)?;
-            Ok((all, raw))
-        })?;
+        let (all, raw, report_days, report_tokens, credit_rows) =
+            self.with_conn(&self.guard(), |conn| {
+                let all = sql::count_matching(conn, &plan)?;
+                let raw = sql::count_raw_matching(conn, &plan)?;
+                let (report_days, report_tokens, credit_rows) = sql::count_report_preview(conn)?;
+                Ok((all, raw, report_days, report_tokens, credit_rows))
+            })?;
         Some(json!({
             "all": all,
             "raw": raw.requests,
             "downstreamRaw": raw.downstream,
             "upstreamRaw": raw.upstream,
+            "reportDays": report_days,
+            "reportTokens": report_tokens,
+            "creditRows": credit_rows,
             "dbBytes": self.db_bytes(),
             "vacuumRunning": self.vacuum.is_running(),
             "lastVacuum": self.vacuum.last_finished(),

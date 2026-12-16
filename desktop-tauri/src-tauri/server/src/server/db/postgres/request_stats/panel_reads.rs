@@ -9,7 +9,7 @@ impl RequestStatsRepository<'_> {
         limit: i64,
     ) -> Result<Vec<(String, i64, String, ClientEvidence)>, String> {
         let rows: Vec<(Vec<u8>, i64, Vec<u8>, String)> = sqlx::query_as(
-            "SELECT id, ts, client, entry FROM agent2api.requests
+            "SELECT id, ts, client, entry FROM agent2api.requests WHERE NOT log_cleared
              ORDER BY row_id DESC LIMIT $1",
         )
         .bind(limit)

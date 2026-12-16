@@ -380,6 +380,51 @@ fn parse_max_concurrent(
     }
 }
 
+/// 从请求体里读取 `expiresAt`（三态：键缺失 → `Ok(None)` 不动；`null`/0 → `Ok(Some(None))` 永不过期；
+/// 正整数毫秒时间戳 → `Ok(Some(Some(ts)))`）。
+fn parse_expires_at(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Option<Option<i64>>, Response> {
+    let Some(value) = object.get("expiresAt") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    match value.as_i64() {
+        Some(0) => Ok(Some(None)),
+        Some(ts) if ts > 0 => Ok(Some(Some(ts))),
+        _ => Err(errors::management_error(
+            400,
+            "到期时间必须是有效的毫秒时间戳（null 或 0 表示永不过期）",
+        )),
+    }
+}
+
+/// 从请求体里读取单个黑白名单模式字段（三态：键缺失 → `Ok(None)` 不动）。
+fn parse_list_mode(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<api_keys::ListMode>, Response> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    api_keys::ListMode::parse_strict(value, key)
+        .map(Some)
+        .map_err(|message| errors::management_error(400, message))
+}
+
+fn parse_list_mode_patch(
+    object: &serde_json::Map<String, Value>,
+) -> Result<api_keys::KeyListModePatch, Response> {
+    Ok(api_keys::KeyListModePatch {
+        providers: parse_list_mode(object, "providerListMode")?,
+        accounts: parse_list_mode(object, "accountListMode")?,
+        routing_groups: parse_list_mode(object, "routingGroupListMode")?,
+        models: parse_list_mode(object, "modelListMode")?,
+    })
+}
+
 /// GET /api/keys
 pub async fn list_keys(State(state): State<ServerState>) -> Response {
     match crate::server::core::blocking::run(move || list_json(&state)).await {
@@ -426,6 +471,20 @@ pub async fn create_key(State(state): State<ServerState>, body: Bytes) -> Respon
         Ok(value) => value.unwrap_or_default(),
         Err(response) => return response,
     };
+    let mode_patch = match parse_list_mode_patch(&object) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let list_modes = api_keys::KeyListModes {
+        providers: mode_patch.providers.unwrap_or_default(),
+        accounts: mode_patch.accounts.unwrap_or_default(),
+        routing_groups: mode_patch.routing_groups.unwrap_or_default(),
+        models: mode_patch.models.unwrap_or_default(),
+    };
+    let expires_at = match parse_expires_at(&object) {
+        Ok(value) => value.flatten(),
+        Err(response) => return response,
+    };
     let usage_limit = match parse_usage_limit(&object) {
         Ok(value) => value.flatten(),
         Err(response) => return response,
@@ -441,6 +500,8 @@ pub async fn create_key(State(state): State<ServerState>, body: Bytes) -> Respon
         allowed_accounts,
         allowed_routing_groups,
         allowed_models,
+        list_modes,
+        expires_at,
         usage_limit,
         max_concurrent,
     ) {
@@ -511,6 +572,14 @@ pub async fn update_key(State(state): State<ServerState>, Path(id): Path<String>
         Ok(value) => value,
         Err(response) => return response,
     };
+    let list_modes = match parse_list_mode_patch(&object) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expires_at = match parse_expires_at(&object) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let usage_limit = match parse_usage_limit(&object) {
         Ok(value) => value,
         Err(response) => return response,
@@ -533,6 +602,8 @@ pub async fn update_key(State(state): State<ServerState>, Path(id): Path<String>
         allowed_accounts,
         allowed_routing_groups,
         allowed_models,
+        list_modes,
+        expires_at,
         usage_limit,
         max_concurrent,
     ) {
@@ -560,6 +631,36 @@ pub async fn delete_key(State(state): State<ServerState>, Path(id): Path<String>
             ok_json(list_json(&state))
         }
         Err(message) => errors::management_error(404, message),
+    }
+}
+
+/// POST /api/keys/{id}/clone
+pub async fn clone_key(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match api_keys::clone_entry(&id) {
+        Ok(entry) => {
+            logging::log_with_level(
+                "[Config]",
+                &format!("✅ 克隆 API Key 生成「{}」", entry.name),
+                "info",
+            );
+            let mut payload = list_json(&state);
+            let created = payload
+                .get("keys")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item.get("id").and_then(Value::as_str) == Some(entry.id.as_str()))
+                })
+                .cloned()
+                .unwrap_or_else(|| entry.public_json());
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("created".to_string(), created);
+            }
+            ok_json(payload)
+        }
+        Err(message) if message == "Key 不存在" => errors::management_error(404, message),
+        Err(message) => errors::management_error(500, message),
     }
 }
 
@@ -1188,6 +1289,8 @@ mod tests {
                         name: "Alpha 池".into(),
                         model: "pool-alpha".into(),
                         description: String::new(),
+                        owned_by: None,
+                        matchers: Vec::new(),
                         strategy: "order".into(),
                         sticky: "off".into(),
                         priority: None,
@@ -1205,6 +1308,8 @@ mod tests {
                         name: "Beta 池".into(),
                         model: "pool-beta".into(),
                         description: String::new(),
+                        owned_by: None,
+                        matchers: Vec::new(),
                         strategy: "order".into(),
                         sticky: "off".into(),
                         priority: None,

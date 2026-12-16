@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures::TryStreamExt;
 use serde::Deserialize;
@@ -8,7 +8,8 @@ use super::{
     write, PgConnection, RequestRecord, RequestStatsRepository,
 };
 use crate::server::request_stats::{
-    gateway_candidate_matches, gateway_dedup_bounds, normalize_file_state_path, GatewayCandidate,
+    gateway_candidate_matches, gateway_dedup_bounds, is_placeholder_local_direct_model,
+    normalize_file_state_path, request_day, request_date_bounds, fold_request_into_day, DailyEntry, GatewayCandidate,
     LocalDirectAgentStats, LocalDirectFileState, LocalDirectIngestReport, LocalDirectReasoningCandidate,
     LocalDirectRef, RequestEntry,
 };
@@ -75,14 +76,14 @@ impl RequestStatsRepository<'_> {
     ) -> Result<Option<(RequestRecord, Option<LocalDirectRef>)>, String> {
         let mut tx = super::queries::begin_request_read(self.pool).await?;
         let row = if let Some(row_id) = row_id.filter(|value| *value > 0) {
-            sqlx::query_as("SELECT row_id, entry FROM agent2api.requests WHERE row_id = $1")
+            sqlx::query_as("SELECT row_id, entry FROM agent2api.requests WHERE row_id = $1 AND NOT log_cleared")
                 .bind(row_id)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(storage_error)?
         } else if let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) {
             sqlx::query_as(
-                "SELECT row_id, entry FROM agent2api.requests WHERE id = $1
+                "SELECT row_id, entry FROM agent2api.requests WHERE id = $1 AND NOT log_cleared
                  AND ($2::bigint IS NULL OR ts = $2)
                  ORDER BY (status = 0) DESC, ts DESC, row_id DESC LIMIT 1",
             )
@@ -115,7 +116,7 @@ impl RequestStatsRepository<'_> {
     ) -> Result<Option<LocalDirectRef>, String> {
         let mut tx = super::queries::begin_request_read(self.pool).await?;
         let row_id_value: Option<Vec<u8>> = match row_id.filter(|id| *id > 0) {
-            Some(row_id) => sqlx::query_scalar("SELECT id FROM agent2api.requests WHERE row_id = $1")
+            Some(row_id) => sqlx::query_scalar("SELECT id FROM agent2api.requests WHERE row_id = $1 AND NOT log_cleared")
                 .bind(row_id)
                 .fetch_optional(&mut *tx)
                 .await
@@ -265,10 +266,11 @@ impl RequestStatsRepository<'_> {
         chunk: &[(RequestEntry, LocalDirectRef)],
         file_updates: &[LocalDirectFileState],
         seen_keys: &mut HashSet<String>,
-    ) -> Result<(LocalDirectIngestReport, usize, Vec<RequestEntry>), String> {
+    ) -> Result<(LocalDirectIngestReport, usize, usize, Vec<RequestEntry>), String> {
         let mut tx = begin_request_transaction(self.pool).await?;
         let mut report = LocalDirectIngestReport::default();
         let mut updated = 0;
+        let mut repaired_days = BTreeSet::new();
         let mut inserted_entries = Vec::new();
         for (entry, reference) in chunk {
             if reference.source_key.is_empty()
@@ -289,7 +291,7 @@ impl RequestStatsRepository<'_> {
             .await
             .map_err(storage_error)?;
             if let Some(id) = existing {
-                updated += backfill_existing(&mut tx, &id, entry).await?;
+                updated += backfill_existing(&mut tx, &id, &reference.agent_id, entry, &mut repaired_days).await?;
                 report.deduped_existing += 1;
                 continue;
             }
@@ -308,8 +310,11 @@ impl RequestStatsRepository<'_> {
         for file in file_updates {
             upsert_file(&mut tx, file).await?;
         }
+        for day in &repaired_days {
+            rebuild_complete_day(&mut tx, *day).await?;
+        }
         tx.commit().await.map_err(storage_error)?;
-        Ok((report, updated, inserted_entries))
+        Ok((report, updated, repaired_days.len(), inserted_entries))
     }
 }
 
@@ -439,14 +444,21 @@ async fn matches_gateway(conn: &mut PgConnection, entry: &RequestEntry) -> Resul
     Ok(false)
 }
 
-async fn backfill_existing(conn: &mut PgConnection, id: &[u8], next: &RequestEntry) -> Result<usize, String> {
+async fn backfill_existing(
+    conn: &mut PgConnection,
+    id: &[u8],
+    agent_id: &str,
+    next: &RequestEntry,
+    repaired_days: &mut BTreeSet<chrono::NaiveDate>,
+) -> Result<usize, String> {
+    let real_model = !is_placeholder_local_direct_model(&next.model, &next.provider, agent_id);
     if next.client_reasoning.is_empty() && next.upstream_reasoning.is_empty()
-        && next.client_protocol.is_empty() && next.upstream_protocol.is_empty()
+        && next.client_protocol.is_empty() && next.upstream_protocol.is_empty() && !real_model
     {
         return Ok(0);
     }
     let rows = sqlx::query_as(
-        "SELECT row_id, entry FROM agent2api.requests WHERE id = $1 AND origin = $2",
+        "SELECT row_id, entry FROM agent2api.requests WHERE id = $1 AND origin = $2 AND NOT log_cleared",
     )
     .bind(id)
     .bind(LOCAL)
@@ -461,12 +473,50 @@ async fn backfill_existing(conn: &mut PgConnection, id: &[u8], next: &RequestEnt
         let upstream_r = fill_empty(&mut entry.upstream_reasoning, &next.upstream_reasoning);
         let client_p = fill_empty(&mut entry.client_protocol, &next.client_protocol);
         let upstream_p = fill_empty(&mut entry.upstream_protocol, &next.upstream_protocol);
-        if client_r || upstream_r || client_p || upstream_p {
+        let repair = real_model && is_placeholder_local_direct_model(&entry.model, &entry.provider, agent_id);
+        if repair {
+            entry.model.clone_from(&next.model);
+            if is_placeholder_local_direct_model(&entry.client_model, &entry.provider, agent_id) {
+                entry.client_model.clone_from(&next.client_model);
+            }
+            if is_placeholder_local_direct_model(&entry.upstream_model, &entry.provider, agent_id) {
+                entry.upstream_model.clone_from(&next.upstream_model);
+            }
+            if !entry.is_test && entry.status != 0 {
+                repaired_days.insert(request_day(entry.ts));
+            }
+        }
+        if repair || client_r || upstream_r || client_p || upstream_p {
             write(conn, row.row_id, entry).await?;
             changed += 1;
         }
     }
     Ok(changed)
+}
+
+async fn rebuild_complete_day(conn: &mut PgConnection, day: chrono::NaiveDate) -> Result<(), String> {
+    let Some((start, end)) = request_date_bounds(day, day) else { return Ok(()) };
+    let key = day.to_string();
+    let Some(old) = sqlx::query_scalar::<_, String>(
+        "SELECT entry FROM agent2api.request_daily WHERE date = $1 FOR UPDATE",
+    )
+    .bind(&key)
+    .fetch_optional(&mut *conn).await.map_err(storage_error)? else { return Ok(()) };
+    let expected = decode::<DailyEntry>(&old)?.requests;
+    let mut daily = DailyEntry::new(key);
+    {
+        let mut rows = sqlx::query_scalar::<_, String>(
+            "SELECT entry FROM agent2api.requests WHERE ts >= $1 AND ts < $2 AND status <> 0
+             AND NOT is_test AND NOT stats_cleared ORDER BY ts, row_id",
+        ).bind(start).bind(end).fetch(&mut *conn);
+        while let Some(text) = rows.try_next().await.map_err(storage_error)? {
+            fold_request_into_day(&mut daily, &decode::<RequestEntry>(&text)?);
+        }
+    }
+    if expected > 0 && daily.requests >= expected {
+        super::write_daily(conn, &daily).await?;
+    }
+    Ok(())
 }
 
 fn fill_empty(value: &mut String, replacement: &str) -> bool {

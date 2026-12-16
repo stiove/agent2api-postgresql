@@ -47,6 +47,20 @@ impl<'a> TaskRepository<'a> {
         Ok(self.read_all().await?.remove(key).unwrap_or_default())
     }
 
+    pub(crate) async fn mutate_all(
+        &self,
+        mutate: impl FnOnce(&mut States) -> bool,
+    ) -> Result<bool, String> {
+        let mut tx = self.transaction().await?;
+        let mut stored = load(&mut tx).await?;
+        let changed = mutate(&mut stored.states);
+        if changed || stored.needs_write() {
+            save(&mut tx, &stored).await?;
+        }
+        tx.commit().await.map_err(storage_error)?;
+        Ok(changed)
+    }
+
     /// Runs a synchronous state transition with exclusive access to the shared
     /// snapshot. The caller receives the new state only after commit succeeds.
     pub async fn update(

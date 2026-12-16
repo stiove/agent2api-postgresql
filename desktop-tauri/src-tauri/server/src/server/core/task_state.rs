@@ -220,6 +220,23 @@ fn database() -> Result<&'static TaskStateStore, String> {
         .ok_or_else(|| "任务状态数据库不可用，未发送后台请求".to_string())
 }
 
+pub fn is_installed() -> bool {
+    STORE.get().and_then(Option::as_ref).is_some()
+}
+
+pub fn mutate_if_ready(
+    mutate: impl FnOnce(&mut HashMap<String, TaskState>) -> bool + Send,
+) -> Result<bool, String> {
+    match STORE.get().and_then(Option::as_ref) {
+        None => Ok(false),
+        Some(TaskStateStore::Sqlite(db)) => storage::mutate_all(db, mutate),
+        #[cfg(feature = "postgres-backend")]
+        Some(TaskStateStore::Postgres(db)) => run_blocking(|| async {
+            db.tasks().mutate_all(mutate).await
+        }),
+    }
+}
+
 pub fn read(key: &str) -> Result<TaskState, String> {
     Ok(read_all_shared()?.get(key).cloned().unwrap_or_default())
 }
@@ -397,12 +414,36 @@ pub struct RunGuard {
 
 impl RunGuard {
     pub fn finish(
+        self,
+        success: bool,
+        summary: String,
+        value: Option<Value>,
+        retry_at: i64,
+        interval_ms: i64,
+    ) -> Result<TaskState, String> {
+        self.finish_inner(success, summary, value, retry_at, interval_ms, None)
+    }
+
+    /// 固定时刻任务的收尾：`next_run_at` 精确对齐下一轮计划点，失败退避使用短上限以免锁死下一轮排程。
+    pub fn finish_scheduled(
+        self,
+        success: bool,
+        summary: String,
+        value: Option<Value>,
+        next_run_at: i64,
+        backoff_base_ms: i64,
+    ) -> Result<TaskState, String> {
+        self.finish_inner(success, summary, value, 0, backoff_base_ms, Some(next_run_at))
+    }
+
+    fn finish_inner(
         mut self,
         success: bool,
         summary: String,
         value: Option<Value>,
         retry_at: i64,
         interval_ms: i64,
+        fixed_next_run_at: Option<i64>,
     ) -> Result<TaskState, String> {
         self.heartbeat.abort();
         let result = change(&self.key, |state| {
@@ -412,7 +453,7 @@ impl RunGuard {
             let now = logging::now_ms();
             state.last_run_at = now;
             state.last_result = Some(summary.clone());
-            state.interval_ms = interval_ms;
+            state.interval_ms = if fixed_next_run_at.is_some() { 0 } else { interval_ms };
             if success {
                 state.last_success_at = now;
                 state.last_error = None;
@@ -423,6 +464,11 @@ impl RunGuard {
                 state.failures = state.failures.saturating_add(1);
                 state.retry_at = match state.failure_backoff {
                     FailureBackoff::UpstreamOnly => retry_at,
+                    FailureBackoff::Exponential if fixed_next_run_at.is_some() => {
+                        let multiplier = 1_i64 << state.failures.saturating_sub(1).min(4);
+                        let delay = interval_ms.max(60_000).saturating_mul(multiplier).min(15 * 60_000);
+                        retry_at.max(now.saturating_add(delay))
+                    }
                     FailureBackoff::Exponential => {
                         let multiplier = 1_i64 << state.failures.saturating_sub(1).min(10);
                         let delay = interval_ms.max(60_000).saturating_mul(multiplier).min(MAX_BACKOFF_MS);
@@ -433,7 +479,10 @@ impl RunGuard {
             if let Some(value) = value {
                 state.value = Some(value);
             }
-            state.next_run_at = now.saturating_add(interval_ms).max(state.retry_at);
+            state.next_run_at = match fixed_next_run_at {
+                Some(next) => next,
+                None => now.saturating_add(interval_ms).max(state.retry_at),
+            };
             state.owner.clear();
             state.lease_until = 0;
         });

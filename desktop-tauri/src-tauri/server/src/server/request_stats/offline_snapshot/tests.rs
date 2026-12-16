@@ -3,23 +3,17 @@ use rusqlite::params;
 use super::*;
 use crate::server::db::schema;
 
-fn fixture() -> (tempfile::TempDir, PathBuf, Connection) {
+fn fixture(version: i64) -> (tempfile::TempDir, PathBuf, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot #旧库%.db");
     let conn = Connection::open(&path).unwrap();
-    schema::migrate(&conn).unwrap();
+    schema::create_snapshot_fixture(&conn, version).unwrap();
     (dir, path, conn)
 }
 
 #[test]
 fn streams_exact_typed_rows_and_the_retention_high_water() {
-    let (_dir, path, conn) = fixture();
-    conn.execute_batch(
-        "ALTER TABLE requests DROP COLUMN downstream_request_id;
-         ALTER TABLE requests DROP COLUMN upstream_request_id;
-         PRAGMA user_version = 45;",
-    )
-    .unwrap();
+    let (_dir, path, conn) = fixture(45);
     conn.execute(
         "INSERT INTO requests
            (row_id, id, ts, model, is_test, is_stream, route, privacy_hits, credit,
@@ -83,6 +77,8 @@ fn streams_exact_typed_rows_and_the_retention_high_water() {
     assert_eq!(requests[0].decode_status, "complete");
     assert!(requests[0].downstream_request_id.is_empty());
     assert!(requests[0].upstream_request_id.is_empty());
+    assert!(requests[0].source.client_ip.is_empty());
+    assert!(days[0].client_ip_stats.is_empty());
     assert_eq!(days[0].date, "2000-01-02");
     assert_eq!(days[0].requests, 900);
     assert_eq!(days[0].successful, 800);
@@ -97,8 +93,7 @@ fn streams_exact_typed_rows_and_the_retention_high_water() {
 
 #[test]
 fn rejects_unsupported_version_and_snapshot_sidecars() {
-    let (_dir, path, conn) = fixture();
-    conn.pragma_update(None, "user_version", 44).unwrap();
+    let (_dir, path, conn) = fixture(44);
     drop(conn);
     assert_eq!(
         visit(&path, |_| panic!("Unexpected source row")).unwrap_err(),
@@ -115,7 +110,7 @@ fn rejects_unsupported_version_and_snapshot_sidecars() {
 
 #[test]
 fn rejects_sidecars_appearing_after_a_row_was_staged() {
-    let (_dir, path, conn) = fixture();
+    let (_dir, path, conn) = fixture(46);
     conn.execute_batch("INSERT INTO request_daily (date) VALUES ('2000-03-03');")
         .unwrap();
     drop(conn);
@@ -134,7 +129,7 @@ fn rejects_sidecars_appearing_after_a_row_was_staged() {
 
 #[test]
 fn rejects_non_finite_values_and_exhausted_identity() {
-    let (_dir, path, conn) = fixture();
+    let (_dir, path, conn) = fixture(46);
     conn.execute_batch("INSERT INTO requests (ts, model, credit) VALUES (1, '', 1e999);")
         .unwrap();
     drop(conn);
@@ -158,7 +153,7 @@ fn rejects_non_finite_values_and_exhausted_identity() {
 #[cfg(feature = "postgres-backend")]
 #[test]
 fn emits_exact_runtime_projections_and_a_verified_receipt() {
-    let (_dir, path, conn) = fixture();
+    let (_dir, path, conn) = fixture(46);
     conn.execute(
         "INSERT INTO requests (row_id, id, ts, model, attempts, is_stream,
                                downstream_request_id, upstream_request_id)

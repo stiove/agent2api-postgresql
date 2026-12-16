@@ -435,6 +435,18 @@ async fn download_locked(
             "warn",
         );
     }
+    let existing = match &storage {
+        DownloadStorage::Sqlite(db) => db.with(|conn| -> rusqlite::Result<std::collections::HashSet<String>> {
+            let mut stmt = conn.prepare("SELECT id FROM accounts")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        }).and_then(Result::ok),
+        #[cfg(feature = "postgres-backend")]
+        DownloadStorage::Postgres(store) => store.accounts().account_ids().await.ok(),
+    };
+    if let Some(existing) = existing {
+        crate::server::core::plugin_host::wasm::tasks::retain_accounts(&existing);
+    }
 
     let snapshot_id = manifest.snapshot_id.clone();
     let device = manifest.device_name.clone();

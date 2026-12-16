@@ -197,7 +197,7 @@ def initialize_schema(cleanup, image, postgres, binary_volume):
                       "PostgreSQL schema-only initialization failed")
     receipt = postgres_client(
         postgres, ROLE,
-        "SELECT min(version) = 1 AND count(*) = max(version) AND max(version) >= 18 "
+        "SELECT min(version) = 1 AND count(*) = max(version) AND max(version) >= 19 "
         "AND NOT EXISTS (SELECT 1 FROM agent2api.kv) "
         "AND NOT EXISTS (SELECT 1 FROM agent2api.accounts) "
         "FROM agent2api.schema_migrations", password=APP_PASSWORD,
@@ -568,6 +568,39 @@ def verify_history(gateway, headers, account, provider):
     return latest
 
 
+def verify_request_visibility(gateway, headers):
+    requests = "/api/stats/requests"
+    page = gateway.require(query_path(requests, view="list", clientIp="127.0.0.1"), headers=headers)
+    require_check(page["matched"] == 2 and all(row["clientIp"] == "127.0.0.1" for row in page["entries"]),
+                  "Client IP was not persisted or filtered correctly")
+    row = page["entries"][0]
+    preview = gateway.require(requests + "/clear-preview", headers=headers)
+    require_check(preview["reportTokens"] == 16 and preview["reportDays"] >= 1 and preview["creditRows"] > 0,
+                  "Report cleanup preview is incomplete")
+    status, _ = gateway.request(query_path(requests, clientIp="127.0.0.1", clearReports=1),
+                                method="DELETE", headers=headers)
+    require_check(status == 400, "A filtered selection allowed resetting all reports")
+    removed = gateway.require(query_path(requests, clientIp="127.0.0.1", clearRequests=1),
+                              method="DELETE", headers=headers)
+    require_check(removed["deleted"] == 2 and not removed["reportsCleared"],
+                  "Log-only cleanup unexpectedly reset report data")
+    status, _ = gateway.request(query_path(requests + "/detail", rowId=row["rowId"]), headers=headers)
+    require_check(status == 404 and gateway.require(requests, headers=headers)["matched"] == 0,
+                  "Cleared requests remained accessible")
+    summary = gateway.require("/api/stats/summary?range=all", headers=headers)
+    require_check(summary["overview"]["tokens"] == 16 and summary["clientIps"][0]["id"] == "127.0.0.1",
+                  "Log cleanup changed IP usage or totals")
+    source = gateway.require(query_path("/api/stats/summary", range="all", view="sourceDetail",
+                                        client=row.get("client") or "__unknown__"), headers=headers)
+    require_check(source["clientDetail"]["modelsComplete"] and source["clientDetail"]["totalTokens"] == 16,
+                  "Client model details did not survive log cleanup")
+    verify_credit_history(gateway, headers)
+    reset = gateway.require(query_path(requests, all=1, clearReports=1), method="DELETE", headers=headers)
+    preview = gateway.require(requests + "/clear-preview", headers=headers)
+    require_check(reset["reportsCleared"] and preview["reportDays"] == 0 and preview["creditRows"] == 0,
+                  "Report reset left daily or credit statistics")
+
+
 def fixture_assistant(gateway, headers):
     gateway.require("/api/assistant/sessions", method="POST", body={
         "id": ASSISTANT_SESSION, "title": "Fixture chat", "model": MODEL,
@@ -724,6 +757,7 @@ def smoke(
         verify_credit_history(gateway, headers)
         verify_database_state(postgres, account_count=3 if account_import else 1)
         gateway.verify_open_trace(2)
+        verify_request_visibility(gateway, headers)
 
         failed = registered_gateway(
             cleanup, gateway_image, postgres, fail_login=True,

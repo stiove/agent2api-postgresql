@@ -161,6 +161,21 @@ pub async fn add_mapping(State(state): State<ServerState>, body: Bytes) -> Respo
     // 映射开关的三态见函数头 / `model_rules::add_mapping`：键缺失 = 不动
     // （新建默认开）；带 bool = 显式开 / 关。非 bool 在这里就拒掉，不留一条
     // 读回来会被丢弃的脏数据。
+    let owned_by = match object.get("ownedBy") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                Some(None)
+            } else if crate::server::core::models::normalize_owned_by(text).is_none() {
+                return errors::management_error(400, "归属厂商不能超过 64 个字符或包含控制字符");
+            } else {
+                Some(Some(text))
+            }
+        }
+        Some(_) => return errors::management_error(400, "ownedBy 必须是字符串或 null"),
+    };
     let enabled = match object.get("enabled") {
         None => None,
         Some(Value::Bool(value)) => Some(*value),
@@ -171,7 +186,7 @@ pub async fn add_mapping(State(state): State<ServerState>, body: Bytes) -> Respo
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => return errors::management_error(400, "create 必须是布尔值"),
     };
-    if let Err(error) = model_rules::add_mapping(&alias, &target, provider_opt, reasoning, enabled, create) {
+    if let Err(error) = model_rules::add_mapping(&alias, &target, provider_opt, reasoning, owned_by, enabled, create) {
         return errors::management_error(error.status_code, error.message);
     }
     let subject = match provider_opt {
@@ -361,23 +376,25 @@ pub async fn set_capabilities(State(state): State<ServerState>, body: Bytes) -> 
             format!("未知的提供商: {provider}（自定义提供商的能力走整表保存接口）"),
         );
     }
-    let patch = match object.get("capabilities") {
+    let raw_patch = match object.get("capabilities") {
         None => return errors::management_error(400, "缺少 capabilities 字段"),
         Some(Value::Object(map)) => map.clone(),
         Some(_) => return errors::management_error(400, "capabilities 必须是对象"),
     };
     // 值校验在这里就拦掉（与 add_mapping 的 reasoning 同一取向：不留一条
     // 读回来会被归一丢弃的脏数据）；`null` 是合法的「清除」信号，不算非法值。
-    for (key, value) in &patch {
-        if !capability::is_override_key(key) {
+    let mut patch = serde_json::Map::new();
+    for (key, value) in &raw_patch {
+        let Some(canonical) = capability::canonical_override_key(key) else {
             return errors::management_error(400, format!("未知的能力字段: {key}"));
-        }
-        if !value.is_null() && capability::normalize_value(key, value).is_none() {
+        };
+        if !value.is_null() && capability::normalize_value(canonical, value).is_none() {
             return errors::management_error(
                 400,
                 format!("能力字段 {key} 取值非法（token 键要 1~1 亿的正整数，能力开关要布尔，reasoningLevels 要合法档位字符串数组）"),
             );
         }
+        patch.insert(canonical.to_string(), value.clone());
     }
     if let Err(error) = model_rules::set_capabilities(&provider, &id, &patch) {
         return errors::management_error(error.status_code, error.message);

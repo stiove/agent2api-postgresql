@@ -89,7 +89,7 @@ impl PostgresStore {
         let (accounts, logs, requests, days, downstream, upstream) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM agent2api.accounts),
                     (SELECT COUNT(*) FROM agent2api.logs),
-                    (SELECT COUNT(*) FROM agent2api.requests),
+                    (SELECT COUNT(*) FROM agent2api.requests WHERE NOT log_cleared),
                     (SELECT COUNT(*) FROM agent2api.request_daily),
                     (SELECT COUNT(*) FROM agent2api.request_raw),
                     (SELECT COUNT(*) FROM agent2api.debug_traffic)",

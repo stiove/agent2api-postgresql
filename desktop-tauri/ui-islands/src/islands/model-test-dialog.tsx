@@ -24,7 +24,7 @@ import * as React from 'react'
 import {
   Badge, Button, Collapsible, CollapsibleContent, CollapsibleTrigger,
   Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle,
-  Label, MultiSelect, SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+  Input, Label, MultiSelect, SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
   Switch, Textarea, Tooltip, TooltipContent, TooltipTrigger,
 } from '@ui'
 import {
@@ -89,6 +89,7 @@ type TestModelRequest = {
   proxy?: string
   size?: string
   images?: string[]
+  timeout_secs?: number
   test_id?: string
 }
 
@@ -119,6 +120,9 @@ function bridge(): WindowBridge {
 
 const DEFAULT_PROMPT = '你好'
 const MAX_PROMPT_CHARS = 4000
+const DEFAULT_TIMEOUT_SECS = 180
+const MIN_TIMEOUT_SECS = 10
+const MAX_TIMEOUT_SECS = 600
 const REF_UNSET = '__unset__'
 
 const FALLBACK_PROTOCOLS: Array<{ value: string; label: string }> = [
@@ -326,6 +330,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const [poolError, setPoolError] = React.useState('')
   const [reasoning, setReasoning] = React.useState('')
   const [stream, setStream] = React.useState(true)
+  const [timeoutInput, setTimeoutInput] = React.useState(String(DEFAULT_TIMEOUT_SECS))
   const keyState = useModelApiKeys(async () => {
     const load = bridge().workbuddyDesktop?.getModelApiKeys
     if (!load) throw new Error(t('当前环境不支持读取 API Key'))
@@ -453,8 +458,18 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
 
   React.useEffect(() => () => { abort(true) }, [abort])
 
+  function parseTimeoutSecs(): number | null {
+    const trimmed = timeoutInput.trim()
+    if (!trimmed) return DEFAULT_TIMEOUT_SECS
+    const value = Number(trimmed)
+    if (!Number.isInteger(value) || value < MIN_TIMEOUT_SECS || value > MAX_TIMEOUT_SECS) {
+      return null
+    }
+    return value
+  }
+
   /** 连通性测试：单账号发送 */
-  async function sendConnectivity(slot: Slot, runId: number): Promise<void> {
+  async function sendConnectivity(slot: Slot, timeoutSecs: number, runId: number): Promise<void> {
     const effectiveProtocol = isImage
       ? (protocol === 'images_edits' && imageCaps.supportsEdit ? 'images_edits' : (imageCaps.supportsGen ? 'images_generations' : 'images_edits'))
       : isEmbedding
@@ -476,6 +491,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       ...(isImage && imageSize ? { size: imageSize } : {}),
       ...(effectiveProtocol === 'images_edits' ? { images: refImages } : {}),
       ...(proxy ? { proxy } : {}),
+      timeout_secs: timeoutSecs,
       test_id: slot.testId,
     }
     const settle = (patch: Partial<Slot>): void => {
@@ -503,6 +519,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     challenge: FingerprintChallenge,
     testId: string,
     apiKey: string,
+    timeoutSecs: number,
   ): Promise<{ ok: boolean; record: FingerprintRoundRecord; status?: number; error?: string }> {
     const started = Date.now()
     const body: TestModelRequest = {
@@ -515,6 +532,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       stream,
       protocol,
       ...(proxy ? { proxy } : {}),
+      timeout_secs: timeoutSecs,
       test_id: testId,
     }
     try {
@@ -574,6 +592,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     slot: ModelFingerprintSlot,
     totalRounds: number,
     referenceModel: string | null,
+    timeoutSecs: number,
     runId: number,
   ): Promise<void> {
     const api = bridge().workbuddyDesktop
@@ -611,7 +630,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             n: challenge.expected_count,
           }),
         })
-        const res = await runSingleProbe(slot.accountId, i + 1, challenge, testId, key.key)
+        const res = await runSingleProbe(slot.accountId, i + 1, challenge, testId, key.key, timeoutSecs)
         if (seq.current !== runId) return
         records.push(res.record)
         if (!res.ok && !firstErr) {
@@ -659,6 +678,15 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       if (analyzed?.status) setBankStatus(analyzed.status)
       if (!analyzed?.analysis) throw new Error(t('指纹评分返回为空'))
 
+      if (analyzed.analysis.used_outputs < analyzed.analysis.total_outputs) {
+        setFolds(previous => {
+          const foldKey = `fp-${slot.accountId}`
+          if (previous.has(foldKey)) return previous
+          const next = new Set(previous)
+          next.add(foldKey)
+          return next
+        })
+      }
       setFpSlots(prev => {
         const next = prev.map(item =>
           item.accountId === slot.accountId
@@ -685,16 +713,23 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }
   }
 
-  /** 单账号原地补测 1 轮（补齐至 3 轮后解锁闭集校准置信度） */
+  /** 单账号原地补测 1 轮（补齐至 3 轮有效样本后解锁闭集校准置信度，含失效轮次上限保护） */
   async function supplementAccount(accountId: string): Promise<void> {
+    const MAX_FINGERPRINT_ATTEMPTS = 6
     const targetSlot = fpSlotsRef.current.find(s => s.accountId === accountId)
-    if (!targetSlot || targetSlot.rounds.length >= 3 || targetSlot.supplementing) return
+    if (
+      !targetSlot
+      || !targetSlot.analysis?.can_supplement
+      || targetSlot.rounds.length >= MAX_FINGERPRINT_ATTEMPTS
+      || targetSlot.supplementing
+    ) return
     const key = selectedKeyRef.current
     const api = bridge().workbuddyDesktop
     if (!key || !api?.generateFingerprintChallenges || !api?.analyzeFingerprint) {
       toast(t('请先选择一把有效的 API Key'), 'err')
       return
     }
+    const timeoutSecs = parseTimeoutSecs() ?? DEFAULT_TIMEOUT_SECS
     const runId = seq.current
     const testId = newTestId()
     setFpSlots(prev =>
@@ -711,7 +746,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       if (!challenge) throw new Error(t('未能生成补充探针'))
 
       const nextRoundNo = targetSlot.rounds.length + 1
-      const probeRes = await runSingleProbe(accountId, nextRoundNo, challenge, testId, key.key)
+      const probeRes = await runSingleProbe(accountId, nextRoundNo, challenge, testId, key.key, timeoutSecs)
       if (seq.current !== runId) return
 
       const mergedRounds = [...targetSlot.rounds, probeRes.record]
@@ -724,6 +759,17 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       if (analyzed?.status) setBankStatus(analyzed.status)
       if (!analyzed?.analysis) throw new Error(t('补测评分返回为空'))
 
+      const newDiag = analyzed.analysis.diagnostics[mergedRounds.length - 1]
+      const newRoundAccepted = !probeRes.record.error && Boolean(newDiag?.accepted)
+      if (!newRoundAccepted) {
+        setFolds(previous => {
+          const foldKey = `fp-${accountId}`
+          if (previous.has(foldKey)) return previous
+          const next = new Set(previous)
+          next.add(foldKey)
+          return next
+        })
+      }
       setFpSlots(prev => {
         const next = prev.map(item =>
           item.accountId === accountId
@@ -749,7 +795,22 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
         }
         return next
       })
-      toast(t('已完成第 {n} 轮补测，指纹结论已更新', { n: nextRoundNo }))
+      if (probeRes.record.error) {
+        toast(
+          t('第 {n} 轮补测失败：{error}', { n: nextRoundNo, error: probeRes.record.error }),
+          'err',
+        )
+      } else if (!newDiag?.accepted) {
+        toast(
+          t('第 {n} 轮补测有效数字不足，未计入（当前有效 {used}/3 轮）', {
+            n: nextRoundNo,
+            used: analyzed.analysis.used_outputs,
+          }),
+          'err',
+        )
+      } else {
+        toast(t('已完成第 {n} 轮补测，指纹结论已更新', { n: nextRoundNo }))
+      }
     } catch (error) {
       if (seq.current !== runId) return
       setFpSlots(prev =>
@@ -780,6 +841,11 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       toast(t('至少选一个测试账号'), 'err')
       return
     }
+    const timeoutSecs = parseTimeoutSecs()
+    if (timeoutSecs === null) {
+      toast(t('超时时间需填写 {min}～{max} 之间的整数（秒）', { min: MIN_TIMEOUT_SECS, max: MAX_TIMEOUT_SECS }), 'err')
+      return
+    }
     const runId = seq.current + 1
     seq.current = runId
     const startedAt = Date.now()
@@ -797,7 +863,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
         state: 'running',
       }))
       setSlots(next)
-      for (const slot of next) void sendConnectivity(slot, runId)
+      for (const slot of next) void sendConnectivity(slot, timeoutSecs, runId)
       return
     }
 
@@ -819,7 +885,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }))
     setFpSlots(nextFp)
     for (const slot of nextFp) {
-      void sendFingerprintAccount(slot, totalRounds, referenceModel, runId)
+      void sendFingerprintAccount(slot, totalRounds, referenceModel, timeoutSecs, runId)
     }
   }
 
@@ -1291,7 +1357,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
           </div>
 
           {!isNonChat ? (
-            <div className='grid grid-cols-2 gap-4'>
+            <div className='grid grid-cols-1 gap-4 sm:grid-cols-3'>
               <div className='flex flex-col gap-1.5'>
                 <Label htmlFor='model-test-reasoning'>{t('思考等级')}</Label>
                 <Select value={reasoning} onValueChange={next => setReasoning(String(next))}>
@@ -1310,17 +1376,64 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
               </div>
               <div className='flex flex-col gap-1.5'>
                 <div className='flex items-center gap-1.5'>
+                  <Label htmlFor='model-test-timeout'>{t('超时时间（秒）')}</Label>
+                  <Tooltip>
+                    <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('超时时间的说明')} />}>?</TooltipTrigger>
+                    <TooltipContent>
+                      {mode === 'fingerprint'
+                        ? t('单轮探针的超时上限（默认 180 秒，可设 10～600 秒），多轮检测按每轮单独计时。')
+                        : t('单次测试的超时上限（默认 180 秒，可设 10～600 秒）。')}
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
+                <Input
+                  id='model-test-timeout'
+                  type='number'
+                  min={MIN_TIMEOUT_SECS}
+                  max={MAX_TIMEOUT_SECS}
+                  step={1}
+                  placeholder={String(DEFAULT_TIMEOUT_SECS)}
+                  value={timeoutInput}
+                  onChange={event => setTimeoutInput(event.currentTarget.value)}
+                />
+              </div>
+              <div className='flex flex-col gap-1.5'>
+                <div className='flex items-center gap-1.5'>
                   <Label htmlFor='model-test-stream'>{t('流式请求')}</Label>
                   <Tooltip>
                     <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('流式请求的说明')} />}>?</TooltipTrigger>
                     <TooltipContent>{t('默认开，与真实请求一致：可同时验证 SSE 链路与首字延迟。')}</TooltipContent>
                   </Tooltip>
                 </div>
-                <Switch id='model-test-stream' checked={stream}
-                  onCheckedChange={value => setStream(Boolean(value))} />
+                <div className='flex h-9 items-center'>
+                  <Switch id='model-test-stream' checked={stream}
+                    onCheckedChange={value => setStream(Boolean(value))} />
+                </div>
               </div>
             </div>
-          ) : null}
+          ) : (
+            <div className='grid grid-cols-2 gap-4'>
+              <div className='flex flex-col gap-1.5'>
+                <div className='flex items-center gap-1.5'>
+                  <Label htmlFor='model-test-timeout'>{t('超时时间（秒）')}</Label>
+                  <Tooltip>
+                    <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('超时时间的说明')} />}>?</TooltipTrigger>
+                    <TooltipContent>{t('单次测试的超时上限（默认 180 秒，可设 10～600 秒）。')}</TooltipContent>
+                  </Tooltip>
+                </div>
+                <Input
+                  id='model-test-timeout'
+                  type='number'
+                  min={MIN_TIMEOUT_SECS}
+                  max={MAX_TIMEOUT_SECS}
+                  step={1}
+                  placeholder={String(DEFAULT_TIMEOUT_SECS)}
+                  value={timeoutInput}
+                  onChange={event => setTimeoutInput(event.currentTarget.value)}
+                />
+              </div>
+            </div>
+          )}
 
           <div className='flex flex-col gap-1.5'>
             <div className='flex items-center gap-2'>

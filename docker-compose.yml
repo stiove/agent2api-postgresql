@@ -38,6 +38,9 @@ services:
     ports:
       - "3065:3065"
     environment:
+      # 报表 / 请求日志按天切分用的时区（chrono::Local 读 TZ）。默认北京时间，
+      # 海外部署可用 TZ=UTC 等覆盖。
+      TZ: ${TZ:-Asia/Shanghai}
       # 面板管理员：可选。不设时走登录页注册（首次打开面板即提示）；
       # 无人值守 / IaC 部署才需要在这里预置（密码明文填，启动时自动
       # 转 bcrypt 哈希，库里只存哈希）。
@@ -45,9 +48,14 @@ services:
       AGENT2API_ADMIN_PASSWORD: ${AGENT2API_ADMIN_PASSWORD:-}
       # 可选：面板分端口（见文件头说明）。不设则面板与网关同在 3065。
       AGENT2API_PANEL_PORT: ${AGENT2API_PANEL_PORT:-}
+      # 可选：在 .env 中配置证书和私钥路径，并取消下方证书目录挂载的注释。
+      AGENT2API_TLS_CERT: "${AGENT2API_TLS_CERT:-}"
+      AGENT2API_TLS_KEY: "${AGENT2API_TLS_KEY:-}"
       # 登录页人机验证组件环境变量，默认为1开启，0为关闭
       AGENT2API_CAPTCHA_ENABLED: ${AGENT2API_CAPTCHA_ENABLED:-1}
-      # 可选：AGENT2API_VERBOSE / AGENT2API_ALLOW_NO_KEY / AGENT2API_PROXY_PORT
+      # 可选：AGENT2API_VERBOSE / AGENT2API_ALLOW_NO_KEY / AGENT2API_PROXY_PORT / AGENT2API_TRUSTED_PROXIES
+      # 可信反代白名单（逗号分隔 CIDR，如 "127.0.0.1/32,172.16.0.0/12"）；默认不启用，不信任转发头
+      # AGENT2API_TRUSTED_PROXIES: "127.0.0.1/32,172.16.0.0/12"
       # 容器内更新入口（面板「设置 → 软件更新」一键下载并替换）：镜像里默认 1 开启，
       # 置 0 关闭。注意它替换的是容器里的文件，compose 里的镜像标签不变 —— 见 README「升级」。
       AGENT2API_SELF_UPDATE: ${AGENT2API_SELF_UPDATE:-1}
@@ -58,3 +66,4 @@ services:
     volumes:
       # 全部状态（SQLite 库、配置、日志）都在这一个卷里
       - ./data:/data
+      # - ./certs:/tls:ro

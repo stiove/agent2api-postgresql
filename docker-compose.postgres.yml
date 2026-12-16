@@ -31,6 +31,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      TZ: ${TZ:-Asia/Shanghai}
       AGENT2API_DB_BACKEND: postgresql
       AGENT2API_DATABASE_URL: postgresql://agent2api:${AGENT2API_PG_PASSWORD:?Set the application role password}@postgres:5432/agent2api
       AGENT2API_ADMIN_USER: ${AGENT2API_ADMIN_USER:-}
@@ -38,9 +39,14 @@ services:
       AGENT2API_ADMIN_PASSWORD_HASH: ${AGENT2API_ADMIN_PASSWORD_HASH:-}
       AGENT2API_ACCOUNT_KEY: ${AGENT2API_ACCOUNT_KEY:-}
       AGENT2API_CAPTCHA_ENABLED: ${AGENT2API_CAPTCHA_ENABLED:-1}
+      AGENT2API_TRUSTED_PROXIES:
+      AGENT2API_TLS_CERT:
+      AGENT2API_TLS_KEY:
     ports:
       - "${AGENT2API_BIND_IP:-127.0.0.1}:${AGENT2API_PORT:-3065}:3065"
     volumes:
+      # For HTTPS, set certificate and key paths under /tls and enable this mount.
+      # - ./certs:/tls:ro
       - type: bind
         source: ${AGENT2API_PG_DATA_DIR:?Set the separate PostgreSQL gateway asset directory}
         target: /data

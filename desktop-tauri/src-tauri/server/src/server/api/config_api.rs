@@ -52,6 +52,8 @@ pub async fn get_config(State(_state): State<ServerState>) -> Response {
         "defaultModel": snapshot.default_model(),
         // 指纹脱敏开关（与 GET /api/sanitize 同一个键、同一个值）
         config::KEY_SANITIZE_FINGERPRINTS: snapshot.sanitize_fingerprints(),
+        config::KEY_NEW_ACCOUNTS_DISABLED_BY_DEFAULT: config::new_accounts_disabled_by_default(),
+        config::KEY_CODEX_DEFAULT_SERVICE_TIER: config::codex_default_service_tier(),
     }))
 }
 
@@ -108,11 +110,52 @@ pub async fn post_config(State(_state): State<ServerState>, body: Bytes) -> Resp
         }
     }
 
+    // ── newAccountsDisabledByDefault ────────────────────────
+    if let Some(value) = object.get(config::KEY_NEW_ACCOUNTS_DISABLED_BY_DEFAULT) {
+        let Some(enabled) = value.as_bool() else {
+            return errors::management_error(400, "newAccountsDisabledByDefault 必须是 true 或 false");
+        };
+        config::set_new_accounts_disabled_by_default(enabled);
+        logging::log(
+            "[Config]",
+            if enabled {
+                "新导入/添加的账号默认设为禁用：已开启"
+            } else {
+                "新导入/添加的账号默认设为禁用：已关闭"
+            },
+        );
+    }
+
+    // ── codexDefaultServiceTier ──────────────────────────────
+    if let Some(value) = object.get(config::KEY_CODEX_DEFAULT_SERVICE_TIER) {
+        let Some(raw_tier) = value.as_str() else {
+            return errors::management_error(400, "codexDefaultServiceTier 必须是字符串（default / priority / ultrafast）");
+        };
+        let trimmed = raw_tier.trim();
+        let normalized = if trimmed.is_empty() {
+            "default"
+        } else {
+            match crate::server::core::service_tier::normalize(trimmed) {
+                Some(t @ ("default" | "priority" | "ultrafast")) => t,
+                _ => {
+                    return errors::management_error(
+                        400,
+                        "codexDefaultServiceTier 仅支持 default（标准）、priority（快速）或 ultrafast（超高速）",
+                    );
+                }
+            }
+        };
+        config::set_codex_default_service_tier(normalized);
+        logging::log("[Config]", &format!("Codex 网关默认速度档位已更新为 {normalized}"));
+    }
+
     let snapshot = config::current();
     ok_json(json!({
         "apiKeySet": snapshot.api_key_set(),
         "locale": snapshot.locale(),
         "defaultModel": snapshot.default_model(),
+        config::KEY_NEW_ACCOUNTS_DISABLED_BY_DEFAULT: config::new_accounts_disabled_by_default(),
+        config::KEY_CODEX_DEFAULT_SERVICE_TIER: config::codex_default_service_tier(),
     }))
 }
 

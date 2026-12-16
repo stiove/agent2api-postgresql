@@ -17,7 +17,7 @@ use crate::server::db::postgres::{initialize_restore, run_blocking, SCHEMA_VERSI
 
 const INDEX_ERROR: &str = "PostgreSQL 备份索引损坏或与当前版本不兼容";
 const RESTORE_ERROR: &str = "恢复 PostgreSQL 备份失败，本次恢复未完成";
-const RESTORED_SCHEMA: i64 = 18;
+const RESTORED_SCHEMA: i64 = 19;
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Restore into a newly created database. The application schema, imported
@@ -34,7 +34,7 @@ pub fn restore_postgres_cold(
         &crate::server::config::config_dir(),
         archive::POSTGRES_FORMAT,
     )?;
-    if !matches!(backup.schema_version, Some(17 | RESTORED_SCHEMA)) || SCHEMA_VERSION != RESTORED_SCHEMA {
+    if !matches!(backup.schema_version, Some(17..=RESTORED_SCHEMA)) || SCHEMA_VERSION != RESTORED_SCHEMA {
         return Err("PostgreSQL 备份 schema 版本不受当前恢复程序支持".to_owned());
     }
     let archive_keys = backup.keys.ok_or(INDEX_ERROR)?;
@@ -76,7 +76,7 @@ fn validate_index(index: &Index, data_end: u64, include_logs: bool) -> Result<()
         .iter()
         .copied()
         .filter(|table| include_logs || !LOG_TABLES.contains(table));
-    if !matches!(index.schema_version, 17 | RESTORED_SCHEMA)
+    if !(17..=RESTORED_SCHEMA).contains(&index.schema_version)
         || !index
             .tables
             .iter()
@@ -189,6 +189,9 @@ async fn restore_table(
     if source_schema == 17 && table.name == "task_plugins" {
         // Restore older binary COPY streams with the migration's defaults for new columns.
         expected.retain(|(name, _)| !matches!(name.as_str(), "declares_captcha" | "captcha_allowed"));
+    }
+    if source_schema < 19 && table.name == "requests" {
+        expected.retain(|(name, _)| !matches!(name.as_str(), "log_cleared" | "stats_cleared" | "client_ip"));
     }
     if table.columns != expected {
         return Err(INDEX_ERROR.to_owned());

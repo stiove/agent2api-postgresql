@@ -152,7 +152,7 @@ impl<'a> TrafficRepository<'a> {
         let inserted = sqlx::query(
             "INSERT INTO agent2api.request_raw (id, ts, request_body, response_body, size, truncated)
              SELECT $1, $2, $3, $4, $5, false
-             WHERE EXISTS (SELECT 1 FROM agent2api.requests WHERE id = $1)
+             WHERE EXISTS (SELECT 1 FROM agent2api.requests WHERE id = $1 AND NOT log_cleared)
              ON CONFLICT (id) DO UPDATE SET ts = EXCLUDED.ts,
                  request_body = EXCLUDED.request_body, response_body = EXCLUDED.response_body,
                  size = EXCLUDED.size, truncated = false",

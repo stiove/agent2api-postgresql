@@ -102,9 +102,9 @@ pub(crate) fn visit(
         .map_err(|_| "Cannot read the SQLite snapshot version.")?;
     let requests_source = match version {
         45 => {
-            "(SELECT *, '' AS downstream_request_id, '' AS upstream_request_id FROM main.requests)"
+            "(SELECT *, '' AS downstream_request_id, '' AS upstream_request_id, '' AS client_ip FROM main.requests)"
         }
-        46 => "main.requests",
+        46 => "(SELECT *, '' AS client_ip FROM main.requests)",
         _ => return Err("Request statistics require a v45 or v46 SQLite snapshot."),
     };
 
@@ -171,7 +171,9 @@ fn visit_days(
     conn: &Connection,
     stage: &mut impl FnMut(SnapshotRow<'_>) -> SnapshotResult<()>,
 ) -> SnapshotResult<u64> {
-    let sql = format!("SELECT {DAILY_COLUMNS} FROM main.request_daily ORDER BY date");
+    let sql = format!(
+        "SELECT {DAILY_COLUMNS} FROM (SELECT *, '[]' AS client_ip_stats FROM main.request_daily) ORDER BY date"
+    );
     let decode_error = "Cannot decode a SQLite daily statistics row.";
     let mut stmt = conn.prepare(&sql).map_err(|_| decode_error)?;
     let mut rows = stmt.query([]).map_err(|_| decode_error)?;

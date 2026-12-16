@@ -39,6 +39,14 @@ impl<'a> AccountRepository<'a> {
         Self { pool }
     }
 
+    pub(crate) async fn account_ids(&self) -> Result<std::collections::HashSet<String>, String> {
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM agent2api.accounts")
+            .fetch_all(self.pool)
+            .await
+            .map_err(storage_error)?;
+        Ok(ids.into_iter().collect())
+    }
+
     pub(crate) async fn raw_by_id(&self, id: &str) -> Result<Option<(i64, String)>, String> {
         sqlx::query_as("SELECT storage_order, data FROM agent2api.accounts WHERE id = $1")
             .bind(id)

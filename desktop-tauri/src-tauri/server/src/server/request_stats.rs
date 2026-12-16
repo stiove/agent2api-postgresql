@@ -75,6 +75,7 @@ mod maintenance;
 mod offline_snapshot;
 #[cfg(feature = "postgres-backend")]
 pub use offline_snapshot::write_offline_stats;
+pub use maintenance::ClearOptions;
 mod record;
 // 报表计算层（纯函数）与「模型请求日志」的查询实现。
 //
@@ -103,7 +104,8 @@ mod sql;
 mod local_direct;
 #[cfg(feature = "postgres-backend")]
 pub(crate) use local_direct::{
-    gateway_candidate_matches, gateway_dedup_bounds, normalize_file_state_path, GatewayCandidate,
+    gateway_candidate_matches, gateway_dedup_bounds, is_placeholder_local_direct_model,
+    normalize_file_state_path, GatewayCandidate,
 };
 pub use local_direct::{
     LocalDirectAgentStats, LocalDirectFileState, LocalDirectIngestItem, LocalDirectIngestReport,
@@ -112,11 +114,11 @@ pub use local_direct::{
 #[cfg(test)]
 mod tests;
 
-pub use source::{ApiKeyIdentity, RequestSource};
+pub use source::{normalize_client_ip, ApiKeyIdentity, RequestClientIp, RequestSource};
 #[cfg(feature = "postgres-backend")]
 pub(crate) use {
     cache_report::SummaryRow,
-    record::{bound_model_accum, ModelAccum},
+    source_backfill::{merge_recovered_sources, RecoveredDay},
     source_report::{client_label, key_label},
 };
 pub fn request_date_bounds(start: NaiveDate, end: NaiveDate) -> Option<(i64, i64)> {
@@ -213,6 +215,36 @@ fn account_names(
         }
     }
     Ok(names)
+}
+
+fn enrich_source_api_keys(sources: &mut Value) {
+    let keys = crate::server::core::api_keys::list();
+    let enrich = |rows: &mut Vec<Value>| {
+        for row in rows {
+            if row["source"] != "key" {
+                continue;
+            }
+            let entry = keys.iter().find(|key| Some(key.id.as_str()) == row["id"].as_str());
+            row["state"] = json!(match entry {
+                Some(key) if key.enabled => "enabled",
+                Some(_) => "disabled",
+                None => "deleted",
+            });
+            if let Some(key) = entry {
+                row["label"] = json!(key.name);
+            }
+        }
+    };
+    if let Some(rows) = sources.get_mut("apiKeys").and_then(Value::as_array_mut) {
+        enrich(rows);
+    }
+    if let Some(rows) = sources
+        .get_mut("clientDetail")
+        .and_then(|detail| detail.get_mut("apiKeys"))
+        .and_then(Value::as_array_mut)
+    {
+        enrich(rows);
+    }
 }
 
 use std::path::PathBuf;
@@ -849,46 +881,14 @@ impl RequestStats {
                     "buckets": buckets,
                 }))
             });
-        let client_models = client.and_then(|client_id| {
-            let start_day = NaiveDate::parse_from_str(start, "%Y-%m-%d").ok()?;
-            let end_day = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
-            let (from_ms, to_ms) = request_date_bounds(start_day, end_day)?;
-            #[cfg(feature = "postgres-backend")]
-            if let Some(db) = &self.postgres {
-                return crate::server::db::postgres::run_blocking(|| async {
-                    db.request_stats().client_models(from_ms, to_ms, client_id, origin_filter).await
-                })
-                .inspect_err(|error| eprintln!("[Stats] 读取客户端模型统计失败: {error}"))
-                .ok();
-            }
-            let guard = self.guard();
-            self.with_conn(&guard, |conn| {
-                source_report::select_client_models(conn, from_ms, to_ms, client_id, origin_filter)
-            })
-        });
         let mut sources = source_report::source_summary(
             daily.as_ref(),
             start,
             end,
             api_key,
             client,
-            client_models.as_deref(),
         );
-        let keys = crate::server::core::api_keys::list();
-        let enrich_keys = |rows: &mut Vec<Value>| {
-            for row in rows {
-                if row["source"] != "key" { continue; }
-                let entry = keys.iter().find(|key| Some(key.id.as_str()) == row["id"].as_str());
-                row["state"] = json!(match entry { Some(key) if key.enabled => "enabled", Some(_) => "disabled", None => "deleted" });
-                if let Some(key) = entry { row["label"] = json!(key.name); }
-            }
-        };
-        if let Some(rows) = sources["apiKeys"].as_array_mut() {
-            enrich_keys(rows);
-        }
-        if let Some(rows) = sources["clientDetail"].get_mut("apiKeys").and_then(Value::as_array_mut) {
-            enrich_keys(rows);
-        }
+        enrich_source_api_keys(&mut sources);
         let pricing = crate::server::core::model_pricing::settings();
         let fx_snap = crate::server::core::model_pricing::fx::current_rate_soon();
         if let Some(target) = summary.as_object_mut() {
@@ -905,6 +905,75 @@ impl RequestStats {
             target.extend(sources.clone());
         }
         summary
+    }
+
+    /// 来源明细轻量视图（`GET /api/stats/summary?view=sourceDetail`）：
+    /// 仅读取按天聚合表并计算当前选中的 `clientDetail` / `apiKeyDetail`，
+    /// 跳过热力图、缓存窗口、24 小时明细与全量按日趋势，响应体约 1 KB。
+    pub fn usage_source_detail(
+        &self,
+        range: &str,
+        custom: Option<(NaiveDate, NaiveDate)>,
+        api_key: Option<&str>,
+        client: Option<&str>,
+        origin: Option<&str>,
+    ) -> Value {
+        let origin_filter = aggregate::normalize_origin_filter(origin);
+        let sqlite_daily = || {
+            let guard = self.guard();
+            self.with_conn(&guard, |conn| {
+                let has_local_direct = local_direct::has_local_direct_requests(conn);
+                match origin_filter {
+                    None => Ok(Arc::new(daily::select_daily_map(conn)?)),
+                    Some(origin_val) if !has_local_direct => {
+                        if origin_val == record::ORIGIN_GATEWAY {
+                            Ok(Arc::new(daily::select_daily_map(conn)?))
+                        } else {
+                            Ok(Arc::new(std::collections::BTreeMap::new()))
+                        }
+                    }
+                    Some(origin_val) => {
+                        let database = crate::server::db::query_cache_generation();
+                        self.origin_daily_cache.get_or_load(conn, database, origin_val)
+                    }
+                }
+            })
+        };
+        #[cfg(feature = "postgres-backend")]
+        let daily = if let Some(db) = &self.postgres {
+            crate::server::db::postgres::run_blocking(|| async {
+                db.request_stats().daily_for_source(origin_filter).await
+            })
+            .inspect_err(|error| eprintln!("[Stats] 读取来源报表失败: {error}"))
+            .ok()
+            .map(Arc::new)
+        } else {
+            sqlite_daily()
+        };
+        #[cfg(not(feature = "postgres-backend"))]
+        let daily = sqlite_daily();
+        let daily = daily.unwrap_or_default();
+
+        let range_norm = report::normalize_range(range);
+        let (start_date, end_date) = report::range_bounds(range_norm, daily.as_ref(), today(), custom);
+        let mut sources = source_report::source_detail_only(
+            daily.as_ref(),
+            &start_date,
+            &end_date,
+            api_key,
+            client,
+        );
+        enrich_source_api_keys(&mut sources);
+        let mut out = json!({
+            "range": range_norm,
+            "startDate": start_date,
+            "endDate": end_date,
+            "origin": origin_filter.unwrap_or("all"),
+        });
+        if let (Some(target), Some(sources)) = (out.as_object_mut(), sources.as_object()) {
+            target.extend(sources.clone());
+        }
+        out
     }
 
     /// 积分报表（`GET /api/stats/credits`）：按账号、按本地自然日给出**实测**的积分

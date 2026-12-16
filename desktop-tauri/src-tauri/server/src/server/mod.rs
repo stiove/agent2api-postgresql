@@ -142,18 +142,21 @@ pub mod config;
 pub mod config_migration;
 mod compression;
 pub mod core;
+pub mod crash_report;
 pub mod db;
 pub mod errors;
 pub mod http;
 pub mod logging;
 pub mod logs_store;
 mod listener;
+mod tls;
 mod shutdown;
 pub use core::runtime_capacity::{active_work_counts, ActiveWorkCounts};
 pub use shutdown::ServerHandle;
 mod panel_captcha;
 pub mod request_stats;
 mod static_files;
+pub mod trusted_proxies;
 pub use static_files::EmbeddedUiAssets;
 
 #[cfg(test)]
@@ -403,6 +406,15 @@ impl ServerState {
         Ok(())
     }
 
+    /// 当前进程直接提供的协议。桌面壳始终使用 HTTP，外部反代不影响本机配置。
+    pub fn local_scheme(&self) -> &'static str {
+        if !self.local_panel && std::env::var_os("AGENT2API_TLS_CERT").is_some_and(|path| !path.is_empty()) {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     /// 构造服务状态，并完成启动期的准备工作。
     ///
     /// 顺序很重要（对照 server.mjs 336-353 行）：
@@ -570,6 +582,7 @@ impl ServerState {
             logging::init_store(db.clone(), verbose);
             core::debug_traffic::init(db.clone());
         }
+        let _ = trusted_proxies::current();
         // 注意这里**不再有 `config::storage_dirs()`**：三类数据的保存目录
         // （`logDir` / `requestStatsDir` / `debugDir`）已经全部失去消费方 ——
         // 数据都在统一库的配置目录里，各 store 的构造只接 `Db`。

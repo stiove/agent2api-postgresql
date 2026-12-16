@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/016_coding.sql"),
     include_str!("migrations/017_tool_images.sql"),
     include_str!("migrations/018_task_plugin_captcha.sql"),
+    include_str!("migrations/019_request_visibility.sql"),
 ];
 
 pub(super) const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

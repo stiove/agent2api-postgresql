@@ -106,6 +106,26 @@ pub(crate) fn normalize_rpm_wait_seconds(value: &Value) -> Result<u64, AccountSt
     }
 }
 
+/// 归一 `codexServiceTier` 补丁值：空串/null = 跟随默认，其余支持 default / priority / ultrafast。
+pub(crate) fn normalize_codex_service_tier(value: &Value) -> Result<&'static str, AccountStoreError> {
+    if value.is_null() {
+        return Ok("");
+    }
+    let Some(raw) = value.as_str() else {
+        return Err(AccountStoreError::bad_request("Codex 推理速度档位必须是字符串或 null"));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("follow") || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok("");
+    }
+    match crate::server::core::service_tier::normalize(trimmed) {
+        Some(tier @ ("default" | "priority" | "ultrafast")) => Ok(tier),
+        _ => Err(AccountStoreError::bad_request(
+            "Codex 推理速度档位仅支持跟随默认、标准（default）、快速（priority）或超高速（ultrafast）",
+        )),
+    }
+}
+
 impl AccountStore {
     // ─── CRUD ────────────────────────────────────────────────
 
@@ -418,7 +438,10 @@ impl AccountStore {
         record.insert("priority".to_string(), Value::from(priority));
         let enabled = match payload_object.get("enabled") {
             Some(value) => !matches!(value, Value::Bool(false)),
-            None => existing.as_ref().map(StoredAccount::enabled).unwrap_or(true),
+            None => existing
+                .as_ref()
+                .map(StoredAccount::enabled)
+                .unwrap_or_else(|| !crate::server::config::new_accounts_disabled_by_default()),
         };
         record.insert("enabled".to_string(), Value::Bool(enabled));
         record.insert("proxy".to_string(), resolved_proxy);
@@ -530,6 +553,7 @@ impl AccountStore {
         // 两者不必（也不该）嵌套（见 `invalidate_catpaw_sessions` 的说明）
         drop(_guard);
         self.invalidate_catpaw_sessions(id, &provider);
+        self.cleanup_deleted_accounts(&[id.to_string()]);
         Ok(())
     }
 
@@ -768,12 +792,14 @@ impl AccountStore {
     }
 
     /// 新建账号表单可能附带的账号级设置字段（不参与提供商凭证归一化）。
-    pub(crate) const INITIAL_SETTING_KEYS: [&'static str; 8] = [
+    pub(crate) const INITIAL_SETTING_KEYS: [&'static str; 10] = [
         "enabled",
+        "checkinEnabled",
         "allowRouteSkip",
         "maxConcurrent",
         "maxRpm",
         "rpmWaitSeconds",
+        "codexServiceTier",
         "userAgent",
         "usageQuery",
         "limiterGroups",
@@ -799,6 +825,11 @@ impl AccountStore {
                 return Err(AccountStoreError::bad_request("enabled 必须是布尔值"));
             }
         }
+        if let Some(value) = object.get("checkinEnabled") {
+            if !value.is_boolean() {
+                return Err(AccountStoreError::bad_request("checkinEnabled 必须是布尔值"));
+            }
+        }
         if let Some(value) = object.get("allowRouteSkip") {
             if !value.is_boolean() {
                 return Err(AccountStoreError::bad_request("allowRouteSkip 必须是布尔值"));
@@ -812,6 +843,9 @@ impl AccountStore {
         }
         if let Some(value) = object.get("rpmWaitSeconds") {
             normalize_rpm_wait_seconds(value)?;
+        }
+        if let Some(value) = object.get("codexServiceTier") {
+            normalize_codex_service_tier(value)?;
         }
         if let Some(value) = object.get("userAgent") {
             crate::server::core::user_agent::normalize_override(provider, value)?;
@@ -951,6 +985,17 @@ impl AccountStore {
             }
         }
 
+        if let Some(value) = patch.get("checkinEnabled") {
+            let Some(next) = value.as_bool() else {
+                return Err(AccountStoreError::bad_request("checkinEnabled 必须是布尔值"));
+            };
+            let current = record.checkin_enabled();
+            if next != current {
+                record.set_checkin_enabled(next);
+                changes.push(if next { "已开启签到".to_string() } else { "已关闭签到".to_string() });
+            }
+        }
+
         if let Some(value) = patch.get("proxy") {
             let next = crate::server::core::proxies::normalize_account_proxy(value)
                 .map_err(|error| AccountStoreError::new(error.message, error.status_code))?
@@ -1049,6 +1094,28 @@ impl AccountStore {
                 } else {
                     format!("超速最长等待 → {next} 秒")
                 });
+            }
+        }
+
+        if let Some(value) = patch.get("codexServiceTier") {
+            let next = normalize_codex_service_tier(value)?;
+            let current = record
+                .get("codexServiceTier")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if next != current {
+                if next.is_empty() {
+                    record.remove("codexServiceTier");
+                    changes.push("Codex 推理速度 → 跟随默认".to_string());
+                } else {
+                    record.set("codexServiceTier", Value::String(next.to_string()));
+                    let label = match next {
+                        "priority" => "快速 (Fast)",
+                        "ultrafast" => "超高速 (Ultrafast)",
+                        _ => "标准 (Standard)",
+                    };
+                    changes.push(format!("Codex 推理速度 → {label}"));
+                }
             }
         }
 

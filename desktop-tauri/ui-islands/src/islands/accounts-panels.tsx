@@ -56,6 +56,8 @@ import { CreditDetailButton, creditRowsOf } from './accounts-credit-detail'
 import { creditExpirySummaryOf, creditExpiryText, creditExpiryUnitOf } from '../../../ui-shared/credit-expiry'
 import { useDisplayClock } from '../../../ui-shared/use-display-clock'
 import { UsageWindowsCell, usageWindows } from './accounts-usage-windows'
+import { CodexResetCreditsBadge, openCodexResetCreditsDialog } from './accounts-codex-reset-credits'
+import { CodexSwitchButton, useCodexLocalActive } from './accounts-codex-switch'
 import { GroupBalanceBadge, groupBalanceOf } from './accounts-usage-group'
 import { dailyBurnRevision, groupDailyBurnOf } from './accounts-daily-burn'
 import { GroupDailyBurnBadge } from './accounts-daily-burn-cell'
@@ -69,7 +71,7 @@ import { limiterHit } from './accounts-limiter-model'
 import {
   PROXY_DIRECT_VALUE, PROXY_CUSTOM_CURRENT, PROXY_CUSTOM_EDIT, applyProxyPick,
   connectionsOf, getStore, subscribe, subscribeProxyPool, groupSortRules, maskName, openGroupDialog, openSettingsDialog,
-  poolError, proxyPoolSnapshot, queryGroupUsage, queryUsageOnce, setAccountEnabled, setGroupEnabled,
+  poolError, providerGroupColorHex, providerGroupMeta, proxyPoolSnapshot, queryGroupUsage, queryUsageOnce, setAccountEnabled, setGroupEnabled,
   tokenUsageOf, toggleGroupCollapsed, toggleNamesHidden, usageEntryOf, usageFailureOf, usageFailureStatusOf, usageUpdatedAtOf,
 } from './accounts-data'
 import type { AccountGroup } from './accounts-domain'
@@ -81,9 +83,9 @@ import { usageTaskPending } from '../../../ui-shared/usage-query-task'
 import { cancelUsageQuery } from './accounts-usage-tasks'
 import { usageSettlementOf } from './accounts-usage-cache'
 import {
-  CheckMarkSmallIcon, ClockSmallIcon, USAGE_BUTTON_FLASH_MS, UsageDeltaChip, UsageFailurePopover,
-  UsageInlineRightStatus, UsagePlainInlinePill, useUsageFeedbackState, useUsageLiveClock,
-  type UsageFeedbackState,
+  CheckCircleSmallIcon, CheckMarkSmallIcon, ClockSmallIcon, USAGE_BUTTON_FLASH_MS, UsageDeltaChip,
+  UsageFailurePopover, UsageInlineRightStatus, UsagePlainInlinePill, WarnSmallIcon,
+  useUsageFeedbackState, useUsageLiveClock, type UsageFeedbackState,
 } from './accounts-usage-feedback'
 import { DesktopLaunchButton, useRemoteLocalActiveClients } from './accounts-desktop-launch'
 import { t } from '../i18n'
@@ -197,7 +199,7 @@ function GroupMenu({ group, ids, collapsed }: { group: AccountGroup; ids: string
  * 样式刻意保持中性（surface 底 + 一条 hairline）：一家一色会让整页像调色板，
  * 而「哪一段是哪一家」由家名与图标已经说清楚了。
  */
-export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCount = 0, virtualIndex, measure, stickyTop, groupLocked, groupLockTitle, showDailyBurn }: {
+export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCount = 0, virtualIndex, measure, stickyTop, groupLocked, groupLockTitle, showDailyBurn, onOpenGroupOrder }: {
   group: AccountGroup
   collapsed: boolean
   colSpan: number
@@ -209,6 +211,7 @@ export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCoun
   groupLocked?: boolean
   groupLockTitle?: string
   showDailyBurn?: boolean
+  onOpenGroupOrder?: (provider?: string) => void
 }) {
   const now = useDisplayClock()
   const { src: icon, onError: onIconError } = useProviderIcon(group.provider)
@@ -257,6 +260,38 @@ export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCoun
     return busy
   })
   const groupDone = Math.max(0, groupUsageIds.length - groupBusy)
+  const prevBusyRef = React.useRef(groupBusy)
+  const [groupFlash, setGroupFlash] = React.useState<{ kind: 'ok' | 'warn'; label: string } | null>(null)
+  React.useEffect(() => {
+    const prevBusy = prevBusyRef.current
+    prevBusyRef.current = groupBusy
+    if (groupBusy > 0) {
+      if (groupFlash) setGroupFlash(null)
+      return
+    }
+    if (prevBusy > 0 && groupUsageIds.length > 0) {
+      const tasks = getStore().usageTasks
+      let failedCount = 0
+      let okCount = 0
+      for (const id of groupUsageIds) {
+        const task = tasks.get(id)
+        const member = group.members.find(account => account.id === id)
+        const failureStatus = member ? usageFailureStatusOf(member) : null
+        if (task?.status === 'failed' || task?.status === 'timeout' || failureStatus) failedCount++
+        else if (task?.status === 'success') okCount++
+      }
+      if (failedCount > 0) {
+        setGroupFlash({ kind: 'warn', label: t('失败 {n}', { n: failedCount }) })
+      } else if (okCount > 0) {
+        setGroupFlash({ kind: 'ok', label: t('已更新') })
+      }
+    }
+  }, [groupBusy, groupUsageIds, group.members])
+  React.useEffect(() => {
+    if (!groupFlash) return
+    const timer = window.setTimeout(() => setGroupFlash(null), 2400)
+    return () => window.clearTimeout(timer)
+  }, [groupFlash])
   return (
     <TableRow className='grp-band' data-provider={group.provider} data-index={virtualIndex} ref={measure}>
       <TableCell colSpan={colSpan} onClick={onBandClick}
@@ -276,6 +311,27 @@ export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCoun
               : <span className='grp-logo-txt'>{String(group.label || '?').trim().slice(0, 1).toUpperCase()}</span>}
           </span>
           <span className='grp-name'>{t(group.label)}</span>
+          {(() => {
+            const customGroup = providerGroupMeta(group.provider)
+            if (!customGroup || getStore().filter.group !== 'all') return null
+            return (
+              <button
+                type='button'
+                className='inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:border-border-strong hover:text-foreground transition-colors cursor-pointer'
+                title={t('所属分组：{name}，点击调整分组', { name: customGroup.name })}
+                onClick={event => {
+                  event.stopPropagation()
+                  onOpenGroupOrder?.(group.provider)
+                }}
+              >
+                <span
+                  className='size-1.5 rounded-full flex-none'
+                  style={{ backgroundColor: providerGroupColorHex(customGroup.color) }}
+                />
+                <span>{customGroup.name}</span>
+              </button>
+            )
+          })()}
           <span className='grp-stat'>{t('{total} 个账号 · 启用 {enabled} · 禁用 {disabled}{limited}', {
             total: group.summary?.total ?? group.members.length,
             enabled: group.summary?.enabled ?? group.enabled,
@@ -310,6 +366,17 @@ export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCoun
               <Spinner className='size-2.5' />
               <span>{t('查余额 {done}/{total}', { done: groupDone, total: groupUsageIds.length })}</span>
             </span>
+          ) : groupFlash ? (
+            <span
+              className={cn(
+                'uq-grp-progress',
+                groupFlash.kind === 'ok' ? 'is-done-ok' : 'is-done-warn',
+              )}
+              role='status'
+            >
+              {groupFlash.kind === 'ok' ? <CheckCircleSmallIcon size={10.5} /> : <WarnSmallIcon size={10.5} />}
+              <span>{groupFlash.label}</span>
+            </span>
           ) : null}
           <span className='grp-spacer' />
           {groupUsageIds.length > 0 ? (
@@ -318,14 +385,34 @@ export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCoun
               variant='ghost'
               type='button'
               className={cn('grp-iconbtn uq-grp-refresh', groupBusy > 0 && 'is-busy')}
-              title={t('查询「{name}」本组全部账号余额', { name: t(group.label) })}
-              aria-label={t('查询「{name}」本组全部账号余额', { name: t(group.label) })}
+              title={groupBusy > 0
+                ? t('点击停止查询「{name}」余额', { name: t(group.label) })
+                : t('查询「{name}」本组全部账号余额', { name: t(group.label) })}
+              aria-label={groupBusy > 0
+                ? t('点击停止查询「{name}」余额', { name: t(group.label) })
+                : t('查询「{name}」本组全部账号余额', { name: t(group.label) })}
               onClick={event => {
                 event.stopPropagation()
+                if (groupBusy > 0) {
+                  const inflight = getStore().usageInflight
+                  for (const id of groupUsageIds) {
+                    if (inflight.has(id)) void cancelUsageQuery(id)
+                  }
+                  return
+                }
                 void queryGroupUsage(t(group.label), groupUsageIds)
               }}
             >
-              {groupBusy > 0 ? <Spinner className='size-3' /> : (
+              {groupBusy > 0 ? (
+                <>
+                  <span className='uq-grp-busy-spin'><Spinner className='size-3' /></span>
+                  <span className='uq-grp-busy-stop' aria-hidden='true'>
+                    <svg width='10' height='10' viewBox='0 0 16 16' fill='currentColor'>
+                      <rect x='3.5' y='3.5' width='9' height='9' rx='2' />
+                    </svg>
+                  </span>
+                </>
+              ) : (
                 <span dangerouslySetInnerHTML={{ __html: iconHtml('refresh', 13) }} />
               )}
             </Button>
@@ -1210,6 +1297,7 @@ function UsageReadingCell({ account, entry, feedback }: {
     ? account.localActiveClients.map(item => String(item || '').trim()).filter(Boolean)
     : []
   const remoteLocalClients = useRemoteLocalActiveClients(account)
+  const codexLocalActive = useCodexLocalActive(account)
   const activeBadgeText = isRemoteMode
     ? (remoteLocalClients.length && serverActiveClients.length
         ? t('本机/远程当前')
@@ -1217,8 +1305,10 @@ function UsageReadingCell({ account, entry, feedback }: {
           ? t('远程当前')
           : remoteLocalClients.length
             ? t('本机当前')
-            : '')
-    : (serverActiveClients.length ? t('当前账号') : '')
+            : codexLocalActive
+              ? t('当前账号')
+              : '')
+    : (serverActiveClients.length || codexLocalActive ? t('当前账号') : '')
   const activeBadgeTitle = isRemoteMode
     ? (remoteLocalClients.length && serverActiveClients.length
         ? t('本机：{local}；远程服务器：{remote}', { local: remoteLocalClients.join(' / '), remote: serverActiveClients.join(' / ') })
@@ -1226,8 +1316,14 @@ function UsageReadingCell({ account, entry, feedback }: {
           ? t('远程服务器当前登录账号：{clients}', { clients: serverActiveClients.join(' / ') })
           : remoteLocalClients.length
             ? t('本机当前登录账号：{clients}', { clients: remoteLocalClients.join(' / ') })
-            : '')
-    : (serverActiveClients.length ? t('本机当前登录账号：{clients}', { clients: serverActiveClients.join(' / ') }) : '')
+            : codexLocalActive
+              ? t('当前 Codex 客户端正在登录该账号')
+              : '')
+    : (serverActiveClients.length
+        ? t('本机当前登录账号：{clients}', { clients: serverActiveClients.join(' / ') })
+        : codexLocalActive
+          ? t('当前 Codex 客户端正在登录该账号')
+          : '')
   const localActiveBadge = activeBadgeText ? (
     <Badge
       variant='success'
@@ -1238,6 +1334,7 @@ function UsageReadingCell({ account, entry, feedback }: {
       {activeBadgeText}
     </Badge>
   ) : null
+  const resetCreditsBadge = hasReading ? <CodexResetCreditsBadge account={account} entry={entry} now={now} /> : null
   const windows = hasReading ? usageWindows(entry, now) : []
   if (windows.length && !isSingleScalarBalanceWindows(entry, windows)) {
     const detail = creditDetail ? (
@@ -1245,6 +1342,7 @@ function UsageReadingCell({ account, entry, feedback }: {
     ) : null
     return (
       <UsageWindowsCell entry={entry} rows={windows} updatedAt={usageUpdatedAtOf(account)} now={now} creditDetail={detail} topBadge={localActiveBadge} feedback={feedback}>
+        {resetCreditsBadge}
         {blockedBadge}
         {pendingBadge}
         {tokenSub}
@@ -1677,6 +1775,7 @@ export function ActionsCell({ account, atFront }: { account: AccountRecord; atFr
   return (
     <div className='acct-actions'>
       <DesktopLaunchButton account={account} />
+      <CodexSwitchButton account={account} />
       {canUsage ? (
         <Button
           variant='outline'
@@ -1821,6 +1920,13 @@ export function MoreMenu({ account, atFront }: { account: AccountRecord; atFront
             onClick={() => { setOpen(false); shared().wbApp?.runAccountAction?.('refresh', account.id) }}>
             {t('刷新 Token')}
           </Button>
+          {providerOf(account) === 'codex-subscription' ? (
+            <Button variant='ghost' size='sm' className={itemClass}
+              title={t('查看该账号的 Codex 额度重置卡明细并手动使用')}
+              onClick={() => { setOpen(false); openCodexResetCreditsDialog(account) }}>
+              {t('重置卡')}
+            </Button>
+          ) : null}
           <Button variant='ghost' size='sm' className={itemClass}
             title={t('将这个账号及其登录凭证保存为单独的 JSON 文件')}
             onClick={() => { setOpen(false); void exportAccountFiles({ id: account.id }) }}>
@@ -1924,8 +2030,8 @@ export function TableHead({ namesHidden, allPicked, somePicked, disabled, onTogg
           </button>
           {grip}
         </UiTableHead>
-        {/* 最后一列不给把手：它绝对定位在右缘，钉在表格右缘会顶出一条横向滚动条 */}
-        <UiTableHead className='cell-actions' data-col='actions'><span className='th-label'>{t('操作')}</span></UiTableHead>
+        {/* 末列同样可拖宽：由 syncHead 给最后一列的把手挂 col-grip-end（right: 0），避免顶出横向滚动条 */}
+        <UiTableHead className='cell-actions' data-col='actions'><span className='th-label'>{t('操作')}</span>{grip}</UiTableHead>
       </TableRow>
     </TableHeader>
   )
