@@ -1,6 +1,6 @@
 # Agent2API PostgreSQL
 
-[简体中文](docs/README.zh-CN.md)
+[简体中文](docs/README.zh-CN.md) · [Changelog (Chinese)](CHANGELOG.md)
 
 Agent2API PostgreSQL is the `stiove` fork of Agent2API for self-hosted gateway deployments. It runs the headless gateway with PostgreSQL as its primary database. The management panel still handles provider accounts, model mappings, routing groups and gateway keys from the browser.
 

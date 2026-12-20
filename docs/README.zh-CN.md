@@ -1,6 +1,6 @@
 # Agent2API PostgreSQL 二开版
 
-[English](../README.md)
+[English](../README.md) · [更新历史](../CHANGELOG.md)
 
 这是 `stiove` 维护的 Agent2API 二开版，面向用 Docker 自托管网关的用户。服务端使用 PostgreSQL 存储主要数据，浏览器面板可管理提供商账号、模型映射、路由组和网关 Key。
 
