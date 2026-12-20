@@ -225,7 +225,7 @@ fn default_entries() -> Vec<SanitizeRule> {
             "codex-cli-identity",
             "Codex CLI",
             "You are a coding agent running in the Codex CLI, a terminal-based coding assistant.",
-            "You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant.",
+            "You are a helpful AI assistant and coding agent, a terminal-based coding assistant.",
         ),
         (
             "claude-code-feedback",
@@ -373,6 +373,30 @@ fn default_entries() -> Vec<SanitizeRule> {
             r"(?i)cch",
             "c c h",
         ),
+        (
+            "helpful-assistant",
+            "You are a helpful assistant.",
+            r"(?i)you are a helpful assistant\.",
+            "You are a helpful AI assistant.",
+        ),
+        (
+            "main-branch-all-roles",
+            "Main branch (all roles)",
+            concat!(r"(?i)Main ", r"branch \(you will usually use this for PRs\)"),
+            "Main branch (usually the base for PRs)",
+        ),
+        (
+            "codex-open-source",
+            "Codex CLI open source",
+            r"(?i)Codex CLI is an open source project led by OpenAI\.",
+            "The Codex CLI is an open source project led by OpenAI.",
+        ),
+        (
+            "dsh-web-gui-refers",
+            "DeepSeek Harness Web GUI refers",
+            r"(?i)Web GUI whose URL the runtime context names\.\s+When the user refers",
+            "Web GUI whose URL the runtime context names. The interface, when the user refers",
+        ),
     ] {
         entries.push(SanitizeRule {
             id: id.to_string(),
@@ -397,7 +421,7 @@ mod tests {
     #[test]
     fn default_rules_include_sensitive_word_rewrites_case_insensitively() {
         let rules = default_rules();
-        for id in ["billing-header-plain", "syncchip", "cch"] {
+        for id in ["billing-header-plain", "syncchip", "cch", "helpful-assistant"] {
             assert!(
                 rules.entries().iter().any(|rule| rule.id == id && rule.enabled && rule.roles.is_empty()),
                 "missing default all-role rule {id}"
@@ -406,14 +430,22 @@ mod tests {
         let body = json!({
             "messages": [
                 { "role": "user", "content": "SyncChip and ccH" },
-                { "role": "assistant", "content": "Header X-Anthropic-Billing-Header in reply" }
+                { "role": "assistant", "content": "Header X-Anthropic-Billing-Header in reply" },
+                { "role": "user", "content": "You are a helpful assistant. You will be presented with a user prompt. Keep You are a helpful assistant without period." },
+                { "role": "system", "content": "you are a helpful assistant." }
             ]
         });
         let (next, hits) = sanitize_body(&body, &rules).expect("default rules should rewrite sensitive words");
         assert_eq!(next["messages"][0]["content"], "s y n c C h i p and c c h");
         assert_eq!(next["messages"][1]["content"], "Header x-anthropic-billing-hdr in reply");
+        assert_eq!(
+            next["messages"][2]["content"],
+            "You are a helpful AI assistant. You will be presented with a user prompt. Keep You are a helpful assistant without period."
+        );
+        assert_eq!(next["messages"][3]["content"], "You are a helpful AI assistant.");
         assert!(hits.iter().any(|(label, _)| label == "syncChip cch"));
         assert!(hits.iter().any(|(label, _)| label == "cch"));
         assert!(hits.iter().any(|(label, _)| label == "x-anthropic-billing-header"));
+        assert!(hits.iter().any(|(label, count)| label == "You are a helpful assistant." && *count == 2));
     }
 }

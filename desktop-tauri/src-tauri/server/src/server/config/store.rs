@@ -248,7 +248,22 @@ pub(super) fn update<F>(mutate: F) -> bool
 where
     F: FnOnce(&mut RuntimeConfig),
 {
-    let _usage_guard = crate::server::core::usage_query::config::lock();
+    apply_update(None, true, mutate)
+}
+
+/// 仅改动单个配置键并直写该键，避免为简单开关重写整张 `kv` 表或抢占无关锁。
+pub(super) fn update_single_key<F>(key: &str, require_usage_lock: bool, mutate: F) -> bool
+where
+    F: FnOnce(&mut RuntimeConfig),
+{
+    apply_update(Some(key), require_usage_lock, mutate)
+}
+
+fn apply_update<F>(single_key: Option<&str>, require_usage_lock: bool, mutate: F) -> bool
+where
+    F: FnOnce(&mut RuntimeConfig),
+{
+    let _usage_guard = require_usage_lock.then(crate::server::core::usage_query::config::lock);
     // 读改写必须串行，否则两个模型的独立配置会互相覆盖。
     let _update_guard = plugin_task_grants::update_lock();
     let Some(mut next) = write_snapshot_or_recover() else {
@@ -270,7 +285,10 @@ where
             crate::server::core::custom_providers::parse_items_from_raw(&next.raw),
         );
     }
-    let saved = save_raw(&next.raw);
+    let saved = match single_key {
+        Some(key) => save_single_key(key, next.raw.get(key).unwrap_or(&Value::Null)),
+        None => save_raw(&next.raw),
+    };
     if !saved && !allows_legacy_file() {
         return false;
     }
@@ -334,11 +352,8 @@ pub(super) fn synced_fingerprint(raw: &Map<String, Value>) -> String {
 /// `sql::write_all` 在同一个事务里做「逐键 UPSERT + 删掉不在 `raw` 里的配置键」，
 /// 删除范围**排除** `db::schema::RESERVED_KV_KEYS`（那些是别的模块的状态）。
 ///
-/// ── 为什么成功与否都要让内存快照生效 ────────────────────────
-/// 本函数只负责落库；内存快照由调用方（`update`）在之后统一刷新。写失败
-/// （库不可用、事务回滚）返回 `false`，但**本次运行内的改动仍然生效** ——
-/// 与改造前「写文件失败只打日志、不中断请求」一致：失败影响的只是
-/// 「重启后还在不在」，不该让正在跑的请求或被改的配置报错。
+/// 内存快照由调用方（`update`）在之后统一刷新。PostgreSQL 写失败时保留旧快照，
+/// SQLite 延续写失败后本次运行仍使用新配置的行为。
 ///
 /// ── 日志为什么在 {@link sql::write_all} 之外打 ──────────────
 /// `Db::with` 持的是**全局唯一那把连接锁**，而 `logging::log` 的入库那一路
@@ -351,6 +366,14 @@ pub(super) fn synced_fingerprint(raw: &Map<String, Value>) -> String {
 /// 那一路会静默丢弃，只剩控制台 —— 这也正是它该用的通道（`console_line`
 /// 与 `log` 的控制台部分是同一个输出）。
 pub fn save_raw(raw: &Map<String, Value>) -> bool {
+    persist_write(|store| store.replace(raw))
+}
+
+fn save_single_key(key: &str, value: &Value) -> bool {
+    persist_write(|store| store.write_key(key, value))
+}
+
+fn persist_write(write: impl FnOnce(&ConfigStore) -> Result<(), String>) -> bool {
     let Some(store) = config_store() else {
         crate::server::logging::log(
             "[Config]",
@@ -358,7 +381,7 @@ pub fn save_raw(raw: &Map<String, Value>) -> bool {
         );
         return false;
     };
-    match store.replace(raw) {
+    match write(store) {
         Ok(()) => true,
         Err(error) => {
             if !store.uses_legacy_file() {
@@ -533,6 +556,9 @@ pub(crate) fn update_raw_field_with(key: &str, mutate: impl FnOnce(&mut Value)) 
         }
         if key == compact_routes::KEY_COMPACT_ROUTES {
             config.compact_routes = compact_routes::from_raw(&config.raw);
+        }
+        if key == safeguards::KEY_SAFEGUARDS {
+            config.safeguards = safeguards::from_raw(&config.raw);
         }
         if key == title_routes::KEY_TITLE_ROUTES {
             config.title_routes = title_routes::from_raw(&config.raw);

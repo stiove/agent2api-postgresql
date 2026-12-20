@@ -6,6 +6,7 @@ pub mod groups;
 mod legacy;
 #[cfg(feature = "postgres-backend")]
 mod postgres;
+pub mod schedule;
 pub mod sources;
 pub mod types;
 

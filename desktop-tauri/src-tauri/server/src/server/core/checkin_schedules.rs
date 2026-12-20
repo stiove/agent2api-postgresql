@@ -574,16 +574,24 @@ pub fn mark_result(id: &str, result: Option<Value>) {
     });
 }
 
-/// 改一条条目的去重状态（只动 `apply` 碰的字段）。
-/// 条目键不存在（老配置）且删的是默认条目时落到旧字段，不引入结构变更。
+/// 改一条条目的运行态去重与排程进度（只更新运行时状态字段，绝不覆写用户已保存的
+/// `providers` / `providerTimes` / 时刻等配置字段，避免插件切换期或瞬时异常洗掉范围）。
+/// 条目键不存在（老配置）且改的是默认条目时落到旧字段，不引入结构变更。
 fn patch_entry<F: FnOnce(&mut Schedule)>(id: &str, apply: F) {
+    const RUNTIME_KEYS: [&str; 5] = [
+        "accountPlan",
+        "lastFiredDate",
+        "lastFiredProviders",
+        "lastRetriedProviders",
+        "lastResult",
+    ];
     auto_checkin::update_state(|state| {
         if !state.contains_key("schedules") {
             if id != DEFAULT_SCHEDULE_ID { return; }
             let mut schedule = legacy_schedule_of(state);
             apply(&mut schedule);
             let value = to_value(&schedule);
-            for key in ["accountPlan", "lastFiredDate", "lastFiredProviders", "lastRetriedProviders", "lastResult"] {
+            for key in RUNTIME_KEYS {
                 state.insert(key.to_string(), value[key].clone());
             }
             return;
@@ -592,7 +600,15 @@ fn patch_entry<F: FnOnce(&mut Schedule)>(id: &str, apply: F) {
         let Some(index) = entries.iter().position(|raw| raw.get("id").and_then(Value::as_str) == Some(id)) else { return; };
         let mut schedule = normalize_schedule(&entries[index]);
         apply(&mut schedule);
-        entries[index] = to_value(&schedule);
+        let value = to_value(&schedule);
+        match entries[index].as_object_mut() {
+            Some(object) => {
+                for key in RUNTIME_KEYS {
+                    object.insert(key.to_string(), value[key].clone());
+                }
+            }
+            None => entries[index] = value,
+        }
         state.insert("schedules".to_string(), Value::Array(entries));
     });
 }
@@ -607,8 +623,8 @@ fn patch_entry<F: FnOnce(&mut Schedule)>(id: &str, apply: F) {
  *     「读时合成、不迁移文件」是 `checkin_schedules` 的既有性质，本项不动它。 */
 
 /// 配置里记的「签到范围已补到第几版」（缺失 = 1）
-fn providers_version() -> i64 {
-    auto_checkin::raw_object()
+fn providers_version(state: &Map<String, Value>) -> i64 {
+    state
         .get("providersVersion")
         .and_then(Value::as_i64)
         .unwrap_or(1)
@@ -633,61 +649,50 @@ fn ordered_providers(picked: &[String]) -> Vec<String> {
 /// 把「加入版本晚于配置里这一版」的家补进每一条条目的范围，然后记下版本。
 /// 返回是否真的改动了清单（调用方据此打一行日志）。幂等：版本到位后直接返回。
 pub fn extend_providers_once() -> bool {
-    let version = providers_version();
-    if version >= auto_checkin::PROVIDERS_VERSION {
+    if providers_version(&auto_checkin::raw_object()) >= auto_checkin::PROVIDERS_VERSION {
         return false;
     }
-    let added = auto_checkin::providers_added_after(version);
     let mut changed = false;
-    if added.is_empty() {
-        // 版本被回退过（装过更新的版本又装回来）：只记账，不动清单
-        record_providers_version();
-        return false;
-    }
-    match stored_entries() {
-        Some(entries) => {
-            let mut next = entries;
-            for raw in next.iter_mut() {
-                let mut schedule = normalize_schedule(raw);
-                let mut providers = schedule.providers.clone();
-                for id in &added {
-                    if !providers.iter().any(|item| item == id) {
-                        providers.push(id.clone());
-                    }
-                }
-                if providers.len() != schedule.providers.len() {
-                    schedule.providers = ordered_providers(&providers);
-                    *raw = to_value(&schedule);
-                    changed = true;
-                }
-            }
-            if changed {
-                write_entries(next);
-            }
+    let saved = auto_checkin::update_state(|state| {
+        let version = providers_version(state);
+        if version >= auto_checkin::PROVIDERS_VERSION {
+            return;
         }
-        None => {
-            let legacy = ordered_providers(
-                &auto_checkin::normalize_providers(auto_checkin::raw_object().get("providers")),
-            );
-            let mut providers = legacy.clone();
+        let added = auto_checkin::providers_added_after(version);
+        let extend_picked = |mut providers: Vec<String>| {
+            let previous_count = providers.len();
             for id in &added {
-                if !providers.iter().any(|item| item == id) {
+                if !providers.contains(id) {
                     providers.push(id.clone());
                 }
             }
-            if providers.len() != legacy.len() {
-                auto_checkin::write_state(json!({ "providers": ordered_providers(&providers) }));
-                changed = true;
+            (providers.len() != previous_count).then(|| ordered_providers(&providers))
+        };
+        if !added.is_empty() {
+            if let Some(entries) = state.get_mut("schedules").and_then(Value::as_array_mut) {
+                for raw in entries {
+                    let mut schedule = normalize_schedule(raw);
+                    if let Some(providers) = extend_picked(std::mem::take(&mut schedule.providers)) {
+                        if let Some(object) = raw.as_object_mut() {
+                            object.insert("providers".into(), json!(providers));
+                        } else {
+                            schedule.providers = providers;
+                            *raw = to_value(&schedule);
+                        }
+                        changed = true;
+                    }
+                }
+            } else {
+                let providers = ordered_providers(&auto_checkin::normalize_providers(state.get("providers")));
+                if let Some(providers) = extend_picked(providers) {
+                    state.insert("providers".into(), json!(providers));
+                    changed = true;
+                }
             }
         }
-    }
-    record_providers_version();
-    changed
-}
-
-/// 记下「签到范围已补到当前版本」（不动其余字段）
-fn record_providers_version() {
-    auto_checkin::write_state(json!({ "providersVersion": auto_checkin::PROVIDERS_VERSION }));
+        state.insert("providersVersion".into(), json!(auto_checkin::PROVIDERS_VERSION));
+    });
+    saved && changed
 }
 
 /// 插件首次声明每日签到时仅补一次；用户之后取消的范围不能被重新勾选。
@@ -705,6 +710,7 @@ pub fn extend_plugin_providers_once() -> bool {
         .iter()
         .filter(|id| {
             !crate::server::core::plugin_host::serves_provider(id)
+                || crate::server::core::plugin_host::is_switching(id)
                 || auto_checkin::plugin_supports_daily_checkin(id)
         })
         .cloned()

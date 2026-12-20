@@ -16,7 +16,10 @@ use crate::server::db::Db;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-pub use calc::{calc_request_cost_usd, resolve_tariff, ResolvedTariff};
+pub use calc::{
+    calc_request_cost_usd, resolve_cost_mode, resolve_credit_rate, resolve_tariff,
+    ResolvedCreditRate, ResolvedTariff,
+};
 pub use types::{
     ModelPrice, ModelPricingSettings, PriceTier, ProviderPricingRule, RateWindow, KEY_MODEL_PRICING,
 };
@@ -64,6 +67,8 @@ pub fn settings_view() -> Value {
         "modelPrices": current.model_prices,
         "modelSameAs": current.model_same_as,
         "providerPricing": current.provider_pricing,
+        "modelCreditRates": current.model_credit_rates,
+        "modelCostModes": current.model_cost_modes,
         "fx": fx_snap.to_json(now),
         "referenceModels": catalog::reference_model_suggestions().as_slice(),
     })
@@ -81,7 +86,9 @@ pub fn save_settings(next: ModelPricingSettings) -> Result<Value, GatewayError> 
             let is_default = normalized.currency == "usd"
                 && normalized.model_prices.is_empty()
                 && normalized.model_same_as.is_empty()
-                && normalized.provider_pricing.is_empty();
+                && normalized.provider_pricing.is_empty()
+                && normalized.model_credit_rates.is_empty()
+                && normalized.model_cost_modes.is_empty();
             *slot = if is_default { Value::Null } else { serialized };
             Ok(())
         },
@@ -99,7 +106,9 @@ pub fn model_manage_pricing_json(
     model_id: &str,
     now_ms: i64,
 ) -> Value {
-    match resolve_tariff(settings, provider_id, model_id) {
+    let cost_mode = resolve_cost_mode(settings, provider_id, model_id);
+    let credit = resolve_credit_rate(settings, provider_id, model_id);
+    let mut out = match resolve_tariff(settings, provider_id, model_id) {
         Some(resolved) => resolved.to_view_json(now_ms),
         None => {
             let rule = settings
@@ -125,7 +134,13 @@ pub fn model_manage_pricing_json(
                 "effective": null,
             })
         }
+    };
+    if let Some(map) = out.as_object_mut() {
+        map.insert("costMode".to_string(), json!(cost_mode));
+        map.insert("creditRate".to_string(), json!(credit.map(|c| c.rate)));
+        map.insert("creditSource".to_string(), json!(credit.map(|c| c.source)));
     }
+    out
 }
 
 fn round_usd_price(value: f64) -> f64 {

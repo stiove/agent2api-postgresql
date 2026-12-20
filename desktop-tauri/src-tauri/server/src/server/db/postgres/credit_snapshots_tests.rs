@@ -18,6 +18,7 @@ fn postgres_credit_report_combines_rolled_history_and_new_samples() -> Result<()
     let (start, _) = day_bounds(yesterday).expect("fixture time interval");
     let account = "fixture-credit-account";
     let removed = "fixture-credit-removed\0account";
+    let old_day = yesterday.pred_opt().expect("fixture history date");
     let sample = |used| json!({
         "wallets": [{"type": TOTAL_WALLET, "creditUsed": used, "creditRemaining": 12, "creditTotal": 20}]
     });
@@ -34,6 +35,19 @@ fn postgres_credit_report_combines_rolled_history_and_new_samples() -> Result<()
         .execute(&store.pool)
         .await
         .map_err(storage_error)?;
+        sqlx::query("INSERT INTO agent2api.request_daily (date, entry) VALUES ($1, $2)")
+            .bind(date_key(old_day))
+            .bind(json!({
+                "date": date_key(old_day),
+                "accountStats": [{
+                    "accountId": removed,
+                    "accountName": "Removed historical credit account",
+                    "provider": "fixture-history",
+                }]
+            }).to_string())
+            .execute(&store.pool)
+            .await
+            .map_err(storage_error)?;
         sqlx::query(
             "INSERT INTO agent2api.accounts (id, provider, priority, data)
              VALUES ($1, 'fixture', 0, $2)",
@@ -51,8 +65,29 @@ fn postgres_credit_report_combines_rolled_history_and_new_samples() -> Result<()
     assert_eq!(report["firstSnapshotAt"], start + 60_000);
     assert_eq!(report["totalCreditUsed"], 13.0);
     assert_eq!(report["accounts"][0]["id"], removed);
+    assert_eq!(report["accounts"][0]["label"], "Removed historical credit account");
+    assert_eq!(report["accounts"][0]["provider"], "fixture-history");
     assert_eq!(report["accounts"][1]["label"], "Fixture credit account");
+    assert_eq!(report["accounts"][1]["provider"], "fixture");
     assert_eq!(report["accounts"][1]["creditUsed"], 6.0);
+
+    let outside_history = stats.credit_report_with_hints(
+        "custom",
+        Some((NaiveDate::from_ymd_opt(1999, 1, 2).unwrap(), NaiveDate::from_ymd_opt(1999, 1, 2).unwrap())),
+        Some(&[]),
+    ).expect("historical credit report");
+    assert_eq!(outside_history["accounts"][0]["label"], "Removed historical credit account");
+    assert_eq!(outside_history["accounts"][0]["provider"], "fixture-history");
+
+    let hints = [CreditAccountHint {
+        id: account.to_string(),
+        label: "Live public account label".to_string(),
+        provider: "fixture-current".to_string(),
+    }];
+    let with_hints = stats.credit_report_with_hints("custom", Some((yesterday, yesterday)), Some(&hints))
+        .expect("credit report using live hints");
+    assert_eq!(with_hints["accounts"][0]["label"], "Live public account label");
+    assert_eq!(with_hints["accounts"][0]["provider"], "fixture-current");
 
     let aggregate = run_blocking(|| async {
         sqlx::query_as::<_, (f64, i64)>(

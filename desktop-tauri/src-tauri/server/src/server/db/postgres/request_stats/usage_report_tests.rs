@@ -46,6 +46,18 @@ fn postgres_reports_use_daily_rows_and_list_details() -> Result<(), String> {
     assert_eq!(report["heatmapRange"]["slots"], 371);
     assert_eq!(report["heatmapRange"]["buckets"][0]["requests"], 1);
     assert_eq!(report["heatmapRange"]["buckets"][0]["tokens"], 17);
+    assert_eq!(report["clientDetail"]["id"], "report-fixture-client");
+    assert_eq!(report["clientDetail"]["requests"], 1);
+    let detail = stats.usage_source_detail(
+        "custom", Some((date, date)), None, Some("report-fixture-client"), Some("gateway"),
+    );
+    assert_eq!(detail["clientDetail"]["requests"], 1);
+    assert_eq!(detail["clientDetail"]["totalTokens"], 17);
+    let other_day = date.succ_opt().unwrap();
+    let detail = stats.usage_source_detail(
+        "custom", Some((other_day, other_day)), None, Some("report-fixture-client"), None,
+    );
+    assert_eq!(detail["clientDetail"]["requests"], 0);
     let snapshot = run_blocking(|| async {
         pg.request_stats()
             .usage_snapshot(entry.ts + 1, from, &[300_000], None)

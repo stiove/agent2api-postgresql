@@ -537,7 +537,7 @@ impl ServerState {
         if core::checkin_schedules::extend_providers_once() {
             logging::console_line(
                 "[Checkin]",
-                "已把新加入的签到提供商补进定时条目的签到范围（OfficeAce 果办 / CodeArts）",
+                "已把新加入的签到提供商补进定时条目的签到范围",
             );
         }
         // ── 旧文件一次性迁移：**本切片起不再自动跑** ────────────────

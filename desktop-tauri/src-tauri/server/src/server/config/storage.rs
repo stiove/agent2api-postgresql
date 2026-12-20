@@ -74,6 +74,18 @@ impl ConfigStore {
             Self::Postgres(store) => run_blocking(|| async { store.config().replace(raw).await }),
         }
     }
+
+    pub(super) fn write_key(&self, key: &str, value: &Value) -> Result<(), String> {
+        match self {
+            Self::Sqlite(db) => db
+                .with(|conn| sql::upsert(conn, key, value))
+                .ok_or_else(|| "数据库不可用".to_string())?,
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => {
+                run_blocking(|| async { store.config().write_key(key, value).await })
+            }
+        }
+    }
 }
 
 pub(crate) fn encode_config_entry(key: &str, value: &Value) -> Result<String, String> {

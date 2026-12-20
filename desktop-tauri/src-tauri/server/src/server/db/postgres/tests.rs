@@ -107,10 +107,14 @@ fn config_replacement_and_runtime(url: &str) -> Result<(), String> {
     let boot = gateway::init_postgres(runtime.clone())?;
     assert!(!boot.debug_mode());
     assert!(!boot.raw().contains_key("onlyInLegacyFile"));
+    run_blocking(|| async {
+        runtime.config().write_key("externalSetting", &json!("keep")).await
+    })?;
     assert!(gateway::set_debug_mode(true));
     assert!(gateway::debug_mode_enabled());
     let stored = run_blocking(|| async { runtime.config().load().await })?;
     assert_eq!(stored["debugMode"], json!(true));
+    assert_eq!(stored["externalSetting"], json!("keep"));
     assert!(!stored.contains_key("onlyInLegacyFile"));
 
     run_blocking(|| async {
@@ -152,6 +156,7 @@ async fn verify_repository_config(url: &str) -> Result<(), String> {
 
     let invalid = config(json!({"debugMode": true, "configMigrated": false}));
     assert!(first.config().replace(&invalid).await.is_err());
+    assert!(first.config().write_key("configMigrated", &json!(false)).await.is_err());
     assert_eq!(second.config().load().await?, replacement);
 
     let reserved: String =

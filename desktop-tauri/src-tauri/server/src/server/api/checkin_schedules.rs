@@ -26,6 +26,7 @@ use axum::http::Method;
 use axum::response::Response;
 use serde_json::{json, Value};
 
+use crate::server::core::auto_checkin::CHECKIN_BUSY_MESSAGE;
 use crate::server::core::checkin_schedules;
 use crate::server::errors::{management_error, not_found_response};
 use crate::server::http::{ok_json, parse_body, MAX_BODY_SIZE};
@@ -108,7 +109,7 @@ async fn run(state: &ServerState, id: &str) -> Response {
         return bad_request(format!("定时条目不存在：{id}"));
     }
     let Some(summary) = state.auto_checkin().run_schedule_now(id).await else {
-        return bad_request("签到正在执行中，请稍候");
+        return bad_request(CHECKIN_BUSY_MESSAGE);
     };
     let merged = match summary {
         Value::Object(map) => {

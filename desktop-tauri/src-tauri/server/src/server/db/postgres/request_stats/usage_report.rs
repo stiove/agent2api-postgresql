@@ -98,9 +98,10 @@ impl RequestStatsRepository<'_> {
     pub(crate) async fn daily_for_source(
         &self,
         origin: Option<&str>,
+        dates: Option<(&str, &str)>,
     ) -> Result<BTreeMap<String, DailyEntry>, String> {
         let mut tx = begin_request_read(self.pool).await?;
-        let (daily, _) = load_daily(&mut tx, origin).await?;
+        let (daily, _) = load_daily(&mut tx, origin, dates).await?;
         tx.commit().await.map_err(storage_error)?;
         Ok(daily)
     }
@@ -113,7 +114,7 @@ impl RequestStatsRepository<'_> {
         origin: Option<&str>,
     ) -> Result<UsageSnapshot, String> {
         let mut tx = begin_request_read(self.pool).await?;
-        let (daily, has_local_direct) = load_daily(&mut tx, origin).await?;
+        let (daily, has_local_direct) = load_daily(&mut tx, origin, None).await?;
         let mut trend = Vec::new();
         let mut cache_totals = vec![(0_i64, 0_i64); windows.len()];
         {
@@ -329,6 +330,7 @@ impl RequestStatsRepository<'_> {
 async fn load_daily(
     conn: &mut PgConnection,
     origin: Option<&str>,
+    dates: Option<(&str, &str)>,
 ) -> Result<(BTreeMap<String, DailyEntry>, bool), String> {
     let has_local_direct: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM agent2api.requests WHERE origin = 'local_direct'::bytea AND NOT stats_cleared)",
@@ -337,12 +339,16 @@ async fn load_daily(
     .await
     .map_err(storage_error)?;
     let daily = match origin {
-        Some(origin) if has_local_direct => daily_for_origin(conn, origin).await?,
+        Some(origin) if has_local_direct => daily_for_origin(conn, origin, dates).await?,
         Some("local_direct") => BTreeMap::new(),
         _ => {
             let rows: Vec<(String, String)> = sqlx::query_as(
-                "SELECT date, entry FROM agent2api.request_daily ORDER BY date",
+                "SELECT date, entry FROM agent2api.request_daily
+                 WHERE ($1::text IS NULL OR date >= $1) AND ($2::text IS NULL OR date <= $2)
+                 ORDER BY date",
             )
+            .bind(dates.map(|(start, _)| start))
+            .bind(dates.map(|(_, end)| end))
             .fetch_all(&mut *conn)
             .await
             .map_err(storage_error)?;
@@ -357,12 +363,21 @@ async fn load_daily(
 async fn daily_for_origin(
     conn: &mut PgConnection,
     origin: &str,
+    dates: Option<(&str, &str)>,
 ) -> Result<BTreeMap<String, DailyEntry>, String> {
+    let bounds = dates.and_then(|(start, end)| {
+        let start = NaiveDate::parse_from_str(start, "%Y-%m-%d").ok()?;
+        let end = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
+        request_date_bounds(start, end)
+    });
     let mut rows = sqlx::query_scalar::<_, String>(
         "SELECT entry FROM agent2api.requests WHERE origin=$1 AND NOT is_test AND NOT stats_cleared AND status<>0
+         AND ($2::bigint IS NULL OR ts >= $2) AND ($3::bigint IS NULL OR ts < $3)
          ORDER BY ts ASC, row_id ASC",
     )
     .bind(origin.as_bytes())
+    .bind(bounds.map(|(start, _)| start))
+    .bind(bounds.map(|(_, end)| end))
     .fetch(conn);
     let mut days = BTreeMap::new();
     while let Some(entry) = rows.try_next().await.map_err(storage_error)? {

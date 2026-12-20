@@ -4,6 +4,7 @@ pub mod apply;
 mod backups;
 pub mod catalog;
 pub mod claude_desktop_paths;
+pub mod codex_context;
 mod clients;
 pub mod configurations;
 pub mod configuration_actions;
@@ -15,6 +16,7 @@ mod dsh_document;
 #[cfg(windows)]
 mod dsh_windows;
 pub mod files;
+pub mod hermes_paths;
 mod json_edit;
 pub mod model_config;
 pub mod native;
@@ -267,6 +269,9 @@ fn client_view_with(
     view["configTargets"] = json!(detection.config_targets);
     view["configLayout"] = json!(if def.id == "dsh" { if dsh_paths::is_patch(&detection.path) { "profile" } else { "legacy" } } else { "" });
     view["conflicts"] = json!(source_edit::detect_conflicts(def, &detection.path));
+    if let Some(codex_ctx) = codex_context::read(def, &detection.path) {
+        view["codexContext"] = codex_ctx;
+    }
     view
 }
 

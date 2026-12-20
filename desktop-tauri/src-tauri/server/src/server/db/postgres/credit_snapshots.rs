@@ -1,18 +1,24 @@
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{Duration, NaiveDate};
+use futures::TryStreamExt;
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 use crate::server::core::{
-    account_store::sql::decode_data,
+    account_store::{sql::decode_data, store_view::display_name_of_record},
     credit_snapshots::{
-        build_report, daily_usage_for_series, date_key, day_bounds, day_of_local, day_start,
-        parse_day, primary_snapshot, should_write_sample, AccountDays, CreditSnapshot, DaySeries,
-        DayUsage, SeriesKind, BALANCE_WALLET, RETENTION_DAYS, ROLLUP_BATCH_DAYS, TOTAL_WALLET,
+        build_report_with_identities, daily_usage_for_series, date_key, day_bounds, day_of_local,
+        day_start, parse_day, primary_snapshot, should_write_sample, AccountDays, AccountIdentity,
+        CreditSnapshot, DaySeries, DayUsage, SeriesKind, BALANCE_WALLET, RETENTION_DAYS,
+        ROLLUP_BATCH_DAYS, TOTAL_WALLET,
     },
 };
-use crate::server::request_stats::DailyEntry;
+use crate::server::request_stats::{
+    credit_names::{apply_daily_accounts, infer_missing_providers, merge_account_hint, needs_identity},
+    AccountAccum, CreditAccountHint,
+};
 
 #[cfg(test)]
 #[path = "credit_snapshots_tests.rs"]
@@ -105,6 +111,7 @@ impl<'a> CreditRepository<'a> {
         &self,
         range: &str,
         now: i64,
+        live_hints: Option<&[CreditAccountHint]>,
         bounds: impl FnOnce(Option<NaiveDate>) -> Option<(NaiveDate, NaiveDate)>,
     ) -> Result<Option<Value>, String> {
         self.refresh_rollups(now).await?;
@@ -131,9 +138,9 @@ impl<'a> CreditRepository<'a> {
         };
         let Some((start, end)) = bounds(earliest) else { return Ok(None) };
         let per_account = usage_by_day(&mut tx, start, end, day_of_local(now)).await?;
-        let names = account_names(&mut tx, start, end, &per_account).await?;
+        let identities = account_identities(&mut tx, start, end, &per_account, live_hints).await?;
         tx.commit().await.map_err(storage_error)?;
-        Ok(Some(build_report(&per_account, &names, range, start, end, first_raw)))
+        Ok(Some(build_report_with_identities(&per_account, &identities, range, start, end, first_raw)))
     }
 
     async fn write_transaction(&self) -> Result<Transaction<'_, Postgres>, String> {
@@ -355,56 +362,80 @@ async fn actual_days(conn: &mut PgConnection, start: NaiveDate, last: NaiveDate)
     Ok(out)
 }
 
-async fn account_names(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyAccounts {
+    #[serde(default)]
+    account_stats: Vec<AccountAccum>,
+}
+
+async fn account_identities(
     conn: &mut PgConnection,
     start: NaiveDate,
     end: NaiveDate,
     accounts: &BTreeMap<String, AccountDays>,
-) -> Result<BTreeMap<String, String>, String> {
-    let mut names = BTreeMap::new();
+    live_hints: Option<&[CreditAccountHint]>,
+) -> Result<BTreeMap<String, AccountIdentity>, String> {
+    let mut identities = BTreeMap::new();
     if accounts.is_empty() {
-        return Ok(names);
+        return Ok(identities);
     }
-    let entries: Vec<String> = sqlx::query_scalar(
-        "SELECT entry FROM agent2api.request_daily WHERE date BETWEEN $1 AND $2 ORDER BY date",
-    )
-    .bind(date_key(start))
-    .bind(date_key(end))
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(storage_error)?;
-    for text in entries {
-        let Ok(day) = serde_json::from_str::<DailyEntry>(&text) else { continue };
-        for account in day.account_stats {
-            if accounts.contains_key(&account.account_id) && !account.account_name.is_empty() {
-                names.insert(account.account_id, account.account_name);
+    let start_key = date_key(start);
+    let end_key = date_key(end);
+    {
+        let mut entries = sqlx::query_scalar::<_, String>(
+            "SELECT entry FROM agent2api.request_daily WHERE date BETWEEN $1 AND $2 ORDER BY date",
+        )
+        .bind(&start_key)
+        .bind(&end_key)
+        .fetch(&mut *conn);
+        while let Some(text) = entries.try_next().await.map_err(storage_error)? {
+            let Ok(day) = serde_json::from_str::<DailyAccounts>(&text) else { continue };
+            let eligible = day.account_stats.into_iter().filter(|row| accounts.contains_key(&row.account_id));
+            apply_daily_accounts(eligible, &mut identities, None);
+        }
+    }
+    if let Some(hints) = live_hints {
+        for hint in hints.iter().filter(|hint| accounts.contains_key(&hint.id)) {
+            merge_account_hint(&mut identities, &hint.id, &hint.label, &hint.provider);
+        }
+    } else {
+        let ids: Vec<&str> = accounts.keys().map(String::as_str).filter(|id| !id.contains('\0')).collect();
+        let mut rows = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT id, provider, data FROM agent2api.accounts WHERE id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch(&mut *conn);
+        while let Some((id, sql_provider, data)) = rows.try_next().await.map_err(storage_error)? {
+            match decode_data(&data) {
+                Ok(record) => merge_account_hint(
+                    &mut identities, &id, &display_name_of_record(&record), &record.provider(),
+                ),
+                Err(_) => merge_account_hint(&mut identities, &id, "", &sql_provider),
             }
         }
     }
-    let missing: Vec<_> = accounts.keys()
-        .filter(|id| !id.contains('\0') && !names.contains_key(*id))
+    let mut missing: HashSet<_> = accounts.keys()
+        .filter(|id| needs_identity(id, identities.get(*id)))
         .cloned()
         .collect();
-    if missing.is_empty() {
-        return Ok(names);
-    }
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, data FROM agent2api.accounts WHERE id = ANY($1)")
-            .bind(missing)
-            .fetch_all(conn)
-            .await
-            .map_err(storage_error)?;
-    for (id, data) in rows {
-        let Ok(record) = decode_data(&data) else { continue };
-        let name = ["displayName", "name", "nickname", "email"]
-            .into_iter()
-            .filter_map(|key| record.get(key).and_then(Value::as_str))
-            .find(|name| !name.is_empty());
-        if let Some(name) = name {
-            names.insert(id, name.to_string());
+    if !missing.is_empty() {
+        let mut entries = sqlx::query_scalar::<_, String>(
+            "SELECT entry FROM agent2api.request_daily WHERE date < $1 OR date > $2 ORDER BY date DESC",
+        )
+        .bind(start_key)
+        .bind(end_key)
+        .fetch(&mut *conn);
+        while let Some(text) = entries.try_next().await.map_err(storage_error)? {
+            let Ok(day) = serde_json::from_str::<DailyAccounts>(&text) else { continue };
+            apply_daily_accounts(day.account_stats, &mut identities, Some(&mut missing));
+            if missing.is_empty() {
+                break;
+            }
         }
     }
-    Ok(names)
+    infer_missing_providers(&mut identities);
+    Ok(identities)
 }
 
 fn decode_day(bytes: &[u8]) -> Option<NaiveDate> {

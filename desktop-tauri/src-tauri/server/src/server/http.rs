@@ -235,6 +235,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 昵称、各家健康状态、路由中的账号等部署信息（字段清单见 session.rs），
         // 桌面壳的请求由壳带第一把 Key（gateway::request_builder）不受影响。
         .route("/api/session", get(api::session::get_session))
+        .route("/api/settings/bootstrap", get(api::settings_bootstrap::get_bootstrap))
         .route("/api/panel/events", get(api::panel_events::events))
         .route(
             "/api/config",
@@ -360,6 +361,8 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/routing/profile", axum::routing::put(api::routing_workspace::put_profile))
         .route("/api/routing/sticky", get(api::routing_workspace::get_sticky))
         .route("/api/routing/sticky/clear", post(api::routing_workspace::clear_sticky))
+        .route("/api/routing/sticky/candidates", get(api::routing_workspace::get_sticky_candidates))
+        .route("/api/routing/sticky/rebind", post(api::routing_workspace::rebind_sticky))
         .route("/api/routing/replays", get(api::routing_workspace::get_replays))
         .route("/api/routing/flow", get(api::routing_flow::get_flow))
         .route("/api/routing/trace", get(api::routing_trace::get_trace))
@@ -662,6 +665,8 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/models/fingerprint/refresh", post(api::model_fingerprint::refresh_bank))
         .route("/api/models/fingerprint/challenges", post(api::model_fingerprint::generate_challenges))
         .route("/api/models/fingerprint/analyze", post(api::model_fingerprint::analyze))
+        .route("/api/models/fingerprint/records", get(api::model_fingerprint::list_records).post(api::model_fingerprint::save_record))
+        .route("/api/models/fingerprint/records/delete", post(api::model_fingerprint::delete_record))
         // ── AI 助手（侧边栏「AI 助手」页：对话 + 会话 + 页面内设置抽屉）──
         // 对话那条会**真打上游、消耗额度**（与 /v1/chat/completions、
         // /api/models/test 同一量级），设置那条写配置，三条一起挂 protected。
@@ -917,6 +922,10 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route(
             "/api/auto-continue",
             get(api::auto_continue::get_auto_continue).put(api::auto_continue::put_auto_continue),
+        )
+        .route(
+            "/api/safeguards",
+            get(api::safeguards::get_safeguards).put(api::safeguards::put_safeguards),
         )
         // ── 会话图片压缩（默认开）──
         // 与 /api/auto-continue 同一族（GET 读 / PUT 写、改的是发给上游的

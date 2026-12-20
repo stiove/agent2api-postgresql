@@ -26,6 +26,25 @@ impl<'a> ConfigRepository<'a> {
         Ok(ConfigSnapshot::from_rows(rows))
     }
 
+    pub(crate) async fn write_key(&self, key: &str, value: &Value) -> Result<(), String> {
+        let value = encode_config_entry(key, value)?;
+        let mut tx = self.pool.begin().await.map_err(config_error)?;
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(config_error)?;
+        sqlx::query(
+            "INSERT INTO agent2api.kv (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .map_err(config_error)?;
+        tx.commit().await.map_err(config_error)
+    }
+
     /// Replace only configuration rows. Reserved keys belong to other repositories.
     pub async fn replace(&self, raw: &Map<String, Value>) -> Result<(), String> {
         let values = raw

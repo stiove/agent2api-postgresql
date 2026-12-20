@@ -1300,6 +1300,8 @@ mod tests {
                             model: "model-a".into(),
                             included: true,
                             accounts: vec![acct_a.clone()],
+                            account_scope: None,
+                            excluded_accounts: Vec::new(),
                             account_order_mode: None,
                         }],
                     };
@@ -1319,6 +1321,8 @@ mod tests {
                             model: "model-b".into(),
                             included: true,
                             accounts: vec![acct_b.clone()],
+                            account_scope: None,
+                            excluded_accounts: Vec::new(),
                             account_order_mode: None,
                         }],
                     };

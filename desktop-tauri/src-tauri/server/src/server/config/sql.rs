@@ -169,7 +169,7 @@ pub(crate) fn import_conn(
 /// 与保留键相撞时**报错而不是静默跳过**：静默跳过会让用户改了设置却看不到效果；
 /// 报错至少能在日志里看到原因。这个分支在当前键集合下不可达（`db::schema`
 /// 模块头有逐项核对），留着是因为它一旦可达就是数据事故（覆盖别人的状态）。
-fn upsert(conn: &Connection, key: &str, value: &Value) -> Result<(), String> {
+pub(super) fn upsert(conn: &Connection, key: &str, value: &Value) -> Result<(), String> {
     let text = encode_config_entry(key, value)?;
     conn.execute(
         "INSERT INTO kv (key, value) VALUES (?1, ?2)
