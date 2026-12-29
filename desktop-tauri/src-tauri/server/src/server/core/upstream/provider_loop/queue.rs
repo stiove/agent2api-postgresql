@@ -113,6 +113,7 @@ pub(super) async fn attempt_queue(
     // 缓存因此不只省一次脱敏：429 记账与成功清理都从这里取真名，不必再解析一遍。
     let mut send_cache: HashMap<(&'static str, String, String, bool), SendBody<'_>> = HashMap::new();
     let mut last_error = None;
+    let mut context_failover_floor: Option<u64> = None;
 
     // 标签是必需的：下面「429 降级到下一个账号」发生在**内层发送循环**里，
     // 裸 `continue` 会回到内层（用同一个账号再发一次，正好是要避免的事）。
@@ -131,7 +132,7 @@ pub(super) async fn attempt_queue(
         }
         let mut target = match upstream::account_admission::select(
             service, provider_ids, &cooldown_keys, &tried_ids, ctx.pinned_account,
-            &conv_key, &ctx.routing, connections, ctx.telemetry,
+            &conv_key, &ctx.routing, context_failover_floor, connections, ctx.telemetry,
         ).await {
             Ok(target) => target,
             Err(error) => {
@@ -226,8 +227,10 @@ pub(super) async fn attempt_queue(
                     let mut error = error;
                     if upstream::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
                         &failed_target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
+                        note_context_failover(&mut context_failover_floor, &failed_target, &cooldown_keys, &error);
                         last_error = Some(error); continue 'accounts;
                     }
+                    ctx.telemetry.record_capture_error(&error, budget.used().max(tried_ids.len()), true);
                     return Err(error);
 
                 }
@@ -254,6 +257,20 @@ pub(super) async fn attempt_queue(
             ))
             .with_code("decision_unsupported_provider"));
         }
+        if ctx.tts {
+            return Err(GatewayError::with_status(
+                501,
+                "该提供商尚未声明语音合成能力（TTS），请改用自定义提供商的 Speech 协议",
+            )
+            .with_code("tts_not_supported"));
+        }
+        if ctx.transcription {
+            return Err(GatewayError::with_status(
+                501,
+                "该提供商尚未声明语音转写能力（ASR），请改用自定义提供商的 Transcription 协议",
+            )
+            .with_code("transcription_not_supported"));
+        }
         // 查表与租约登记原子完成；切换期间等待新执行体，不消耗上游重试预算。
         let ready = crate::server::core::providers::adapter::adapter_by_id_ready(&target.provider);
         let adapter_handle = if let Some(token) = ctx.telemetry.cancel_token() {
@@ -274,6 +291,8 @@ pub(super) async fn attempt_queue(
         let adapter = adapter_handle.as_ref();
         let provider_id = adapter.provider_id();
         let subscription_native = ctx.native.filter(|native| ctx.images.is_none()
+            && !ctx.tts
+            && !ctx.transcription
             && crate::server::core::providers::subscriptions::native_protocol(provider_id) == Some(native.protocol));
         // 没有「按家重置预算」这一步了：两份预算都在循环外开好、整份请求共用
         // （理由见上面的注释）。`provider_id` 仍然要取 —— 下面的发送体缓存、
@@ -337,7 +356,7 @@ pub(super) async fn attempt_queue(
                         );
                         return Err(cancellation::cancelled_error());
                     }
-                    if matches!(error.code.as_deref(), Some("plugin_busy" | "gateway_busy" | "account_busy" | "plugin_resource_limit"
+                    if matches!(error.code.as_deref(), Some("plugin_busy" | "gateway_busy" | "account_busy" | "account_queue_full" | "gateway_shutting_down" | "plugin_resource_limit"
                         | "plugin_protocol_error" | "plugin_trap" | "plugin_response_started" | "web_tools_invalid_request")) {
                         upstream::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
                         return Err(error);
@@ -363,8 +382,10 @@ pub(super) async fn attempt_queue(
                     let mut error = error;
                     if upstream::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
                         &failed_target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
+                        note_context_failover(&mut context_failover_floor, &failed_target, &cooldown_keys, &error);
                         last_error = Some(error); continue 'accounts;
                     }
+                    ctx.telemetry.record_capture_error(&error, budget.used().max(tried_ids.len()), true);
                     return Err(error);
 
                 }
@@ -480,7 +501,7 @@ pub(super) async fn attempt_queue(
         // **不算一次新尝试**（口径见 TelemetrySnapshot::attempts 的说明），
         // 若在循环里起头就会多出几条「同名同账号」的重复项。
         ctx.telemetry.note_attempt_started(provider_id, &attempt_account);
-        ctx.telemetry.note_attempt_proxy(target.proxy.as_ref());
+        ctx.telemetry.note_attempt_proxy(target.proxy.as_ref(), target.proxy.is_none() && !direct);
         // 代理回退提示：选路时记下的「代理不可用、本次直连」跟着这一轮走
         // （改造前它是一行运行日志，见 `with_proxy_notice`）
         if let Some(notice) = target.proxy_notice.as_deref() {
@@ -517,6 +538,9 @@ pub(super) async fn attempt_queue(
         })
         .await?
         else {
+            if let Some(error) = last_error.as_ref() {
+                note_context_failover(&mut context_failover_floor, &target, &cooldown_keys, error);
+            }
             continue 'accounts;
         };
         let response = sent.response;
@@ -579,8 +603,26 @@ pub(super) async fn attempt_queue(
         .await?
         {
             Some(outcome) => return Ok(outcome),
-            None => continue 'accounts,
+            None => {
+                if let Some(error) = last_error.as_ref() {
+                    note_context_failover(&mut context_failover_floor, &target, &cooldown_keys, error);
+                }
+                continue 'accounts;
+            }
         }
     }
     Err(GatewayError::with_status(500, "上游转发重试次数超限"))
+}
+
+fn note_context_failover(
+    floor: &mut Option<u64>,
+    target: &upstream::RouteTarget,
+    keys: &rotate::CooldownKeys<'_>,
+    error: &GatewayError,
+) {
+    if !error.routing_error.as_ref().is_some_and(|decision| decision.context_length_exceeded) {
+        return;
+    }
+    let failed_cap = rotate::declared_max_input_tokens_for_target(target, keys).unwrap_or(0);
+    *floor = Some(floor.map_or(failed_cap, |prev| prev.max(failed_cap)));
 }

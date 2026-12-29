@@ -62,13 +62,14 @@
 //! api/ 里的 handler 负责把 HTTP 输入转成 core 调用、再把结果转成响应。
 
 pub(crate) mod panel_events;
+pub(crate) mod account_error_semantics;
 pub mod account_order;
 pub mod account_warmup;
 pub mod advertisements;
 pub mod docs;
 pub(crate) mod kv_cache;
 pub mod accounts_list;
-mod account_order_balance;
+pub(crate) mod account_order_balance;
 pub mod account_store;
 // 本机 AI 客户端的接管注册表（「Agent」页）：客户端定义 + 配置读写
 pub mod agents;
@@ -98,6 +99,7 @@ pub(crate) mod title_routing;
 // 范围、密钥封装与自动同步的触发口径见该模块头
 pub mod cloud_sync;
 pub mod credential_maintenance;
+pub(crate) mod credit_expiry;
 pub mod credit_snapshots;
 pub mod daily_credit_burn;
 pub mod crypto;

@@ -133,6 +133,12 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 只在内存，重启后浏览器带着还在的 cookie 撞 401，而 401 又不清 cookie，
     // 现场表现为「同一把对不上任何登录的指纹反复出现几十次」。
     "panelAccessSessions",
+    // 面板登录防爆破与 IP 黑名单（server::access::ip_blacklist）：配置、当前封禁列表与递增记录。
+    "panelIpBlacklist",
+    // 全局 IP 白名单（server::access::ip_whitelist）：开关、生效范围、回环豁免与规则列表。
+    "panelIpWhitelist",
+    // 管理面板登录安全入口（server::access::safe_entry）：开关、自定义入口路径与通行令牌密钥。
+    "panelSafeEntry",
     // ALTCHA 机器人校验的 HMAC 密钥（server::altcha）：首次签发 challenge
     // 时生成并落库，只经 HMAC 使用、从不外发。属于「其它零散状态」，
     // 配置写入绝不能动它。
@@ -427,7 +433,10 @@ pub fn is_reserved(key: &str) -> bool {
 /// v49 引入 `log_cleared` 列后，请求日志的总数、分页、分项计数与 5 组下拉筛选
 /// `GROUP BY` 均附带 `WHERE log_cleared = 0`，将 `log_cleared` 作为尾列补入 13 个
 /// 请求日志索引，恢复纯覆盖索引扫描（零回表）并保持非 `log_cleared` 查询完全兼容。
-pub const SCHEMA_VERSION: i64 = 52;
+/// ── 版本 53：调试报文支持三档模式与真实错误尝试记录 ────────────
+/// `debug_traffic` 增加 `capture_mode`（`all` / `errors_only`）与
+/// `error_attempts`（JSON 数组，保存单次请求内捕获并去重的真实错误尝试原文及计数）。
+pub const SCHEMA_VERSION: i64 = 53;
 
 #[cfg(test)]
 pub(crate) fn create_snapshot_fixture(conn: &Connection, version: i64) -> rusqlite::Result<()> {
@@ -1200,8 +1209,34 @@ fn apply_version(
         50 => v50_upgrade_request_client_ip(conn),
         51 => v51_upgrade_report_perf(conn),
         52 => conn.execute_batch(include_str!("schema_v52_log_cleared_indexes.sql")),
+        53 => v53_upgrade_debug_traffic_error_attempts(conn),
         _ => Ok(()),
     }
+}
+
+/// 版本 53：为 `debug_traffic` 补齐 `capture_mode` 与 `error_attempts` 列，支持「仅错误」档按尝试捕获并去重。
+fn v53_upgrade_debug_traffic_error_attempts(conn: &Connection) -> rusqlite::Result<()> {
+    let has_capture_mode: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('debug_traffic') WHERE name = 'capture_mode'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_capture_mode == 0 {
+        conn.execute_batch(
+            "ALTER TABLE debug_traffic ADD COLUMN capture_mode TEXT NOT NULL DEFAULT 'all';",
+        )?;
+    }
+    let has_error_attempts: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('debug_traffic') WHERE name = 'error_attempts'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_error_attempts == 0 {
+        conn.execute_batch(
+            "ALTER TABLE debug_traffic ADD COLUMN error_attempts TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    Ok(())
 }
 
 /// 版本 51：为 `request_daily` 补齐 `client_ip_stats` 列并升级 `idx_requests_summary` 覆盖索引。

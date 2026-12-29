@@ -15,6 +15,7 @@ mod autoclaw;
 mod codar;
 pub(super) mod cookie_file;
 mod commandcode;
+pub(crate) mod declarative;
 mod doubao;
 mod dumate;
 mod kiro;
@@ -109,20 +110,30 @@ pub(super) fn candidate(provider: &str, id: &str) -> Option<Value> {
     )
 }
 
-pub(super) fn authorize(context: &Context) -> Result<(), proto::WireError> {
-    context.permission("desktop.credentials.v1")?;
+fn has_legacy(context: &Context) -> bool {
     let provider = &context.shared.options.provider;
-    if helper(provider).is_none_or(|id| {
-        !context
-            .shared
-            .options
-            .manifest
-            .helpers
-            .iter()
-            .any(|value| value == id)
-    }) {
+    context.shared.options.allows("desktop.credentials.v1")
+        && helper(provider).is_some_and(|id| {
+            context
+                .shared
+                .options
+                .manifest
+                .helpers
+                .iter()
+                .any(|value| value == id)
+        })
+}
+
+fn has_declarative(context: &Context) -> bool {
+    context.shared.options.allows(declarative::CAPABILITY)
+        && context.shared.options.manifest.desktop_credentials.is_some()
+}
+
+pub(super) fn authorize(context: &Context) -> Result<(), proto::WireError> {
+    if !has_legacy(context) && !has_declarative(context) {
         return Err(invalid());
     }
+    let provider = &context.shared.options.provider;
     if context.desktop_selected {
         return Ok(());
     }
@@ -164,28 +175,56 @@ pub(super) async fn raccoon_refresh(context: &mut Context, params: &Value) -> Re
 
 pub(super) async fn invoke(context: &Context, params: &Value) -> Result<Value, proto::WireError> {
     let before = account_snapshot(context)?;
-    if params.as_object().is_none_or(|fields| !fields.is_empty()) {
-        return Err(invalid());
-    }
-    let provider = context.shared.options.provider.clone();
-    // Kiro 已保存的只读关联固定到宿主原账号来源，不能被后来出现的另一客户端挤掉。
-    // 来源不收插件参数；显式导入仍按官方固定来源顺序读取。
-    let kiro_source = if provider == "kiro" {
-        before.as_ref().map(|record| {
-            record["secret"]["source"].as_str().unwrap_or("").to_string()
-        })
-    } else {
-        None
-    };
-    let result = crate::server::core::blocking::run(move || {
-        if provider == "kiro" {
-            kiro::read_source(kiro_source.as_deref().unwrap_or("kiro"))
-        } else {
-            read(&provider)
+    let fields = params.as_object().ok_or_else(invalid)?;
+    let source_id = match fields.len() {
+        0 => None,
+        1 => {
+            let value = fields.get("sourceId").and_then(Value::as_str).ok_or_else(invalid)?;
+            if value.is_empty() || value.len() > 64 {
+                return Err(invalid());
+            }
+            Some(value.to_string())
         }
-    })
+        _ => return Err(invalid()),
+    };
+    let use_declarative = source_id.is_some() || !has_legacy(context);
+    let result = if use_declarative {
+        if !has_declarative(context) {
+            return Err(invalid());
+        }
+        let declaration = context
+            .shared
+            .options
+            .manifest
+            .desktop_credentials
+            .clone()
+            .ok_or_else(invalid)?;
+        crate::server::core::blocking::run(move || {
+            declarative::read_declaration(&declaration, source_id.as_deref())
+        })
         .await
-        .map_err(|_| invalid())?;
+        .map_err(|_| invalid())?
+    } else {
+        let provider = context.shared.options.provider.clone();
+        // Kiro 已保存的只读关联固定到宿主原账号来源，不能被后来出现的另一客户端挤掉。
+        // 来源不收插件参数；显式导入仍按官方固定来源顺序读取。
+        let kiro_source = if provider == "kiro" {
+            before.as_ref().map(|record| {
+                record["secret"]["source"].as_str().unwrap_or("").to_string()
+            })
+        } else {
+            None
+        };
+        crate::server::core::blocking::run(move || {
+            if provider == "kiro" {
+                kiro::read_source(kiro_source.as_deref().unwrap_or("kiro"))
+            } else {
+                read(&provider)
+            }
+        })
+        .await
+        .map_err(|_| invalid())?
+    };
     if account_snapshot(context)? != before {
         return Err(proto::WireError::with_code(
             "本机账号在读取期间已变化，请重新发起操作",
@@ -485,4 +524,120 @@ pub(super) fn text<'a>(
 
 pub(super) fn invalid() -> proto::WireError {
     proto::WireError::with_code("本机客户端登录态不可读、未登录或格式不支持，请先在官方客户端登录，或改用网页登录和手工凭据", "desktop_credentials_unavailable")
+}
+
+
+/// 支持在远端模式下由桌面客户端直接读取本机快照、再通过文件文本通道上传到远端网关的提供商。
+/// 仅纳入导入后不依赖本机实时文件的快照型提供商（如 WorkBuddy、Command Code、豆包工作、百度搭子、QuWork）。
+pub(crate) const REMOTE_SNAPSHOT_PROVIDERS: &[&str] = &[
+    "workbuddy",
+    "workbuddy-intl",
+    "commandcode",
+    "doubaowork",
+    "dumate",
+    "quwork",
+];
+
+fn declarative_remote_declaration(provider: &str) -> Option<declarative::Declaration> {
+    let options = super::super::host_for_provider(provider)?.options.wasm.clone()?;
+    if !options.allows(declarative::CAPABILITY) {
+        return None;
+    }
+    options
+        .manifest
+        .desktop_credentials
+        .as_ref()
+        .filter(|declaration| declaration.remote_snapshot)
+        .cloned()
+}
+
+pub(crate) fn supports_remote_snapshot(provider: &str) -> bool {
+    REMOTE_SNAPSHOT_PROVIDERS.contains(&provider) || declarative_remote_declaration(provider).is_some()
+}
+
+fn remote_snapshot_file_name(provider: &str) -> Option<&'static str> {
+    match provider {
+        "workbuddy" => Some("workbuddy-desktop.info"),
+        "workbuddy-intl" => Some("workbuddy-desktop-ai.info"),
+        "commandcode" => Some("commandcode-auth.json"),
+        "doubaowork" => Some("doubaowork-desktop.json"),
+        "dumate" => Some("dumate-auth.json"),
+        "quwork" => Some("quwork-desktop.json"),
+        _ => None,
+    }
+}
+
+fn remote_snapshot_unavailable(provider: &str, error: proto::WireError) -> proto::WireError {
+    if error.code.as_deref() != Some("desktop_credentials_unavailable") {
+        return error;
+    }
+    let message = match provider {
+        "workbuddy" => "WorkBuddy 本机登录态不可读，请先在官方客户端登录，或改用网页登录和 JSON 导入",
+        "workbuddy-intl" => "WorkBuddy 国际版本机登录态不可读，请先在官方国际版客户端登录，或改用官方授权和 JSON 导入",
+        _ => return error,
+    };
+    proto::WireError::with_code(message, "desktop_credentials_unavailable")
+}
+
+/// 在桌面端本机读取一次性登录态快照文本，供远端模式上传给远端网关的 `account.normalize`（FileText）。
+pub(crate) fn read_remote_snapshot(provider: &str) -> Result<(String, String), proto::WireError> {
+    if let Some(file_name) = remote_snapshot_file_name(provider) {
+        let value = read(provider).map_err(|error| remote_snapshot_unavailable(provider, error))?;
+        let content = if provider == "doubaowork" {
+            serde_json::to_string(&value).map_err(|_| invalid())?
+        } else {
+            value["content"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(invalid)?
+        };
+        if content.trim().is_empty() || content.len() > 256 * 1024 {
+            return Err(invalid());
+        }
+        return Ok((content, file_name.to_string()));
+    }
+    let Some(declaration) = declarative_remote_declaration(provider) else {
+        return Err(proto::WireError::with_code(
+            "当前提供商不支持在远端模式下导入本机客户端登录态",
+            "desktop_remote_import_unsupported",
+        ));
+    };
+    let value = declarative::read_declaration(&declaration, None)?;
+    let content = value["content"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(invalid)?;
+    if content.trim().is_empty() || content.len() > 256 * 1024 {
+        return Err(invalid());
+    }
+    Ok((content, format!("{provider}-desktop.json")))
+}
+
+#[cfg(test)]
+mod remote_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn remote_snapshot_allowlist_covers_snapshot_providers_only() {
+        for provider in ["workbuddy", "workbuddy-intl", "commandcode", "doubaowork", "dumate", "quwork"] {
+            assert!(supports_remote_snapshot(provider), "{provider} should be supported");
+            assert!(remote_snapshot_file_name(provider).is_some());
+        }
+        for provider in ["catpaw", "autoclaw", "autoclaw-intl", "raccoon", "kiro", "astudio", "cline-free", "unknown"] {
+            assert!(!supports_remote_snapshot(provider), "{provider} should not be supported");
+            let err = read_remote_snapshot(provider).unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("desktop_remote_import_unsupported"));
+        }
+    }
+
+    #[test]
+    fn remote_snapshot_unavailable_preserves_workbuddy_guidance() {
+        let err = remote_snapshot_unavailable("workbuddy", invalid());
+        assert!(err.message.contains("WorkBuddy"));
+        let err_intl = remote_snapshot_unavailable("workbuddy-intl", invalid());
+        assert!(err_intl.message.contains("WorkBuddy 国际版"));
+        let specific = proto::WireError::with_code("custom reason", "desktop_credentials_v20_unsupported");
+        let kept = remote_snapshot_unavailable("doubaowork", specific);
+        assert_eq!(kept.message, "custom reason");
+    }
 }

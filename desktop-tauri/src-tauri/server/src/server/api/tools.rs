@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, Extensions, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
@@ -34,7 +34,9 @@ fn text_field<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> &'a 
 /// 分端口形态（`panel_port` 有值）下面板与网关不在同一端口：管理请求来自面板
 /// 端口，但 Skill / MCP 要访问的是网关端口，所以把 Host 里的端口换成
 /// `state.port` 再拼。单端口形态原样使用 Host（保留反代映射的域名与端口）。
-fn base_url(headers: &HeaderMap, state: &ServerState) -> String {
+fn base_url(headers: &HeaderMap, extensions: &Extensions, state: &ServerState) -> String {
+    let peer = crate::server::trusted_proxies::peer_from_extensions(extensions);
+    let native_tls = crate::server::trusted_proxies::native_tls_from_extensions(extensions);
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -42,11 +44,7 @@ fn base_url(headers: &HeaderMap, state: &ServerState) -> String {
         .map(str::to_string)
         .unwrap_or_else(|| format!("127.0.0.1:{}", state.port));
     let host = if state.panel_port.is_some() { with_port(&host, state.port) } else { host };
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| *value == "https")
-        .unwrap_or("http");
+    let scheme = crate::server::trusted_proxies::resolve_request_scheme(peer, headers, native_tls);
     format!("{scheme}://{host}")
 }
 
@@ -179,7 +177,7 @@ pub async fn put_selection(body: Bytes) -> Response {
 
 /// PUT /api/tools/providers/{provider} `{api_key?, account_id?, enabled?, max_results?}`
 pub async fn put_provider(State(state): State<ServerState>, Path(provider): Path<String>, body: Bytes) -> Response {
-    if !tool_services::is_search_provider(&provider) {
+    if !tool_services::is_known_provider(&provider) {
         return errors::management_error(400, "未知的搜索提供商");
     }
     let payload = match parse_body(&body) {
@@ -243,7 +241,7 @@ pub async fn delete_provider_key(Path(provider): Path<String>) -> Response {
 pub async fn test_provider(
     State(state): State<ServerState>, Path(provider): Path<String>, Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if !tool_services::is_search_provider(&provider) {
+    if !tool_services::is_known_provider(&provider) {
         return errors::management_error(400, "未知的搜索提供商");
     }
     let key_id = query.get("key_id").map(String::as_str).filter(|id| !id.trim().is_empty());
@@ -251,8 +249,13 @@ pub async fn test_provider(
     if !matches!(operation, "search" | "fetch") {
         return errors::management_error(400, "operation 必须是 search 或 fetch");
     }
-    if tool_services::is_account_provider(&provider) && (key_id.is_some() || operation == "fetch") {
-        return errors::management_error(400, "已有账号搜索不支持密钥检查或网页抓取");
+    if tool_services::is_account_provider(&provider) {
+        if key_id.is_some() {
+            return errors::management_error(400, "已有账号来源不支持密钥检查");
+        }
+        if operation == "fetch" && !tool_services::is_account_fetch_provider(&provider) {
+            return errors::management_error(400, "该提供商暂不支持账号网页抓取");
+        }
     }
     ok_json(tool_services::test_provider(state.store(), &provider, key_id, operation).await)
 }
@@ -382,12 +385,17 @@ pub async fn install_targets(Query(query): Query<HashMap<String, String>>) -> Re
 }
 
 /// GET /api/tools/install-info?service=web-search
-pub async fn install_info(State(state): State<ServerState>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Response {
+pub async fn install_info(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     let service = query.get("service").map(String::as_str).unwrap_or("");
     if !tool_services::is_service(service) {
         return errors::management_error(400, "未知的工具服务");
     }
-    let base = base_url(&headers, &state);
+    let base = base_url(&headers, &extensions, &state);
     if let Some(custom) = tool_services::custom_mcp::find(service) {
         return ok_json(json!({
             "base_url": base,
@@ -509,7 +517,12 @@ fn outcomes_json(outcomes: Vec<tool_services::InstallOutcome>) -> Value {
 }
 
 /// POST /api/tools/install-skill `{service_id?, api_key_id?, variant?, clients}`
-pub async fn install_skill(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn install_skill(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
     let payload = match parse_body(&body) {
         Ok(value) => value,
         Err(error) => return errors::management_error(400, error.message),
@@ -549,7 +562,7 @@ pub async fn install_skill(State(state): State<ServerState>, headers: HeaderMap,
     let outcomes = tool_services::install_skill(
         service,
         variant,
-        &base_url(&headers, &state),
+        &base_url(&headers, &extensions, &state),
         &key,
         &clients,
     );
@@ -557,7 +570,12 @@ pub async fn install_skill(State(state): State<ServerState>, headers: HeaderMap,
 }
 
 /// POST /api/tools/install-mcp `{service_id, mode?, api_key_id, clients}`
-pub async fn install_mcp(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn install_mcp(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
     let payload = match parse_body(&body) {
         Ok(value) => value,
         Err(error) => return errors::management_error(400, error.message),
@@ -605,7 +623,7 @@ pub async fn install_mcp(State(state): State<ServerState>, headers: HeaderMap, b
         };
         Some(tool_services::ImageBridgeOptions { output_directory: text_field(object, "output_directory").into(), reference_directories })
     } else { None };
-    let base = base_url(&headers, &state);
+    let base = base_url(&headers, &extensions, &state);
     let service = service.to_string();
     let mode = mode.to_string();
     let outcomes = match crate::server::core::blocking::run(move || tool_services::install_mcp(

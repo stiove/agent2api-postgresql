@@ -43,6 +43,8 @@ type UpstreamRow = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     bool,
+    Vec<u8>,
+    Vec<u8>,
 );
 
 impl<'a> TrafficRepository<'a> {
@@ -57,6 +59,13 @@ impl<'a> TrafficRepository<'a> {
         let headers = entry.request_headers.to_string();
         let body = entry.request_body.to_string();
         let response_headers = entry.response_headers.as_ref().map(Value::to_string);
+        let capture_mode = if entry.capture_mode.trim().is_empty() {
+            "all".to_owned()
+        } else {
+            entry.capture_mode.clone()
+        };
+        let error_attempts = serde_json::to_string(&entry.error_attempts)
+            .map_err(|_| "Could not serialize PostgreSQL traffic error attempts".to_owned())?;
         let size = body_size(&[
             &entry.id,
             &entry.url,
@@ -65,20 +74,24 @@ impl<'a> TrafficRepository<'a> {
             &body,
             response_headers.as_deref().unwrap_or(""),
             entry.response_body.as_deref().unwrap_or(""),
+            &capture_mode,
+            &error_attempts,
         ])?;
 
         let mut tx = begin_request_transaction(self.pool).await?;
         sqlx::query(
             "INSERT INTO agent2api.debug_traffic
                  (id, ts, url, provider, request_headers, request_body,
-                  status, response_headers, response_body, truncated, size)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                  status, response_headers, response_body, truncated, size,
+                  capture_mode, error_attempts)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (id) DO UPDATE SET
                  ts = EXCLUDED.ts, url = EXCLUDED.url, provider = EXCLUDED.provider,
                  request_headers = EXCLUDED.request_headers, request_body = EXCLUDED.request_body,
                  status = EXCLUDED.status, response_headers = EXCLUDED.response_headers,
                  response_body = EXCLUDED.response_body, truncated = EXCLUDED.truncated,
-                 size = EXCLUDED.size",
+                 size = EXCLUDED.size, capture_mode = EXCLUDED.capture_mode,
+                 error_attempts = EXCLUDED.error_attempts",
         )
         .bind(entry.id.as_bytes())
         .bind(entry.ts)
@@ -91,6 +104,8 @@ impl<'a> TrafficRepository<'a> {
         .bind(entry.response_body.as_deref().map(str::as_bytes))
         .bind(entry.truncated)
         .bind(size)
+        .bind(capture_mode.as_bytes())
+        .bind(error_attempts.as_bytes())
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?;
@@ -110,7 +125,8 @@ impl<'a> TrafficRepository<'a> {
     pub async fn upstream(&self, id: &str) -> Result<Option<TrafficEntry>, String> {
         let row = sqlx::query_as::<_, UpstreamRow>(
             "SELECT id, ts, url, provider, request_headers, request_body,
-                    status, response_headers, response_body, truncated
+                    status, response_headers, response_body, truncated,
+                    capture_mode, error_attempts
              FROM agent2api.debug_traffic WHERE id = $1",
         )
         .bind(id.as_bytes())
@@ -243,7 +259,11 @@ fn decode_upstream(row: UpstreamRow) -> Result<TrafficEntry, String> {
         response_headers,
         response_body,
         truncated,
+        capture_mode,
+        error_attempts,
     ) = row;
+    let capture_mode = decode_text(capture_mode)?;
+    let capture_mode = if capture_mode.trim().is_empty() { "all".to_owned() } else { capture_mode };
     Ok(TrafficEntry {
         id: decode_text(id)?,
         ts,
@@ -256,6 +276,8 @@ fn decode_upstream(row: UpstreamRow) -> Result<TrafficEntry, String> {
             .and_then(|headers| serde_json::from_slice(&headers).ok()),
         response_body: response_body.map(decode_text).transpose()?,
         truncated,
+        capture_mode,
+        error_attempts: serde_json::from_slice(&error_attempts).unwrap_or_default(),
     })
 }
 

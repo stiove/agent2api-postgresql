@@ -105,7 +105,9 @@ fn verify_presented_key(presented: Option<&str>, client: &str) -> Result<ModelAc
         GatewayError::with_status(401, "模型调用必须选择并携带 API Key，请先在「网关 Key」页创建并启用一把 Key")
             .with_code("model_api_key_required")
     })?;
-    let (scope, key_source, identity) = if config::parse::env_api_key_value().as_deref() == Some(key) {
+    let (scope, key_source, identity) = if config::parse::env_api_key_value()
+        .is_some_and(|env| crate::server::access::constant_time_eq(env.as_bytes(), key.as_bytes()))
+    {
         (None, None, ApiKeyIdentity { source: "env".to_string(), ..Default::default() })
     } else {
         let (scope, source) = config::model_key_source::authenticate_key(key).map_err(|err| match err {
@@ -168,7 +170,35 @@ pub async fn models(
 }
 
 pub async fn list_keys() -> axum::response::Response {
-    crate::server::http::ok_json(json!({ "keys": key_choices() }))
+    crate::server::http::ok_json(json!({
+        "keys": key_choices(),
+        "routingGroups": routing_group_choices(),
+    }))
+}
+
+pub fn routing_group_choices() -> Vec<Value> {
+    config::routing_profiles()
+        .groups
+        .values()
+        .map(|group| {
+            let members: Vec<Value> = group
+                .members
+                .iter()
+                .filter(|member| member.included)
+                .map(|member| {
+                    json!({
+                        "provider": member.provider,
+                        "model": member.model,
+                    })
+                })
+                .collect();
+            json!({
+                "id": group.id,
+                "model": group.model,
+                "members": members,
+            })
+        })
+        .collect()
 }
 
 pub fn key_choices() -> Vec<Value> {
@@ -190,7 +220,13 @@ pub fn key_choices() -> Vec<Value> {
             "source": "env",
             "enabled": true,
             "allowedProviders": [],
+            "allowedAccounts": [],
+            "allowedRoutingGroups": [],
             "allowedModels": [],
+            "providerListMode": "allow",
+            "accountListMode": "allow",
+            "routingGroupListMode": "allow",
+            "modelListMode": "allow",
             "usageLimit": null,
             "maxConcurrent": null,
         }));

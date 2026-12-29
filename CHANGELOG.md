@@ -1,6 +1,17 @@
 # Agent2API PostgreSQL 更新历史
 
-按北京时间记录二开版本的主要改动。文中的 v17、v18 和 v19 指网关管理的 PostgreSQL 应用表结构版本。
+按北京时间记录二开版本的主要改动。文中的 v17、v18、v19 和 v20 指网关管理的 PostgreSQL 应用表结构版本。
+
+## 3.7.8-pg-stiove0.6
+
+2026-12-29
+
+- 跟进上游 Agent2API v3.7.8（含 v3.7.5–v3.7.7）：新增管理面板安全入口、管理员改名、全局 IP 白名单与 Fail2ban 风格 IP 黑名单、三档调试报文模式、账号 FIFO 排队与耗时瀑布图、流式心跳与超时处理、密钥筛选、积分过期与用量拆分报表、语音转写与语音合成、Antigravity 独立多开、插件 ZIP 导出/导入与版本兼容预检、模型测试后台任务、表格冻结窗格与列宽交互优化，以及网关 Key 与核心配置防误删保护。
+- PG 表结构从 v19 升到 v20：`debug_traffic` 新增 `capture_mode`、`error_attempts` 列；`account_credit_snapshots` 与 `account_credit_daily` 新增 `credit_expired` 列。启动时自动迁移，可沿用旧版 Compose 数据库直接升级。
+- 安全与入口配置适配 PG：IP 黑白名单、安全入口与管理会话等持久化到 PG KV；配置写入与 `write_key_and_remove` 走 PG `ConfigStore` 并排除受保护 Key，避免误清空配置。
+- 调试流量与积分报表适配 PG：`debug_traffic` 写入和读取新列；PG 积分报表输出 `creditExpired` / `totalCreditExpired` 并按活跃用户当日成功用量判定积分过期状态。
+- 兼容冷恢复：支持将 schema v17–v19 的 PG 面板归档恢复到 v20 数据库，新增列由数据库默认值补齐；新增 v19 归档恢复到 v20 的集成测试。
+- 隔离环境验证：默认 feature 下 lib 单测 1524 项全部通过、二进制 check 通过；启用 `postgres-backend` 并配合一次性 PostgreSQL fixture 运行时 1561 项测试全部通过（含 v20 与 v19→v20 冷恢复）；前端产物重建零差异。
 
 ## 3.7.4-pg-stiove0.5
 

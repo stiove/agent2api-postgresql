@@ -2,7 +2,7 @@ import { t } from '../i18n'
 import type { Method } from './add-account-dynamic-fields'
 import type { ProxyPayload } from './accounts-proxy-form'
 import {
-  accountCountOf, closeAddModals, describeError, normalizeLoginResult, postAccount, saveAccountProxySelection, shared, toast,
+  closeAddModals, describeError, normalizeLoginResult, postAccount, saveAccountProxySelection, shared, toast,
 } from './add-account-bridge'
 import { accountImportNotice } from '../../../ui-shared/account-import-result'
 import {
@@ -254,9 +254,7 @@ export function resolveBatchImportItems(
 }
 
 export async function finalizeBatchImport({
-  provider,
   label,
-  wasFirstAccount,
   itemsCount,
   uploads,
   outcome,
@@ -264,9 +262,7 @@ export async function finalizeBatchImport({
   onPartialFailure,
   onAllFailed,
 }: {
-  provider: string
   label: string
-  wasFirstAccount: boolean
   itemsCount: number
   uploads: CredentialUploadItem[]
   outcome: BatchImportOutcome
@@ -281,15 +277,6 @@ export async function finalizeBatchImport({
       closeAddModals()
       await shared().wbApp?.refresh?.()
       toast(summary.message, summary.tone)
-      if (wasFirstAccount) {
-        shared().wbModelsFetchModal?.open?.({
-          providerId: provider,
-          custom: false,
-          name: label || provider,
-          autoFetch: true,
-          onRefreshed: () => { void shared().wbModelsPanel?.load?.({ force: true }) },
-        })
-      }
       return
     }
     const remaining = uploads.filter(item => outcome.failedUploadIds.has(item.id))
@@ -306,8 +293,4 @@ export async function finalizeBatchImport({
   } else {
     onAllFailed(summary.message, [])
   }
-}
-
-export function isProviderFirstAccount(provider: string): boolean {
-  return accountCountOf(provider) === 0
 }

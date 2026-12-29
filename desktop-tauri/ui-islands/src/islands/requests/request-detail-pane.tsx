@@ -30,7 +30,7 @@ export type AttemptDetail = {
   account?: string
   status?: number | string | null
   error?: unknown
-  retries?: { reason?: unknown; delayMs?: unknown }[]
+  retries?: { reason?: unknown; status?: unknown; delayMs?: unknown; error?: unknown }[]
   errorPolicy?: import('../../../../ui-shared/routing-errors-types').ErrorPolicyRecord
   notice?: unknown
   bodyBytes?: unknown
@@ -85,6 +85,14 @@ export type RequestRow = {
   privacyHits?: PrivacyHit[]
   route?: unknown
   isTest?: boolean
+  phase?: string
+  phaseElapsedMs?: number | null
+  phaseStartedAt?: number | null
+  queueKind?: string
+  queuePosition?: number | null
+  queueTotal?: number | null
+  queueWaitMs?: number | null
+  queueReason?: string
   client?: string
   clientLabel?: string
   clientEvidence?: ClientEvidence
@@ -267,7 +275,11 @@ function AttemptCard({ item, index, runningReq }: { item: AttemptDetail; index: 
   const notice = [String(item?.notice ?? '').trim(), errorPolicyDescription(item?.errorPolicy, t)].filter(Boolean).join(' · ')
   const body = fmtBodyBytes(item?.bodyBytes)
   const proxyDisplay = item?.proxyLabel
-    || (item?.proxyMode === 'direct' ? t('系统直连') : item?.proxyAddr || '')
+    || (item?.proxyMode === 'system'
+      ? t('系统代理')
+      : item?.proxyMode === 'direct'
+        ? t('系统直连')
+        : item?.proxyAddr || '')
   const hasMeta = Boolean(body.text || retries.length > 0 || notice || item?.proxyAddr)
 
   return (
@@ -340,6 +352,11 @@ function AttemptCard({ item, index, runningReq }: { item: AttemptDetail; index: 
       {retriesOpen && retries.length > 0 ? (
         <div className='req-detail-retry-box'>
           {retries.map((retry, idx) => {
+            const reason = String(retry?.reason || '').trim()
+            const rawError = String(retry?.error ?? '').trim()
+            const retryError = rawError && rawError !== reason ? rawError : ''
+            const status = Number(retry?.status)
+            const hasStatus = retry?.status !== null && retry?.status !== undefined && Number.isFinite(status)
             const delayMs = Number(retry?.delayMs)
             const delay = Number.isFinite(delayMs) && delayMs > 0
               ? (delayMs >= 1000
@@ -347,12 +364,24 @@ function AttemptCard({ item, index, runningReq }: { item: AttemptDetail; index: 
                   : t('{n}毫秒后重试', { n: Math.round(delayMs) }))
               : ''
             return (
-              <div key={idx} className='flex items-baseline justify-between gap-2'>
-                <span className='min-w-0 break-words'>
-                  {t('第 {n} 次：{reason}', { n: idx + 1, reason: String(retry?.reason || t('未知原因')) })}
-                </span>
-                {delay ? (
-                  <span className='shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums'>{delay}</span>
+              <div key={idx} className='flex flex-col gap-1'>
+                <div className='flex items-baseline justify-between gap-2'>
+                  <span className='min-w-0 break-words'>
+                    {t('第 {n} 次：{reason}', { n: idx + 1, reason: reason || t('未知原因') })}
+                    {hasStatus ? (
+                      <span className='ml-1.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
+                        {`HTTP ${String(status)}`}
+                      </span>
+                    ) : null}
+                  </span>
+                  {delay ? (
+                    <span className='shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums'>{delay}</span>
+                  ) : null}
+                </div>
+                {retryError ? (
+                  <div className='text-[11.5px] leading-snug text-destructive break-words [overflow-wrap:anywhere]'>
+                    {retryError}
+                  </div>
                 ) : null}
               </div>
             )
@@ -423,6 +452,7 @@ export function RequestRoutePane({ row }: { row: RequestRow & { route: RouteDeci
 function localRootKindLabel(kind?: string): string {
   switch (kind) {
     case 'desktop': return t('桌面版')
+    case 'desktop_isolated': return t('多开窗口')
     case 'insiders': return t('Insiders 版')
     case 'cli': return 'CLI (agy)'
     case 't3_acp': return 'T3 Code ACP'
@@ -434,7 +464,7 @@ function localRootKindLabel(kind?: string): string {
 }
 
 function resolveProxySummary(row: RequestRow, details: AttemptDetail[]): {
-  mode: 'account' | 'global' | 'direct' | 'unknown'
+  mode: 'account' | 'global' | 'system' | 'direct' | 'unknown'
   badgeLabel: string
   badgeVariant: 'info' | 'success' | 'outline'
   name: string
@@ -454,9 +484,20 @@ function resolveProxySummary(row: RequestRow, details: AttemptDetail[]): {
     ? 'account'
     : latest?.proxyMode === 'global'
       ? 'global'
-      : latest?.proxyMode === 'direct'
-        ? 'direct'
-        : 'unknown'
+      : latest?.proxyMode === 'system'
+        ? 'system'
+        : latest?.proxyMode === 'direct'
+          ? 'direct'
+          : 'unknown'
+  if (mode === 'system') {
+    return {
+      mode: 'system',
+      badgeLabel: t('系统代理'),
+      badgeVariant: 'success',
+      name: latest?.proxyLabel || t('系统代理'),
+      addr: latest?.proxyAddr || t('跟随系统'),
+    }
+  }
   if (mode === 'direct') {
     return {
       mode: 'direct',
@@ -565,10 +606,17 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
     : speedInfo
       ? speedDetailHint(speedInfo, fmtDuration, fmtTokens)
       : ''
+  const queueWaitMs = Number(
+    row.queueWaitMs ?? (isPlainObject(row.route) ? row.route.localQueueWaitMs : 0),
+  ) || 0
+  const queueText = queueWaitMs > 0 ? t('排队 {time}', { time: fmtDurationCompact(queueWaitMs) }) : ''
   const durMain = running ? fmtElapsed(row.ts) : fmtDurationCompact(row.durationMs)
   const durSub = running
-    ? t('进行中')
+    ? (row.phase === 'queued' && row.queueKind === 'local' && Number(row.queuePosition) > 0
+        ? t('排队中 · 第{pos}位', { pos: Math.floor(Number(row.queuePosition)) })
+        : t('进行中'))
     : [
+        queueText,
         firstResp !== '—' ? t('首响 {time}', { time: firstResp }) : '',
         speed,
       ].filter(Boolean).join(' · ')
@@ -669,7 +717,7 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
           </span>
 
           <div className='req-detail-flow-node'>
-            <span className={cn('req-detail-proxy-badge', proxyInfo.mode === 'account' || proxyInfo.mode === 'global' ? 'is-proxy' : 'is-direct')}>
+            <span className={cn('req-detail-proxy-badge', proxyInfo.mode === 'account' || proxyInfo.mode === 'global' || proxyInfo.mode === 'system' ? 'is-proxy' : 'is-direct')}>
               {proxyInfo.mode === 'direct' ? t('直') : proxyInfo.mode === 'unknown' ? '—' : t('代')}
             </span>
             <div className='min-w-0 flex-1'>

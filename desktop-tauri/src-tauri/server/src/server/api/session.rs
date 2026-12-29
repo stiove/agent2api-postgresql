@@ -34,7 +34,6 @@ use axum::extract::{Json, OriginalUri, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::server::api::health::UNCONFIGURED_REASON;
 use crate::server::config;
@@ -148,7 +147,7 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         "providerIconsRev": provider_icons_rev,
         "pluginStartup": plugin_startup,
     });
-    let rev = session_revision(&payload, include_models);
+    let rev = session_revision(&mut payload, include_models);
     if icons_unchanged && expected_rev.as_deref() == Some(rev.as_str()) {
         return ok_json(json!({ "unchanged": true, "rev": rev }));
     }
@@ -161,22 +160,35 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
     ok_json(payload)
 }
 
-fn session_revision(payload: &Value, include_models: bool) -> String {
-    let mut canonical = payload.clone();
-    if let Some(startup) = canonical.get_mut("pluginStartup").and_then(Value::as_object_mut) {
-        startup.remove("now");
-    }
-    if let Some(sorting) = canonical
+fn session_revision(payload: &mut Value, include_models: bool) -> String {
+    // 原地暂存两个易变时间戳，避免为计算哈希克隆整份会话对象及分配大字符串。
+    let startup_now = payload
+        .get_mut("pluginStartup")
+        .and_then(Value::as_object_mut)
+        .and_then(|startup| startup.remove("now"));
+    let sorting_updated_at = payload
         .get_mut("accounts")
         .and_then(|accounts| accounts.get_mut("sorting"))
         .and_then(Value::as_object_mut)
-    {
-        sorting.remove("updatedAt");
+        .and_then(|sorting| sorting.remove("updatedAt"));
+    let digest = crate::server::http::sha256_json_hex(
+        if include_models { b"m1" } else { b"m0" },
+        payload,
+    );
+    if let Some(now) = startup_now {
+        if let Some(startup) = payload.get_mut("pluginStartup").and_then(Value::as_object_mut) {
+            startup.insert("now".to_string(), now);
+        }
     }
-    let mut hasher = Sha256::new();
-    hasher.update(if include_models { b"m1" } else { b"m0" });
-    hasher.update(canonical.to_string().as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
+    if let Some(ts) = sorting_updated_at {
+        if let Some(sorting) = payload
+            .get_mut("accounts")
+            .and_then(|accounts| accounts.get_mut("sorting"))
+            .and_then(Value::as_object_mut)
+        {
+            sorting.insert("updatedAt".to_string(), ts);
+        }
+    }
     digest[..16].to_string()
 }
 
@@ -393,16 +405,10 @@ async fn read_login_methods(
             sms.validate()?;
             if let Some(challenge) = &sms.challenge {
                 if crate::server::core::plugin_host::wasm::owns(adapter.provider_id()) {
-                    let allowed = match challenge {
-                        crate::server::core::login::sms::Challenge::Alicom4 { .. } => {
-                            crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "login.sms.alicom4.v1")
-                                || crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "login.captcha.alicom4.v1")
-                        }
-                        crate::server::core::login::sms::Challenge::Aliyun { .. } => {
-                            crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "login.captcha.aliyun.v1")
-                        }
-                        _ => false,
-                    };
+                    let allowed = challenge.supports_initial()
+                        && challenge.allowed_by(|cap| {
+                            crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), cap)
+                        });
                     if !allowed {
                         return Err(GatewayError::with_status(502, "插件未声明短信人机验证能力"));
                     }
@@ -456,13 +462,17 @@ async fn read_login_methods(
                 return Err(GatewayError::with_status(502, "插件凭据文件声明无效"));
             }
         }
+        let has_desktop_credentials =
+            crate::server::core::plugin_host::wasm::has_desktop_credentials_capability(
+                adapter.provider_id(),
+            );
         if method.local_only && method.browser_mode.as_deref() == Some("none")
-            && crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "desktop.credentials.v1") {
+            && has_desktop_credentials {
             method.kind = LoginMethodType::Desktop;
         }
         if matches!(method.kind, LoginMethodType::Desktop) && (!method.local_only || method.browser_mode.as_deref() != Some("none")
             || method.manual_callback || !method.prompts.is_empty()
-            || !crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "desktop.credentials.v1")) {
+            || !has_desktop_credentials) {
             return Err(GatewayError::with_status(502, "插件本机导入契约无效"));
         }
         if method.local_only && matches!(method.kind, LoginMethodType::Api) {
@@ -809,6 +819,15 @@ async fn start_plugin_web_login(
     if (start.url.is_empty() || local_only) && start.poll_interval_ms == 0 {
         start.poll_interval_ms = 1_000;
     }
+    let webview_capture = method_index.and_then(|index| {
+        crate::server::core::plugin_host::wasm::webview_capture_rule(&provider, index)
+    });
+    if let (Some(rule), false) = (&webview_capture, start.url.is_empty()) {
+        if !rule.allows_start_url(&start.url) {
+            let _ = adapter.login_cancel_async(&start.flow).await;
+            return management_error(502, "插件返回的网页登录地址不在声明的目标来源或允许域名内");
+        }
+    }
     // 版本标签只有 WorkBuddy 系有意义（`workbuddy` → cn / `workbuddy-intl` → intl），
     // 别家传空串。判据按 provider id 反查地区，不猜 —— 猜错会让国际版账号
     // 的登录完成摘要显示成国内版。
@@ -855,6 +874,11 @@ async fn start_plugin_web_login(
     let mut response = login_start_response(&start, &provider, edition, manual_callback, callback_input);
     if let Some(index) = method_index { response["methodIndex"] = json!(index); }
     if method_index.is_some() { response["localOnly"] = json!(local_only); }
+    if let Some(rule) = &webview_capture {
+        if let Ok(value) = serde_json::to_value(rule) {
+            response["webviewCapture"] = value;
+        }
+    }
     crate::server::core::plugin_host::script::decorate_login(&provider, &start.flow, &mut response);
     // 所有返回字段均来自已校验的元数据与 LoginStart，不把 options / inputs 回显。
     ok_json(response)
@@ -1122,6 +1146,7 @@ pub async fn login_remote_callback(
     State(state): State<ServerState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Response {
     use crate::server::core::login::callback_page;
 
@@ -1137,7 +1162,9 @@ pub async fn login_remote_callback(
     let provider = task.snapshot().provider;
     let provider_ref = (!provider.trim().is_empty()).then_some(provider.as_str());
     if provider == "raccoon" && task.snapshot().method_index.is_some() {
-        let callback = match original_callback_url(&uri, &headers) {
+        let peer = crate::server::trusted_proxies::peer_from_extensions(&extensions);
+        let native_tls = crate::server::trusted_proxies::native_tls_from_extensions(&extensions);
+        let callback = match original_callback_url(&uri, &headers, peer, native_tls) {
             Ok(value) => value,
             Err(error) => return callback_page::error_response(error.status_code, provider_ref, &error.message),
         };
@@ -1863,6 +1890,7 @@ pub async fn login_lobsterai_callback(
     State(state): State<ServerState>,
     OriginalUri(uri): OriginalUri,
     headers: axum::http::HeaderMap,
+    extensions: axum::http::Extensions,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     use crate::server::core::login::callback_page;
@@ -1880,7 +1908,9 @@ pub async fn login_lobsterai_callback(
             return callback_page::error_response(error.status_code, Some(lobsterai), &error.message);
         }
         if task.adapter().is_some() {
-            let callback_url = match original_callback_url(&uri, &headers) {
+            let peer = crate::server::trusted_proxies::peer_from_extensions(&extensions);
+            let native_tls = crate::server::trusted_proxies::native_tls_from_extensions(&extensions);
+            let callback_url = match original_callback_url(&uri, &headers, peer, native_tls) {
                 Ok(url) => url,
                 Err(error) => return callback_page::error_response(error.status_code, Some(lobsterai), &error.message),
             };
@@ -1926,6 +1956,7 @@ pub async fn login_antigravity_callback(
     State(state): State<ServerState>,
     OriginalUri(uri): OriginalUri,
     headers: axum::http::HeaderMap,
+    extensions: axum::http::Extensions,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     use crate::server::core::login::callback_page;
@@ -1945,7 +1976,9 @@ pub async fn login_antigravity_callback(
             "回调缺少 state 或授权码，请重新发起网页登录",
         );
     }
-    let callback_url = match original_callback_url(&uri, &headers) {
+    let peer = crate::server::trusted_proxies::peer_from_extensions(&extensions);
+    let native_tls = crate::server::trusted_proxies::native_tls_from_extensions(&extensions);
+    let callback_url = match original_callback_url(&uri, &headers, peer, native_tls) {
         Ok(url) => url,
         Err(error) => return callback_page::error_response(error.status_code, Some(antigravity), &error.message),
     };
@@ -1960,6 +1993,8 @@ pub async fn login_antigravity_callback(
 pub(super) fn original_callback_url(
     uri: &axum::http::Uri,
     headers: &axum::http::HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    native_tls: bool,
 ) -> Result<String, crate::server::errors::GatewayError> {
     use crate::server::errors::GatewayError;
     if uri.scheme_str().is_some() && uri.authority().is_some() { return Ok(uri.to_string()); }
@@ -1967,18 +2002,17 @@ pub(super) fn original_callback_url(
         .ok_or_else(|| GatewayError::bad_request("登录回调缺少原始主机地址"))?;
     host.parse::<axum::http::uri::Authority>()
         .map_err(|_| GatewayError::bad_request("登录回调主机地址无效"))?;
-    // 原生 TLS 会覆盖此头，反代可能传递逗号分隔的协议链。
-    let https = headers.get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
-    let scheme = if https { "https" } else { "http" };
+    let scheme = crate::server::trusted_proxies::resolve_request_scheme(peer, headers, native_tls);
     Ok(format!("{scheme}://{host}{uri}"))
 }
 
 #[test]
 fn callback_preserves_forwarded_scheme_and_raw_query() {
     use axum::http::{header::HOST, HeaderMap, Uri};
+    use crate::server::trusted_proxies::{resolve_request_scheme_with, TrustedProxies};
+    let (trusted, _) = TrustedProxies::parse("127.0.0.1/32");
+    let trusted_peer = Some("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap());
+    let untrusted_peer = Some("203.0.113.5:54321".parse::<std::net::SocketAddr>().unwrap());
     let mut headers = HeaderMap::new();
     headers.insert(HOST, "login.example:8443".parse().unwrap());
     let path = "/auth/callback?code=a%2Bb&state=x%2Fy";
@@ -1989,26 +2023,37 @@ fn callback_preserves_forwarded_scheme_and_raw_query() {
         ("invalid", "http"),
     ] {
         headers.insert("x-forwarded-proto", proto.parse().unwrap());
-        assert_eq!(
-            original_callback_url(&uri, &headers).unwrap(),
-            format!("{expected}://login.example:8443{path}")
-        );
+        let scheme = resolve_request_scheme_with(trusted_peer, &headers, false, &trusted);
+        assert_eq!(scheme, expected);
     }
+    headers.insert("x-forwarded-proto", "HTTPS, http".parse().unwrap());
+    assert_eq!(resolve_request_scheme_with(untrusted_peer, &headers, false, &trusted), "http");
+    assert_eq!(resolve_request_scheme_with(untrusted_peer, &headers, true, &trusted), "https");
+    assert_eq!(
+        original_callback_url(&uri, &headers, None, true).unwrap(),
+        format!("https://login.example:8443{path}")
+    );
     headers.remove("x-forwarded-proto");
-    assert_eq!(original_callback_url(&uri, &headers).unwrap(), format!("http://login.example:8443{path}"));
+    assert_eq!(
+        original_callback_url(&uri, &headers, None, false).unwrap(),
+        format!("http://login.example:8443{path}")
+    );
     let absolute: Uri = format!("https://example.org{path}").parse().unwrap();
-    assert_eq!(original_callback_url(&absolute, &headers).unwrap(), absolute.to_string());
+    assert_eq!(
+        original_callback_url(&absolute, &headers, None, false).unwrap(),
+        absolute.to_string()
+    );
 }
 
 #[test]
 fn session_revision_changes_when_provider_groups_change() {
-    let base = json!({
+    let mut base = json!({
         "accounts": {
             "accounts": [],
             "providerGroups": { "groups": [], "assignments": {} }
         }
     });
-    let updated = json!({
+    let mut updated = json!({
         "accounts": {
             "accounts": [],
             "providerGroups": {
@@ -2017,7 +2062,7 @@ fn session_revision_changes_when_provider_groups_change() {
             }
         }
     });
-    assert_ne!(session_revision(&base, true), session_revision(&updated, true));
+    assert_ne!(session_revision(&mut base, true), session_revision(&mut updated, true));
 }
 
 // ─── POST /api/session/refresh ──────────────────────────────

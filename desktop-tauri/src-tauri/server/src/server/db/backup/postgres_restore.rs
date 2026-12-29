@@ -17,7 +17,7 @@ use crate::server::db::postgres::{initialize_restore, run_blocking, SCHEMA_VERSI
 
 const INDEX_ERROR: &str = "PostgreSQL 备份索引损坏或与当前版本不兼容";
 const RESTORE_ERROR: &str = "恢复 PostgreSQL 备份失败，本次恢复未完成";
-const RESTORED_SCHEMA: i64 = 19;
+const RESTORED_SCHEMA: i64 = SCHEMA_VERSION;
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Restore into a newly created database. The application schema, imported
@@ -175,6 +175,27 @@ async fn restore(
 #[path = "postgres_restore_tests.rs"]
 mod tests;
 
+fn expected_columns_for_source(
+    mut expected: Vec<(String, String)>,
+    table: &str,
+    source_schema: i64,
+) -> Vec<(String, String)> {
+    if source_schema == 17 && table == "task_plugins" {
+        // Restore older binary COPY streams with the migration's defaults for new columns.
+        expected.retain(|(name, _)| !matches!(name.as_str(), "declares_captcha" | "captcha_allowed"));
+    }
+    if source_schema < 19 && table == "requests" {
+        expected.retain(|(name, _)| !matches!(name.as_str(), "log_cleared" | "stats_cleared" | "client_ip"));
+    }
+    if source_schema < 20 && table == "debug_traffic" {
+        expected.retain(|(name, _)| !matches!(name.as_str(), "capture_mode" | "error_attempts"));
+    }
+    if source_schema < 20 && matches!(table, "account_credit_snapshots" | "account_credit_daily") {
+        expected.retain(|(name, _)| name != "credit_expired");
+    }
+    expected
+}
+
 async fn restore_table(
     connection: &mut PgConnection,
     payload: &mut File,
@@ -185,14 +206,11 @@ async fn restore_table(
     let relation = format!("agent2api.{}", quote_identifier(&table.name));
     // Build identifiers only from the fixed table inventory and the columns
     // of the just-created schema. User data never enters a SQL statement.
-    let mut expected = postgres_export::table_columns(connection, &relation).await?;
-    if source_schema == 17 && table.name == "task_plugins" {
-        // Restore older binary COPY streams with the migration's defaults for new columns.
-        expected.retain(|(name, _)| !matches!(name.as_str(), "declares_captcha" | "captcha_allowed"));
-    }
-    if source_schema < 19 && table.name == "requests" {
-        expected.retain(|(name, _)| !matches!(name.as_str(), "log_cleared" | "stats_cleared" | "client_ip"));
-    }
+    let expected = expected_columns_for_source(
+        postgres_export::table_columns(connection, &relation).await?,
+        &table.name,
+        source_schema,
+    );
     if table.columns != expected {
         return Err(INDEX_ERROR.to_owned());
     }

@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
 
@@ -42,8 +42,11 @@ use crate::server::db::Db;
 use crate::server::logging;
 
 pub(crate) mod diagnostics;
+pub mod ip_blacklist;
+pub mod ip_whitelist;
 pub mod local_session;
 pub(crate) mod login_source;
+pub mod safe_entry;
 pub(crate) mod storage;
 #[cfg(feature = "postgres-backend")]
 mod postgres;
@@ -110,10 +113,20 @@ const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 /// 窗外照旧判重放、整链作废。一分钟足够覆盖多标签页同时撞上 access 过期的
 /// 现场（客户端单飞只合并得了同一页面上下文内的并发）。
 const ROTATION_GRACE_MS: i64 = 60_000;
-/// 登录失败锁定：同一来源连续失败 5 次，锁 5 分钟（按 IP 不是全局 ——
-/// 全局锁会把「攻击者锁死管理员」变成一种攻击，Tinyauth 那个 CVE 的教训）
-const LOCKOUT_THRESHOLD: u32 = 5;
-const LOCKOUT_DURATION: Duration = Duration::from_secs(300);
+/// 启动或整库恢复时载入 IP 黑名单配置与封禁记录。
+pub fn load_ip_blacklist() {
+    ip_blacklist::load();
+}
+
+/// 启动或整库恢复时载入 IP 白名单配置与规则。
+pub fn load_ip_whitelist() {
+    ip_whitelist::load();
+}
+
+/// 启动或整库恢复时载入管理面板登录安全入口配置。
+pub fn load_safe_entry() {
+    safe_entry::load();
+}
 
 // ── 数据库句柄（启动时注入；kv 读写都走它）────────────────────
 
@@ -337,6 +350,43 @@ pub fn change_password(
     Ok(true)
 }
 
+/// 改管理员账号（用户名）：校验当前密码 → 更新 `kv.panelAdmin` 的 username → 撤销除当前会话外的所有会话链。
+///
+/// 返回 `Ok(true)` = 已改；`Ok(false)` = 当前密码不对；`Err` = 存储失败。
+pub fn change_username(
+    headers: &HeaderMap,
+    current_password: &str,
+    new_username: &str,
+) -> Result<bool, String> {
+    let Some(admin) = load_admin()? else {
+        return Err("尚未注册管理员账号".to_string());
+    };
+    if !verify_credentials(&admin.username, current_password, &admin) {
+        return Ok(false);
+    }
+    #[cfg(feature = "postgres-backend")]
+    if let Some(store) = postgres_store() {
+        let tokens = access_candidates(headers);
+        let candidates = tokens.iter().map(String::as_str).collect::<Vec<_>>();
+        return run_blocking(|| async {
+            store
+                .security()
+                .replace_username(&admin, new_username, &candidates, now_ms())
+                .await
+        });
+    }
+    let Some(store) = store() else {
+        return Err("数据库不可用，无法保存新管理员账号".to_string());
+    };
+    store.replace_administrator(&PanelAdministrator {
+        username: new_username.to_owned(),
+        hash: admin.hash,
+    })?;
+
+    revoke_other_sessions(headers);
+    Ok(true)
+}
+
 /// 撤销**除请求里这条之外**的所有会话链（改密码用）。
 ///
 /// 「当前会话」按请求里的 access 候选定位：命中的那条 access 记录带着 session
@@ -460,11 +510,16 @@ pub fn verify_admin_password(password: &str) -> bool {
     store_admin().is_some_and(|expected| verify_credentials(&expected.username, password, &expected))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    // 先对两端做 SHA-256 摘要，再按定长 32 字节异或比对，避免通过早退暴露长度差异。
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    diff == 0
 }
 
 // ── access token（短效，库里只存 sha256）──────────────────────
@@ -1182,57 +1237,21 @@ fn cookie_values_from_str(header: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-// ── 登录失败锁定（按来源 IP）────────────────────────────────
+// ── 登录失败锁定（委托给 `ip_blacklist` 模块）────────────────
 
-struct Attempt {
-    failures: u32,
-    locked_until: Option<Instant>,
-}
-
-static ATTEMPTS: OnceLock<Mutex<HashMap<IpAddr, Attempt>>> = OnceLock::new();
-
-fn attempts() -> &'static Mutex<HashMap<IpAddr, Attempt>> {
-    ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 该来源当前是否处于登录锁定中。
+/// 该来源当前是否处于面板登录封禁中。
 pub fn login_locked(source: IpAddr) -> bool {
-    let table = match attempts().lock() {
-        Ok(table) => table,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    table
-        .get(&source)
-        .and_then(|attempt| attempt.locked_until)
-        .is_some_and(|until| Instant::now() < until)
+    ip_blacklist::check_blocked(source, false).is_some()
 }
 
-/// 登录失败：累计；达到阈值就锁定一段时间。
-pub fn record_login_failure(source: IpAddr) {
-    let mut table = match attempts().lock() {
-        Ok(table) => table,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let attempt = table
-        .entry(source)
-        .or_insert(Attempt { failures: 0, locked_until: None });
-    attempt.failures += 1;
-    if attempt.failures >= LOCKOUT_THRESHOLD {
-        attempt.locked_until = Some(Instant::now() + LOCKOUT_DURATION);
-        attempt.failures = 0;
-    }
+/// 登录失败：按黑名单防爆破配置累计，达到阈值自动封禁（支持递增）。
+pub fn record_login_failure(source: IpAddr) -> ip_blacklist::FailureOutcome {
+    ip_blacklist::record_login_failure(source)
 }
 
-/// 登录成功：清空该来源的失败记录。
+/// 登录成功：清空该来源的失败记录与递增计数。
 pub fn clear_login_failures(source: IpAddr) {
-    match attempts().lock() {
-        Ok(mut table) => {
-            table.remove(&source);
-        }
-        Err(poisoned) => {
-            poisoned.into_inner().remove(&source);
-        }
-    };
+    ip_blacklist::clear_login_failures(source);
 }
 
 // ── /v1 fail-closed（headless 未配 Key 时拒绝转发，见 bin）────

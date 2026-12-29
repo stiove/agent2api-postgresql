@@ -122,6 +122,47 @@ impl<'a> SecurityRepository<'a> {
         Ok(true)
     }
 
+    pub async fn replace_username(
+        &self,
+        expected_admin: &PanelAdministrator,
+        new_username: &str,
+        access_candidates: &[&str],
+        now: i64,
+    ) -> Result<bool, String> {
+        let access_hashes = digests(access_candidates);
+        let mut tx = self.transaction().await?;
+        if read_json::<PanelAdministrator>(&mut tx, ADMIN_KEY)
+            .await?
+            .as_ref()
+            != Some(expected_admin)
+        {
+            return Ok(false);
+        }
+
+        let mut sessions = Sessions::load(&mut tx, now).await?;
+        let current_session = access_hashes.iter().find_map(|hash| {
+            sessions
+                .access
+                .iter()
+                .find(|record| record.hash == *hash)
+                .map(|record| record.session.clone())
+        });
+        sessions
+            .access
+            .retain(|record| Some(&record.session) == current_session.as_ref());
+        sessions
+            .refresh
+            .retain(|record| Some(&record.session) == current_session.as_ref());
+        let replacement = PanelAdministrator {
+            username: new_username.to_owned(),
+            hash: expected_admin.hash.clone(),
+        };
+        write_value(&mut tx, ADMIN_KEY, encode(&replacement)?).await?;
+        sessions.save(&mut tx).await?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(true)
+    }
+
     /// A login may issue a pair only if its verified administrator still
     /// matches. This prevents a concurrent password change reviving a session.
     pub async fn issue_session(

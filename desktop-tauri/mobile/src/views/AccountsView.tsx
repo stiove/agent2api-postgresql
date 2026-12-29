@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   fetchAccounts,
   fetchCustomProviders,
-  fetchUsageSnapshot,
   queryAccounts,
   refreshExpiringAccounts,
   setAccountEnabled,
@@ -10,12 +9,20 @@ import {
   type AccountQueryCounts,
   type AccountQueryGroup,
   type AccountStatusFilter,
-  type UsageRow,
 } from '../core/api'
 import { formatRelativeTime, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
+import { invalidateCheckinCache, invalidateRoutingQueueCache } from '../core/page-cache'
 import { serverIdentity } from '../core/servers'
-import { usageDisplayOf } from '../core/usage'
+import { parseMobileQuota, supportsAccountUsage } from '../core/usage-model'
+import {
+  cancelAllUsageQueries,
+  queryBatchUsage,
+  setUsageSettledHandler,
+  syncUsageSnapshot,
+  useUsageClock,
+  useUsageStore,
+} from '../core/usage-controller'
 import { store, useStore } from '../core/store'
 import {
   CommonScaffold,
@@ -27,12 +34,18 @@ import {
   TonalIconButton,
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
+import { usageTaskPending } from '../../../ui-shared/usage-query-task'
 import {
   AccountsFilterSheet,
   activeAdvancedFilterCount,
   DEFAULT_ACCOUNT_FILTERS,
   type AccountFilters,
 } from './AccountsFilterSheet'
+import {
+  AccountQuotaSection,
+  BatchQuotaBanner,
+  GroupQuotaHeader,
+} from './MobileQuotaCard'
 
 const PAGE_SIZE = 50
 const COLLAPSED_PROVIDERS_KEY = 'agent2api.mobile.accounts.collapsed'
@@ -98,8 +111,8 @@ export function accountTitle(acc: Account): string {
   )
 }
 
-export function AccountsView() {
-  const { server, session, revision, navTabs } = useStore()
+export function AccountsView({ active = true }: { active?: boolean }) {
+  const { server, session, refreshSeq, navTabs } = useStore()
   const [accounts, setAccounts] = useState<Account[]>(() => session?.accounts?.accounts || [])
   const [counts, setCounts] = useState<AccountQueryCounts | null>(null)
   const [groups, setGroups] = useState<AccountQueryGroup[]>([])
@@ -109,7 +122,7 @@ export function AccountsView() {
   const [currentByProvider, setCurrentByProvider] = useState<Record<string, string | null>>(
     () => session?.accounts?.currentAccountIds || {},
   )
-  const [usageMap, setUsageMap] = useState<Record<string, UsageRow>>({})
+  const usageState = useUsageStore()
   const [keyword, setKeyword] = useState('')
   const [filters, setFilters] = useState<AccountFilters>(DEFAULT_ACCOUNT_FILTERS)
   const [filterOpen, setFilterOpen] = useState(false)
@@ -117,6 +130,11 @@ export function AccountsView() {
   const [expandingProviders, setExpandingProviders] = useState<Set<string>>(() => new Set())
   const customLabelsRef = useRef<Map<string, string>>(new Map())
   const querySeqRef = useRef(0)
+  const lastMetaRefreshSeqRef = useRef(-1)
+  const lastQuerySigRef = useRef('')
+  const lastQueryAtRef = useRef(0)
+  const activeRef = useRef(active)
+  activeRef.current = active
   const [busyId, setBusyId] = useState<string | null>(null)
   const [refreshingTokens, setRefreshingTokens] = useState(false)
   const [matchedTotal, setMatchedTotal] = useState<number | null>(null)
@@ -244,21 +262,14 @@ export function AccountsView() {
     }
   }, [session, accounts.length, counts])
 
-  // 余额快照与自定义提供商标签仅随服务器或手动刷新拉取，避免折叠/展开单个分组时额外发请求
+  // 余额快照与自定义提供商标签仅在页面可见且数据过期/全局刷新时拉取
   useEffect(() => {
-    if (!server?.base) return
+    if (!active || !server?.base) return
+    if (lastMetaRefreshSeqRef.current === refreshSeq) return
+    lastMetaRefreshSeqRef.current = refreshSeq
     const controller = new AbortController()
     const id = serverIdentity()
-    fetchUsageSnapshot(controller.signal)
-      .then(snap => {
-        if (serverIdentity() !== id) return
-        const next: Record<string, UsageRow> = {}
-        for (const row of snap.results || []) {
-          if (row.id) next[row.id] = row
-        }
-        setUsageMap(next)
-      })
-      .catch(() => {})
+    void syncUsageSnapshot({ signal: controller.signal, forceFull: true })
     fetchCustomProviders(controller.signal)
       .then(customRes => {
         if (serverIdentity() !== id) return
@@ -280,14 +291,92 @@ export function AccountsView() {
       })
       .catch(() => {})
     return () => controller.abort()
-  }, [revision, server?.base])
+  }, [active, refreshSeq, server?.base])
+
+  const querySignature = JSON.stringify({
+    refreshSeq,
+    base: server?.base || '',
+    keyword,
+    filters,
+    collapsedKey,
+  })
 
   useEffect(() => {
+    if (!active || !server?.base) return
+    const now = Date.now()
+    if (
+      lastQuerySigRef.current === querySignature
+      && lastQueryAtRef.current > 0
+      && now - lastQueryAtRef.current < 45_000
+    ) {
+      return
+    }
+    lastQuerySigRef.current = querySignature
+    lastQueryAtRef.current = now
     const controller = new AbortController()
     void loadAccounts(controller.signal, new Set(expandingProviders))
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revision, server?.base, keyword, filters, collapsedKey])
+  }, [active, querySignature])
+
+  // 额度查询任务完成后自动刷新分组汇总与筛选计数；后台时先标脏，切回时再刷新
+  const loadAccountsRef = useRef(loadAccounts)
+  loadAccountsRef.current = loadAccounts
+  useEffect(() => {
+    setUsageSettledHandler(() => {
+      if (activeRef.current) {
+        lastQueryAtRef.current = Date.now()
+        void loadAccountsRef.current()
+      } else {
+        lastQueryAtRef.current = 0
+      }
+    })
+    return () => setUsageSettledHandler(null)
+  }, [])
+
+  const accountFeatures = session?.accountFeatures
+  const hasPendingUsage = useMemo(
+    () => Object.values(usageState.tasks).some(usageTaskPending),
+    [usageState.tasks],
+  )
+  const startingAllUsage = usageState.startingKeys.includes('batch:*')
+  const hasVisibleCountdowns = useMemo(
+    () => accounts.some(acc => {
+      const row = usageState.rows[acc.id]
+      if (!row) return false
+      return parseMobileQuota(row, usageState.dailyBurn[acc.id]).hasLiveCountdown
+    }),
+    [accounts, usageState.rows, usageState.dailyBurn],
+  )
+  const quotaNow = useUsageClock(
+    active && (hasPendingUsage || hasVisibleCountdowns),
+    hasPendingUsage ? 1_000 : 30_000,
+  )
+
+  const queryableIdsByProvider = useMemo(() => {
+    const byId = new Map<string, Account>()
+    for (const acc of session?.accounts?.accounts || []) {
+      if (acc.id) byId.set(acc.id, acc)
+    }
+    for (const acc of accounts) {
+      if (acc.id) byId.set(acc.id, acc)
+    }
+    const map = new Map<string, string[]>()
+    for (const acc of byId.values()) {
+      if (acc.available === false || !supportsAccountUsage(acc, accountFeatures)) continue
+      const key = (acc.provider || 'other').trim().toLowerCase()
+      const list = map.get(key)
+      if (list) list.push(acc.id)
+      else map.set(key, [acc.id])
+    }
+    return map
+  }, [session?.accounts?.accounts, accounts, accountFeatures])
+
+  const totalQueryableCount = useMemo(() => {
+    let n = 0
+    for (const ids of queryableIdsByProvider.values()) n += ids.length
+    return n
+  }, [queryableIdsByProvider])
 
   const [breakerNow, setBreakerNow] = useState(() => Date.now())
   const hasActiveBreaker = useMemo(
@@ -295,10 +384,10 @@ export function AccountsView() {
     [accounts, breakerNow],
   )
   useEffect(() => {
-    if (!hasActiveBreaker) return
+    if (!active || !hasActiveBreaker) return
     const timer = window.setInterval(() => setBreakerNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [hasActiveBreaker])
+  }, [active, hasActiveBreaker])
 
   const filtered = useMemo(() => {
     if (counts) return accounts
@@ -329,6 +418,7 @@ export function AccountsView() {
   const visibleGroups = useMemo<Array<{
     provider: string
     label?: string
+    group?: AccountQueryGroup
     list: Account[]
     matchedCount: number
     isCollapsed: boolean
@@ -345,6 +435,7 @@ export function AccountsView() {
       const result: Array<{
         provider: string
         label?: string
+        group?: AccountQueryGroup
         list: Account[]
         matchedCount: number
         isCollapsed: boolean
@@ -364,6 +455,7 @@ export function AccountsView() {
         result.push({
           provider: rawProvider,
           label: g.label,
+          group: g,
           list,
           matchedCount: Math.max(matchedCount, list.length),
           isCollapsed,
@@ -456,6 +548,8 @@ export function AccountsView() {
     try {
       await setAccountEnabled(acc.id, next)
       store.toast(next ? '已启用账号' : '已停用账号', 'success')
+      invalidateRoutingQueueCache()
+      invalidateCheckinCache()
       void store.refresh(true)
     } catch (err) {
       setAccounts(prev =>
@@ -473,6 +567,9 @@ export function AccountsView() {
     try {
       await refreshExpiringAccounts()
       store.toast('已触发临期令牌刷新', 'success')
+      lastQueryAtRef.current = Date.now()
+      invalidateRoutingQueueCache()
+      invalidateCheckinCache()
       await loadAccounts()
       void store.refresh(true)
     } catch (err) {
@@ -534,6 +631,18 @@ export function AccountsView() {
           {advCount > 0 ? <span className='fc-filter-badge'>{advCount}</span> : null}
         </button>
       </div>
+      <BatchQuotaBanner
+        batch={usageState.batch}
+        tasks={usageState.tasks}
+        rows={usageState.rows}
+        onlyFailedActive={filters.usage === 'failed'}
+        onToggleOnlyFailed={() =>
+          setFilters(prev => ({
+            ...prev,
+            usage: prev.usage === 'failed' ? 'all' : 'failed',
+          }))
+        }
+      />
     </>
   )
 
@@ -545,6 +654,17 @@ export function AccountsView() {
       stickyHeader={stickyHeader}
       actions={
         <>
+          <TonalIconButton
+            icon={hasPendingUsage ? 'stop' : 'gauge'}
+            primary={hasPendingUsage}
+            spinning={startingAllUsage}
+            disabled={startingAllUsage || (!hasPendingUsage && totalQueryableCount === 0)}
+            onClick={() => {
+              if (hasPendingUsage) void cancelAllUsageQueries()
+              else void queryBatchUsage(undefined, t('全部'))
+            }}
+            title={hasPendingUsage ? t('取消额度查询') : t('查询全部账号额度')}
+          />
           <TonalIconButton
             icon='calendar'
             onClick={() => store.setTab('checkin')}
@@ -599,56 +719,31 @@ export function AccountsView() {
           }
         />
       ) : (
-        visibleGroups.map(({ provider, label, list, matchedCount, isCollapsed }) => (
+        visibleGroups.map(({ provider, label, group, list, matchedCount, isCollapsed }) => {
+          const providerKey = provider.toLowerCase()
+          const groupQueryableIds = queryableIdsByProvider.get(providerKey) || []
+          let groupBusyCount = 0
+          for (const id of groupQueryableIds) {
+            if (usageTaskPending(usageState.tasks[id])) groupBusyCount++
+          }
+
+          return (
           <div
             key={provider}
             style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
           >
-            <button
-              type='button'
-              className='fc-group-header-btn'
-              aria-expanded={!isCollapsed}
-              onClick={() => handleToggleGroup(provider)}
-            >
-              <span
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  minWidth: 0,
-                  flex: 1,
-                }}
-              >
-                <GlyphIcon
-                  name={isCollapsed ? 'chevron-right' : 'chevron-down'}
-                  size={16}
-                />
-                <ProviderAvatar provider={provider} size={22} />
-                <span
-                  style={{
-                    fontSize: 13.5,
-                    fontWeight: 700,
-                    color: 'var(--fc-text)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {providerDisplayName(provider, label)}
-                </span>
-              </span>
-              <span
-                style={{
-                  fontSize: 12,
-                  color: 'var(--fc-text-tertiary)',
-                  flexShrink: 0,
-                }}
-              >
-                {!isCollapsed && hasMore && matchedCount > list.length
-                  ? t('{shown} / {total} 个', { shown: list.length, total: matchedCount })
-                  : t('{n} 个', { n: matchedCount })}
-              </span>
-            </button>
+            <GroupQuotaHeader
+              provider={provider}
+              label={label}
+              group={group}
+              shownCount={list.length}
+              matchedCount={matchedCount}
+              hasMore={hasMore}
+              isCollapsed={isCollapsed}
+              queryableIds={groupQueryableIds}
+              busyCount={groupBusyCount}
+              onToggle={() => handleToggleGroup(provider)}
+            />
             {!isCollapsed
               ? list.map(acc => {
                   const title = accountTitle(acc)
@@ -657,16 +752,10 @@ export function AccountsView() {
                   const isPrimary =
                     currentId === acc.id ||
                     (acc.provider ? currentByProvider[acc.provider] === acc.id : false)
-                  const usage = usageMap[acc.id]
-                  const usageDisplay = usage ? usageDisplayOf(usage) : null
-                  const usageText = usageDisplay?.summary || ''
-                  const usageTone = usageDisplay?.tone === 'danger'
-                    ? 'danger'
-                    : usageDisplay?.tone === 'warning'
-                      ? 'warning'
-                      : usageDisplay?.tone === 'ok'
-                        ? 'primary'
-                        : 'neutral'
+                  const usageRow = usageState.rows[acc.id]
+                  const usageTask = usageState.tasks[acc.id]
+                  const usageStarting = usageState.startingKeys.includes(`single:${acc.id}`)
+                  const accSupportsUsage = supportsAccountUsage(acc, accountFeatures)
                   const expiresAt = acc.accessTokenExpiresAt || acc.tokenExpiresAt || acc.expiresAt
 
                   return (
@@ -753,17 +842,28 @@ export function AccountsView() {
                           if (enabled) return <TonalChip tone='success'>就绪</TonalChip>
                           return <TonalChip>已停用</TonalChip>
                         })()}
-                        {usageText ? <TonalChip tone={usageTone}>{usageText}</TonalChip> : null}
                         {expiresAt ? (
                           <TonalChip>令牌 {formatRelativeTime(expiresAt)}</TonalChip>
                         ) : null}
                       </div>
+
+                      <AccountQuotaSection
+                        account={acc}
+                        row={usageRow}
+                        task={usageTask}
+                        allTasks={usageState.tasks}
+                        starting={usageStarting}
+                        dailyBurn={usageState.dailyBurn[acc.id]}
+                        supportsUsage={accSupportsUsage}
+                        now={quotaNow}
+                      />
                     </RecordCard>
                   )
                 })
               : null}
           </div>
-        ))
+          )
+        })
       )}
 
       {hasMore ? (

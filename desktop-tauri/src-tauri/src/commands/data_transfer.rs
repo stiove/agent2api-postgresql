@@ -44,8 +44,20 @@ pub async fn export_logs(app: AppHandle, query: Option<String>) -> Result<Value,
 /// 路径再被告知「没东西可存」是纯打扰。只有定义没有账号（或反之）仍值得导：
 /// 导出文件现在同时承载两层（v2 起带 `customProviders` 段）。
 #[tauri::command]
-pub async fn export_accounts(app: AppHandle) -> Result<Value, String> {
-    let data = gateway::call("GET", "/api/accounts/export", None).await?;
+pub async fn export_accounts(app: AppHandle, connection: Option<String>) -> Result<Value, String> {
+    let remote = crate::remote::remote();
+    let conn = connection.as_deref();
+    if remote {
+        crate::remote::ready_target(conn)?;
+    }
+    let data = if remote {
+        crate::remote::request(conn, "GET", "/api/accounts/export", None, None, false).await?
+    } else {
+        gateway::call("GET", "/api/accounts/export", None).await?
+    };
+    if remote {
+        crate::remote::check_connection(conn)?;
+    }
     let accounts = data
         .get("accounts")
         .and_then(Value::as_array)
@@ -77,6 +89,9 @@ pub async fn export_accounts(app: AppHandle) -> Result<Value, String> {
     let path = target
         .into_path()
         .map_err(|error| format!("保存路径无效: {error}"))?;
+    if remote {
+        crate::remote::check_connection(conn)?;
+    }
     let text = serde_json::to_string_pretty(&data)
         .map_err(|error| format!("导出内容序列化失败: {error}"))?;
     std::fs::write(&path, text.as_bytes()).map_err(|error| format!("写入账号文件失败: {error}"))?;
@@ -439,6 +454,58 @@ pub async fn cloud_sync_download() -> Result<Value, String> {
 pub async fn cloud_sync_import_key(password: String) -> Result<Value, String> {
     let payload = json!({ "password": password });
     gateway::call("POST", "/api/cloud-sync/import-key", Some(&payload)).await
+}
+
+/// 将前端已拿到的 base64 ZIP 文件经系统保存对话框落盘（避免 WebKit / Firefox 同步 revoke 下载失效）。
+#[tauri::command]
+pub async fn save_base64_file(
+    app: AppHandle,
+    filename: String,
+    #[allow(non_snake_case)] contentBase64: String,
+) -> Result<Value, String> {
+    use base64::Engine;
+    const MAX_SAVE_BYTES: usize = 32 * 1024 * 1024;
+    let raw_name = filename
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("plugin.zip");
+    let safe_name: String = raw_name
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "plugin.zip".to_string()
+    } else {
+        safe_name
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(contentBase64.trim())
+        .map_err(|_| "文件内容编码无效".to_string())?;
+    if bytes.is_empty() || bytes.len() > MAX_SAVE_BYTES {
+        return Err("导出文件为空或超过 32 MiB 上限".to_string());
+    }
+    let is_zip = safe_name.to_ascii_lowercase().ends_with(".zip");
+    let saved_path = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let mut dialog = app.dialog().file().set_file_name(&safe_name);
+        if is_zip {
+            dialog = dialog.add_filter("ZIP", &["zip"]);
+        }
+        let Some(target) = dialog.blocking_save_file() else {
+            return Ok(None);
+        };
+        let path = target
+            .into_path()
+            .map_err(|error| format!("保存路径无效: {error}"))?;
+        std::fs::write(&path, &bytes).map_err(|error| format!("写入文件失败: {error}"))?;
+        Ok(Some(path.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|error| format!("保存文件任务中断: {error}"))??;
+    match saved_path {
+        Some(path) => Ok(json!({ "saved": true, "file": path })),
+        None => Ok(json!({ "canceled": true })),
+    }
 }
 
 /// 本地时间戳（yyyy-MM-dd-HH-mm-ss），避免引入时间格式化依赖

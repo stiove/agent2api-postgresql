@@ -65,7 +65,7 @@ impl ConfigStore {
         }
     }
 
-    pub(super) fn replace(&self, raw: &Map<String, Value>) -> Result<(), String> {
+    pub(super) fn replace(&self, raw: &Map<String, Value>) -> Result<Vec<String>, String> {
         match self {
             Self::Sqlite(db) => db
                 .with(|conn| sql::write_conn(conn, raw))
@@ -86,6 +86,23 @@ impl ConfigStore {
             }
         }
     }
+
+    pub(super) fn write_key_and_remove(
+        &self,
+        key: &str,
+        value: &Value,
+        remove_key: &str,
+    ) -> Result<(), String> {
+        match self {
+            Self::Sqlite(db) => db
+                .with(|conn| sql::write_key_and_remove_conn(conn, key, value, remove_key))
+                .ok_or_else(|| "数据库不可用".to_string())?,
+            #[cfg(feature = "postgres-backend")]
+            Self::Postgres(store) => {
+                run_blocking(|| async { store.config().write_key_and_remove(key, value, remove_key).await })
+            }
+        }
+    }
 }
 
 pub(crate) fn encode_config_entry(key: &str, value: &Value) -> Result<String, String> {
@@ -100,7 +117,11 @@ pub(crate) fn stale_config_keys(
     raw: &Map<String, Value>,
 ) -> Vec<String> {
     keys.into_iter()
-        .filter(|key| !schema::is_reserved(key) && !raw.contains_key(key))
+        .filter(|key| {
+            !schema::is_reserved(key)
+                && !super::sql::PROTECTED_CONFIG_KEYS.contains(&key.as_str())
+                && !raw.contains_key(key)
+        })
         .collect()
 }
 

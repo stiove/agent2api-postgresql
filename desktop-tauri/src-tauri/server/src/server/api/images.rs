@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
-use axum::http::HeaderMap;
+use axum::http::{Extensions, HeaderMap};
 use axum::response::Response;
 use serde_json::{json, Value};
 
@@ -282,6 +282,18 @@ fn validate_parameters(
     Ok(())
 }
 
+/// 该模型在所有可用提供商下是否都**只能改图**（配的是 `images_edits` 协议）。
+fn is_edit_only_model(model: &str) -> bool {
+    let providers = catalog::forwarding_providers(model);
+    !providers.is_empty()
+        && providers.iter().all(|provider| {
+            crate::server::core::custom_providers::is_custom_provider_id(provider)
+                && crate::server::core::custom_providers::effective_protocol_for(provider, Some(model))
+                    .as_deref()
+                    == Some(crate::server::core::custom_providers::PROTOCOL_IMAGES_EDITS)
+        })
+}
+
 fn resolve_model(
     state: &ServerState,
     payload: &mut Value,
@@ -335,6 +347,13 @@ fn resolve_model(
         .iter()
         .any(|provider| key_scope::allows_provider(scope, provider))
     {
+        // 该模型配的是「只改图」协议时，给出可直接照做的提示：换成改图入口。
+        if operation == image_models::ImageOperation::Generate && is_edit_only_model(&requested) {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested}' 配置为图片编辑协议，请通过 POST /v1/images/edits 调用"
+            ))
+            .with_code("image_edit_required"));
+        }
         return Err(GatewayError::bad_request(format!(
             "模型 '{requested}' 没有获准使用的{}通道，请从 GET /v1/models 选择对应能力的模型并更新插件", operation.label()
         )).with_code(if operation == image_models::ImageOperation::Edit {
@@ -354,6 +373,7 @@ fn image_client_protocol(operation: image_models::ImageOperation) -> &'static st
 pub async fn generations(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    extensions: Extensions,
     scope: Option<Extension<KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
@@ -361,15 +381,9 @@ pub async fn generations(
     body: Bytes,
 ) -> Response {
     let started_at = logging::now_ms();
+    let peer = crate::server::trusted_proxies::peer_from_extensions(&extensions);
+    let native_tls = crate::server::trusted_proxies::native_tls_from_extensions(&extensions);
     let source = pipeline::request_source(&headers, key_identity, client_ip);
-    if crate::server::config::current().privacy_settings().settings.enabled {
-        let error = GatewayError::bad_request(
-            "隐私脱敏已开启，图片生成接口不支持本地脱敏，未转发",
-        )
-        .with_code("privacy_unsupported_endpoint");
-        pipeline::record_early_failure(&state, started_at, "", "", "images_generations", &source, &error);
-        return error.payload_response();
-    }
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(payload) => payload,
         Err(_) => {
@@ -385,6 +399,8 @@ pub async fn generations(
             ImageExecution {
                 operation: image_models::ImageOperation::Generate,
                 headers,
+                peer,
+                native_tls,
                 scope: scope.map(|Extension(scope)| scope),
                 key_source: key_source.map(|Extension(source)| source),
                 source,
@@ -399,6 +415,7 @@ pub async fn generations(
 pub async fn edits(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    extensions: Extensions,
     scope: Option<Extension<KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
@@ -406,15 +423,9 @@ pub async fn edits(
     request: axum::extract::Request,
 ) -> Response {
     let started_at = logging::now_ms();
+    let peer = crate::server::trusted_proxies::peer_from_extensions(&extensions);
+    let native_tls = crate::server::trusted_proxies::native_tls_from_extensions(&extensions);
     let source = pipeline::request_source(&headers, key_identity, client_ip);
-    if crate::server::config::current().privacy_settings().settings.enabled {
-        let error = GatewayError::bad_request(
-            "隐私脱敏已开启，图片编辑接口不支持本地脱敏，未转发",
-        )
-        .with_code("privacy_unsupported_endpoint");
-        pipeline::record_early_failure(&state, started_at, "", "", "images_edits", &source, &error);
-        return error.payload_response();
-    }
     let payload = match super::image_input::parse(request, &state).await {
         Ok(payload) => payload,
         Err(error) => {
@@ -429,6 +440,8 @@ pub async fn edits(
             ImageExecution {
                 operation: image_models::ImageOperation::Edit,
                 headers,
+                peer,
+                native_tls,
                 scope: scope.map(|Extension(scope)| scope),
                 key_source: key_source.map(|Extension(source)| source),
                 source,
@@ -450,6 +463,8 @@ fn respond(result: Result<Value, GatewayError>) -> Response {
 pub(super) struct ImageExecution {
     pub operation: image_models::ImageOperation,
     pub headers: HeaderMap,
+    pub peer: Option<std::net::SocketAddr>,
+    pub native_tls: bool,
     pub scope: Option<KeyScope>,
     pub key_source: Option<Arc<crate::server::config::model_key_source::Source>>,
     pub source: crate::server::request_stats::RequestSource,
@@ -477,6 +492,8 @@ pub(super) async fn execute_with_telemetry(
     let ImageExecution {
         operation,
         headers,
+        peer,
+        native_tls,
         mut scope,
         key_source: _,
         source,
@@ -590,7 +607,7 @@ pub(super) async fn execute_with_telemetry(
         };
         match result {
             Ok(ForwardOutcome::Completion { body }) => {
-                super::image_output::normalize(state, &payload, body, &headers, &telemetry).await
+                super::image_output::normalize(state, &payload, body, &headers, peer, native_tls, &telemetry).await
             }
             Ok(ForwardOutcome::Stream { .. } | ForwardOutcome::Native(_)) => Err(GatewayError::with_status(
                 502, "插件错误地把图片响应当作对话流",

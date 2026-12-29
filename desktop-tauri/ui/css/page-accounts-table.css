@@ -113,7 +113,7 @@
 .acct-table thead th {
   position: sticky;
   top: 0;
-  z-index: 4;
+  z-index: 5;
   padding: 7px 8px;
   border-bottom: 1px solid var(--border);
   background: var(--table-head-bg);
@@ -202,6 +202,21 @@
 .acct-table td.cell-connections { text-align: center; }
 .cell-status { width: 80px; }
 .cell-limits { width: 148px; }
+.acct-table td.cell-limits { overflow: hidden; }
+.limiter-trigger-btn {
+  display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+  padding: 0;
+}
+.limiter-badge {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* 有效期列 132：双凭证（仅 CodeArts）要同排放「Refresh Token · 317 天后」，
    单凭证的家仍是一行读数，多出的空间由居中排布吸收。 */
 .cell-expiry { width: 132px; }
@@ -216,7 +231,48 @@
    「已签到(46+16) + 余额(23+16) + 设置(23+16) + ⋯(12+16)
    + 3×4 间距 + 16 单元格内边距 ≈ 200」。改按钮文案或增删按钮时**重算一遍**
    （改小会让「已签到」被省略号切掉，改大则白占账号列的宽度）。 */
-.cell-actions { width: 200px; }
+.cell-actions { width: 176px; }
+
+/* 账号表：Excel 式冻结窗格（顶部表头 + 右侧操作列冻结，可横向滚动时在冻结线左侧给出投影提示） */
+@media (min-width: 768px) {
+  .acct-table thead th[data-col="actions"] {
+    position: sticky;
+    top: 0;
+    right: 0;
+    z-index: 6;
+    min-width: 104px;
+    background: var(--table-head-bg);
+    box-shadow: -1px 0 0 var(--hairline);
+    clip-path: inset(0 0 0 -18px);
+    transition: box-shadow .16s ease;
+  }
+  .acct-table tbody td.cell-actions {
+    position: sticky;
+    right: 0;
+    z-index: 3;
+    min-width: 104px;
+    overflow: hidden;
+    background: var(--surface);
+    box-shadow: -1px 0 0 var(--hairline);
+    clip-path: inset(0 0 0 -18px);
+    transition: box-shadow .16s ease;
+  }
+  .acct-scroll[data-has-scroll-right="1"] .acct-table thead th[data-col="actions"] {
+    box-shadow: -1px 0 0 var(--border), -10px 0 18px -10px rgb(0 0 0 / 26%);
+  }
+  .acct-scroll[data-has-scroll-right="1"] .acct-table tbody td.cell-actions {
+    box-shadow: -1px 0 0 var(--border), -10px 0 18px -10px rgb(0 0 0 / 24%);
+  }
+  .acct-table tbody tr.acct-row:hover td.cell-actions {
+    background: color-mix(in srgb, var(--row-hover) 100%, var(--surface));
+  }
+  .acct-table tbody tr.acct-row.selected td.cell-actions {
+    background: color-mix(in srgb, var(--primary) 12%, var(--surface));
+  }
+  .acct-table tbody tr.acct-row.selected:hover td.cell-actions {
+    background: color-mix(in srgb, var(--primary) 16%, var(--surface));
+  }
+}
 /* .cell-account 不写宽度：table-layout: fixed 下它会自动吃掉剩下的全部。
    这一列是**唯一**的弹性列，宽度只能来自剩余空间 —— accounts-columns.ts 的 colgroup
    同样不给它写默认宽度（FLEX_COLUMNS）；用户拖过之后才由那份文件写 inline width 定宽，
@@ -448,11 +504,18 @@ body.queue-dragging * { cursor: grabbing; }
 }
 
 .grp-band-inner {
+  position: sticky;
+  left: 0;
   display: flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
+  width: var(--acct-viewport-w, 100%);
+  max-width: 100%;
   min-height: 32px;
   padding: 0 8px;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 /* 控件与把手在自己的地盘上换回各自的光标：一眼就能分出「这几处是控件」 */
@@ -513,12 +576,15 @@ body.queue-dragging * { cursor: grabbing; }
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   margin-left: 3px;
   padding-left: 9px;
   border-left: 1px solid var(--hairline);
   font-size: 11px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
 }
 
@@ -752,7 +818,8 @@ body.queue-dragging * { cursor: grabbing; }
    交互对齐 ⋯ 菜单：点开、点外关闭、Esc 收起（组件库 Popover 负责）。
    悬停提示仍是 summary.title 那份单行摘要，弹层是「要看构成」时的入口。 */
 .usage-cell { display: block; min-width: 0; font-variant-numeric: tabular-nums; }
-.usage-cell:has(> .uq-pill-shell) { text-align: center; }
+.usage-cell:has(> .uq-pill-shell),
+.usage-cell:has(> .uq-pool-shell) { text-align: center; }
 .usage-cell:has(> .uq-pill-shell) > .usage-plan { justify-content: center; }
 
 .usage-plan {
@@ -1072,12 +1139,14 @@ body.queue-dragging * { cursor: grabbing; }
    最大高度 + 滚动：明细本来就是要翻的东西，但把整页顶下去不是。 */
 .usage-toggle.usage-pool-line {
   display: block;
-  /* 上下留白比单行那款更紧：这一行上面还有套餐名，桶形态本来就矮一号 */
-  padding: 2px 8px;
-  margin: 4px -8px 0;
+  width: 224px;
+  max-width: 100%;
+  margin: 0 auto;
+  padding: 5px 10px 6px;
+  border-radius: var(--r-sm);
 }
 /* 细线的右端让开 caret（它绝对定位、不占布局宽度，不让位就会压住读数尾部） */
-.usage-toggle.usage-pool-line .usage-meter { padding-right: 12px; }
+.usage-toggle.usage-pool-line .usage-meter { max-width: none; padding-right: 12px; }
 .usage-pop-credit {
   padding: 10px 14px 12px;
   max-height: min(408px, 60vh);
@@ -1173,13 +1242,18 @@ body.queue-dragging * { cursor: grabbing; }
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .acct-actions > button {
+  flex: 0 0 auto;
   height: 25px;
   padding: 0 8px;
   border-radius: var(--r-sm);
   font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .acct-actions > button:hover:not(:disabled) {

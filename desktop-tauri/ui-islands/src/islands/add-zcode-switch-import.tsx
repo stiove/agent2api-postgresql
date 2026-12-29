@@ -2,11 +2,11 @@ import * as React from 'react'
 import { Alert, AlertDescription, AlertTitle, Badge, Button, Checkbox, Empty, Spinner } from '@ui'
 import { t } from '../i18n'
 import { AddFoot } from './add-account-kit'
+import type { AddPaneId } from './add-account-settings'
 import { accountRequest, closeAddModals, describeError, shared, toast } from './add-account-bridge'
 import { readProxyDraft, type ProxyDraft } from './accounts-proxy-form'
 import {
   formatBatchImportToast,
-  isProviderFirstAccount,
   type BatchImportFailure,
   type BatchImportOutcome,
 } from './add-dynamic-batch'
@@ -55,8 +55,8 @@ export function ZcodeSwitchImportPanel({
   disabled?: boolean
   footerHost: HTMLElement | null
   proxyDraft: ProxyDraft
-  readSettingsPayload: () => { payload: Record<string, unknown> } | { error: string; pane: 'basic' | 'forwarding' | 'query' | 'limiter' | 'network' }
-  onSelectPane: (pane: 'basic' | 'forwarding' | 'query' | 'limiter' | 'network') => void
+  readSettingsPayload: () => { payload: Record<string, unknown> } | { error: string; pane: AddPaneId }
+  onSelectPane: (pane: AddPaneId) => void
   onBusyChange: (busy: boolean) => void
   onResetSettings: () => void
 }): React.ReactElement | null {
@@ -152,7 +152,6 @@ export function ZcodeSwitchImportPanel({
       setError(settingsResult.error)
       return
     }
-    const wasFirstAccount = isProviderFirstAccount(provider)
     setImporting(true)
     onBusyChange(true)
     try {
@@ -189,15 +188,6 @@ export function ZcodeSwitchImportPanel({
         if (outcome.failed === 0) {
           onResetSettings()
           closeAddModals()
-          if (wasFirstAccount) {
-            shared().wbModelsFetchModal?.open?.({
-              providerId: provider,
-              custom: false,
-              name: label || provider,
-              autoFetch: true,
-              onRefreshed: () => { void shared().wbModelsPanel?.load?.({ force: true }) },
-            })
-          }
           return
         }
         setFailures(failureList)

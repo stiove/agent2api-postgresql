@@ -13,6 +13,9 @@ export const CUSTOM_PROTOCOL_OPTIONS: ReadonlyArray<CustomProtocolOption> = [
   { value: 'rerank', label: 'Rerank (/rerank)' },
   { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
   { value: 'systemone', label: 'System One (/systemone)' },
+  { value: 'tts', label: 'OpenAI - Speech (/audio/speech)' },
+  { value: 'gemini_tts', label: 'Gemini - Speech (/audio/speech, 翻译)' },
+  { value: 'transcription', label: 'OpenAI - Transcription (/audio/transcriptions)' },
 ]
 
 export type PresetProviderTemplate = {
@@ -44,7 +47,7 @@ const ANTHROPIC_BETA_HEADERS = {
 export const PRESET_PROVIDER_TEMPLATES: ReadonlyArray<PresetProviderTemplate> = [
   {
     key: 'beichen',
-    name: '北辰 API 中转站',
+    name: '北辰 API',
     protocol: 'chat_completions',
     baseUrl: 'https://api.beichenapi.com/v1',
     hint: '使用北辰控制台生成的 API Key；可用模型与价格以平台实时信息为准。',
@@ -195,6 +198,14 @@ export const PRESET_PROVIDER_TEMPLATES: ReadonlyArray<PresetProviderTemplate> = 
     hint: '阿里云 Token Plan 套餐（国际站）',
   },
   {
+    key: 'alitp-cn',
+    name: '阿里云百炼 Token Plan 国内版',
+    aliases: ['Alibaba', 'Alibaba Token Plan', 'Aliyun', '阿里云', '百炼', '阿里云百炼', 'DashScope', 'Token Plan', 'token-plan.cn-beijing.maas.aliyuncs.com'],
+    protocol: 'chat_completions',
+    baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    hint: '阿里云百炼国内站 Token Plan 套餐；请使用 Token Plan 专属 API Key（不要与按量付费 Key 混用）；Anthropic 兼容地址为 https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic',
+  },
+  {
     key: 'xiaomi-tokenplan',
     name: '小米 MiMo (Token Plan)',
     protocol: 'chat_completions',
@@ -320,6 +331,14 @@ export const PRESET_PROVIDER_TEMPLATES: ReadonlyArray<PresetProviderTemplate> = 
     protocol: 'chat_completions',
     baseUrl: 'https://tokenhub-intl.tencentmaas.com/v1',
     hint: '腾讯 TokenHub 国际站按量 API Key',
+  },
+  {
+    key: 'tencent-tokenplan-cn',
+    name: '腾讯 Token Plan 国内版',
+    aliases: ['Tencent', '腾讯云', '腾讯', 'TokenHub', 'Token Plan', 'tokenhub.tencentmaas.com'],
+    protocol: 'chat_completions',
+    baseUrl: 'https://tokenhub.tencentmaas.com/plan/v3',
+    hint: '腾讯云国内站 Token Plan 套餐；请使用 Token Plan 专属 API Key（不是按量 TokenHub API Key 或 WorkBuddy 凭证）；Anthropic 兼容地址为 https://tokenhub.tencentmaas.com/plan/anthropic',
   },
   {
     key: 'xai',

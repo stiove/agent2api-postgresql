@@ -44,7 +44,7 @@
 
 关闭窗口默认最小化到托盘，网关继续在后台转发；彻底退出请在托盘图标右键选「退出」。
 
-> **macOS 首次打开**：dmg 里的应用未做 Apple 代码签名与公证（签名需要付费的 Apple Developer 账号，见 `.github/workflows/build.yml` 的说明），Gatekeeper 会拦下首次启动 —— 到「系统设置 → 隐私与安全性」里手动放行一次即可。
+> **macOS 首次打开与局域网权限**：dmg 里的应用默认采用临时签名（ad-hoc），未做付费 Apple Developer ID 签名与公证，Gatekeeper 会拦下首次启动 —— 到「系统设置 → 隐私与安全性」里手动放行一次即可。macOS 15+ 首次连接局域网服务时会弹出本地网络权限提示，允许即可；由于临时签名指纹随版本变化，覆盖升级后若局域网连接被拦截，可在「系统设置 → 隐私与安全性 → 本地网络」把 Agent2API 开关先关闭再重新打开。
 >
 > **Linux 桌面端**：托盘依赖 `libayatana-appindicator3`（多数桌面环境已自带）；若桌面环境下托盘图标不显示，装 `libayatana-appindicator3-1` 后重开即可。AppImage 首次运行前需要可执行位（`chmod +x`，程序在「打开安装包」时会自动补）。更新方式：deb 走系统安装器（装的时候会问一次密码），AppImage 是换文件即升级。
 >
@@ -160,6 +160,11 @@ http://<服务器IP>:3065/
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 监听地址（默认 `0.0.0.0`）/ 端口（默认 `3065`） |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 证书链和未加密私钥路径。同时设置后网关和面板都用 HTTPS，端口不变。两项均留空时仍用 HTTP，缺一项或加载失败时拒绝启动。 |
 | `AGENT2API_TRUSTED_PROXIES` | 可信反代 IP/CIDR 白名单（逗号分隔，如 `127.0.0.1/32,10.0.0.0/8`）。默认留空不信任转发头；仅直连对端命中白名单时从 `X-Forwarded-For` 自右向左解析真实客户端 IP |
+| `AGENT2API_IP_WHITELIST` | 全局 IP 白名单只读补充规则（逗号分隔 IP/CIDR，如 `10.0.0.0/8,203.0.113.5`）。与数据库规则合并生效，界面只读展示 |
+| `AGENT2API_IP_WHITELIST_DISABLE` | 置 `1` / `true` / `on` 临时旁路全局 IP 白名单（误锁应急解锁用；排障后请移除并重启） |
+| `AGENT2API_PANEL_ENTRY` | 指定管理面板登录安全入口路径（6～64 位字母、数字、`-`、`_`，如 `my-panel-8a3f`）。设置后未通过 `/<入口>` 访问面板或登录接口将返回 404，界面只读展示 |
+| `AGENT2API_PANEL_ENTRY_DISABLE` | 置 `1` / `true` / `on` 临时旁路登录安全入口（忘记入口应急解锁用；恢复后请移除并重启） |
+| `AGENT2API_ALLOW_API_KEY_MANAGEMENT` | 覆写「管理员登录开启后是否允许不受限 API Key 访问普通管理接口」（`1`/`true`/`0`/`false`）。未设置时跟随面板配置（默认关闭）；高危安全设置仍硬性要求管理员会话 |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推理请求体上限（正整数字节数，默认不限）。超限返回 413。 |
 | `AGENT2API_PANEL_PORT` | 面板分端口：管理面单独监听该端口，主端口只留 `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | 置 `1` 关闭 fail-closed（仅纯内网） |
@@ -168,6 +173,9 @@ http://<服务器IP>:3065/
 | `AGENT2API_BUN_PATH` | 指定本机 Bun 可执行文件绝对路径（需 1.2.0+），用于运行第三方兼容脚本插件，优先级高于界面配置 |
 | `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 空闲进程池上限（默认 `4`，范围 0~64；设为 `0` 时空闲进程用完即关） |
 | `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 空闲进程超时回收时间（秒，默认 `180`，范围 10~3600） |
+| `AGENT2API_SAFEGUARDS_ENABLED` | 开启 Claude Code Auto mode 服务器端安全检查：默认 `0` 关闭，置 `1` 开启（面板「设置 → 网关 → Claude Code 自动模式安全检查」保存的配置优先于环境变量） |
+| `AGENT2API_SAFEGUARDS_CLASSIFIER_MODEL` | Claude Code Auto mode 安全审核模型（填网关内任意已启用模型、别名或路由组，建议轻量模型；面板保存的配置优先于环境变量） |
+| `AGENT2API_SAFEGUARDS_TIMEOUT_SECS` | Claude Code Auto mode 单次安全审核超时（秒，默认 `20`，范围 5~120；面板保存的配置优先于环境变量） |
 
 **HTTPS**
 
@@ -219,7 +227,12 @@ services:
 | `AGENT2API_PANEL_PORT` | 面板分端口：设后面板（界面 + `/api/*`）单独监听该端口，公网只映射主端口即可把管理面留在内网（面板端口绑回环，写 `127.0.0.1:3066:3066`） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 监听地址（默认 `0.0.0.0`）/ 端口（默认 `3065`） |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 证书链和未加密私钥路径。同时设置后网关和面板都用 HTTPS，端口不变。两项均留空时仍用 HTTP，缺一项或加载失败时拒绝启动。 |
-| `AGENT2API_TRUSTED_PROXIES` | 可信反代 IP/CIDR 白名单（逗号分隔，如 `127.0.0.1/32,10.0.0.0/8`）。默认留空不信任转发头；仅直连对端命中白名单时从 `X-Forwarded-For` 自右向左解析真实客户端 IP |
+| `AGENT2API_TRUSTED_PROXIES` | 可信反代 IP/CIDR 白名单（逗号分隔，如 Docker 默认网桥 `172.17.0.1/32` 或内网段 `172.16.0.0/12`）。默认留空不信任转发头；仅直连对端命中白名单时从 `X-Forwarded-For` 自右向左解析真实客户端 IP。经 Nginx 等反代访问时务必配置，避免登录防爆破将网桥 IP 一并封禁 |
+| `AGENT2API_IP_WHITELIST` | 全局 IP 白名单只读补充规则（逗号分隔 IP/CIDR，如 `10.0.0.0/8,203.0.113.5`）。与数据库规则合并生效，界面只读展示 |
+| `AGENT2API_IP_WHITELIST_DISABLE` | 置 `1` / `true` / `on` 临时旁路全局 IP 白名单（误锁应急解锁用；排障后请移除并重启） |
+| `AGENT2API_PANEL_ENTRY` | 指定管理面板登录安全入口路径（6～64 位字母、数字、`-`、`_`，如 `my-panel-8a3f`）。设置后未通过 `/<入口>` 访问面板或登录接口将返回 404，界面只读展示 |
+| `AGENT2API_PANEL_ENTRY_DISABLE` | 置 `1` / `true` / `on` 临时旁路登录安全入口（忘记入口应急解锁用；恢复后请移除并重启） |
+| `AGENT2API_ALLOW_API_KEY_MANAGEMENT` | 覆写「管理员登录开启后是否允许不受限 API Key 访问普通管理接口」（`1`/`true`/`0`/`false`）。未设置时跟随面板配置（默认关闭）；高危安全设置仍硬性要求管理员会话 |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推理请求体上限（正整数字节数，默认不限）。超限返回 413。 |
 | `AGENT2API_ALLOW_NO_KEY` | 置 `1` 关闭 fail-closed（未配 Key 也放行 `/v1`，仅限纯内网） |
 | `AGENT2API_CAPTCHA_ENABLED` | 登录页人机验证：默认 `1` 开启，`0` 关闭 |
@@ -229,6 +242,9 @@ services:
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 会话图片压缩结果的内存缓存上限（MiB，默认 `128`，范围 8~4096，口径同上） |
 | `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 空闲进程池上限（默认 `4`，范围 0~64；设为 `0` 时空闲进程用完即关） |
 | `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 空闲进程超时回收时间（秒，默认 `180`，范围 10~3600） |
+| `AGENT2API_SAFEGUARDS_ENABLED` | 开启 Claude Code Auto mode 服务器端安全检查：默认 `0` 关闭，置 `1` 开启（面板「设置 → 网关 → Claude Code 自动模式安全检查」保存的配置优先于环境变量） |
+| `AGENT2API_SAFEGUARDS_CLASSIFIER_MODEL` | Claude Code Auto mode 安全审核模型（填网关内任意已启用模型、别名或路由组，建议轻量模型；面板保存的配置优先于环境变量） |
+| `AGENT2API_SAFEGUARDS_TIMEOUT_SECS` | Claude Code Auto mode 单次安全审核超时（秒，默认 `20`，范围 5~120；面板保存的配置优先于环境变量） |
 
 软件与插件更新只通过 [Agent2API 官网](https://agent2api.dev/downloads) 检查版本和下载安装包，不再支持自定义更新源或 GitHub 加速源，也不需要 GitHub 令牌。连接官网的出网代理仍可在「更新设置」中选择。
 
@@ -305,7 +321,7 @@ print(resp.choices[0].message.content)
 
 - **面板实时推送（`/api/panel/events`）必须关闭缓冲与 gzip 压缩**：服务端每 15 秒发送一次心跳并已下发 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-store, no-transform`，但若 Nginx 启用了 `gzip on`（或前置 CDN/反代启用了响应缓冲与压缩），小块事件流仍会被攒在缓冲区里，导致前端超时反复重连。
 - **保持 `/health` 原样转发**：面板会定期探测 `/health` 返回的 JSON 状态；若反代拦截、改写或未转发 `/health`，顶部会反复提示「未连接上服务器」。拆端口部署（设置 `AGENT2API_PANEL_PORT`）时，面板端口同样提供 `/health`（`3.6.3` 及更早版本未在面板端口挂载该路径，需在面板反代中将 `location = /health` 单独转发至网关端口）。
-- **透传真实客户端 IP（按需开启）**：网关默认只读取直连对端 IP，绝不默认信任 `X-Forwarded-For` 等请求头以防伪造；经同机或内网 Nginx 反代时，可为网关进程配置 `AGENT2API_TRUSTED_PROXIES`（例如同机填 `127.0.0.1/32`，容器网桥按实际代理 IP/CIDR 填写，多跳代理按白名单自右向左剥离，不单独读取 `X-Real-IP`）。仅将确认为受控反代的地址加入白名单。
+- **透传真实客户端 IP（反代部署务必配置）**：网关默认只读取直连对端 IP，绝不默认信任 `X-Forwarded-For` 等请求头以防伪造；同时面板默认开启连续登录失败自动封禁（仅豁免本机回环 `127.0.0.1` / `::1`）。在 **Docker 桥接网络 + Nginx 反代** 下若未配置白名单，所有访客流量都会落到容器网桥地址（如 `172.17.0.1`），一旦触发连续失败封禁会把包括管理员在内的所有经反代访问者一并拦住。请为网关配置 `AGENT2API_TRUSTED_PROXIES`（同机反代填 `127.0.0.1/32`，Docker 默认桥接填 `172.17.0.1/32`，自定义容器网络按实际反代 IP/CIDR 填写；多跳代理按白名单自右向左剥离，不单独读取 `X-Real-IP`），并确保 Nginx 透传 `X-Forwarded-For`。仅将确认为受控反代的地址加入白名单，切勿填 `0.0.0.0/0`。
 
 参考配置：
 
@@ -341,6 +357,29 @@ location = /api/panel/events {
 ```
 
 > 若 Nginx 前面还有 CDN、WAF 或多层反代，同样需要为 `/api/panel/events`（以及 `/v1/` 流式接口）关闭缓冲和压缩。
+>
+> **Docker 反代下网桥 IP 已被误封怎么自救解封？**
+>
+> 1. **推荐（无需动库）**：按上文为容器补上 `AGENT2API_TRUSTED_PROXIES`（例如 `172.17.0.1/32`）并确认 Nginx 已透传 `X-Forwarded-For`，重启容器后网关会识别到你的真实访客 IP，即可直接登录并在「设置 → 安全 → IP 黑名单与防爆破」中手动解封旧的网桥 IP。
+> 2. **应急清空黑名单**：IP 黑名单会持久化保存在 `agent2api.db` 的 `kv` 表（键名 `panelIpBlacklist`）中，单纯重启不会清空。若暂时无法调整反代，可先停止容器 / 服务，删掉该记录再重启（不影响账号、网关 Key 与日志）：
+>
+>    ```bash
+>    docker compose stop
+>    sqlite3 ./data/agent2api.db "DELETE FROM kv WHERE key='panelIpBlacklist';"
+>    docker compose start
+>    ```
+>
+>    应急解封后仍请尽快补全 `AGENT2API_TRUSTED_PROXIES`，避免再次触发误封。
+>
+> **全局 IP 白名单误锁怎么应急解除？**
+>
+> 1. **推荐（临时旁路）**：给服务或容器加上环境变量 `AGENT2API_IP_WHITELIST_DISABLE=1` 并重启，即可临时跳过白名单检查；登录面板进入「设置 → 安全 → 全局 IP 白名单」修正规则或关闭开关后，记得移除该环境变量并再次重启。
+> 2. **数据库清除**：白名单持久化保存在 `agent2api.db` 的 `kv` 表（键名 `panelIpWhitelist`）中。也可先停止服务 / 容器，执行 `sqlite3 ./data/agent2api.db "DELETE FROM kv WHERE key='panelIpWhitelist';"` 后重启（不影响账号、网关 Key 与日志）。
+>
+> **忘记登录安全入口怎么应急解除？**
+>
+> 1. **推荐（临时旁路）**：给服务或容器加上环境变量 `AGENT2API_PANEL_ENTRY_DISABLE=1` 并重启，即可临时跳过安全入口检查直接打开登录页；进入「设置 → 安全 → 管理面板安全入口」查看、修改或关闭后，记得移除该环境变量并再次重启。
+> 2. **数据库清除**：安全入口持久化保存在 `agent2api.db` 的 `kv` 表（键名 `panelSafeEntry`）中。也可先停止服务 / 容器，执行 `sqlite3 ./data/agent2api.db "DELETE FROM kv WHERE key='panelSafeEntry';"` 后重启（不影响账号、网关 Key 与日志）。
 
 ## 手机端
 

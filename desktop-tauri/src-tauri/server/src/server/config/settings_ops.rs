@@ -4,18 +4,24 @@ use super::*;
 
 // ─── 调试模式（debugMode）────────────────────────────────────
 
-/// 写入调试模式开关。
+/// 写入调试模式档位（关闭 / 仅错误 / 全部）。
 ///
 /// 与 `set_retry` 同一模式：内存快照与 raw 底稿一起改 —— 前者让下一个请求
 /// 立刻用新值（转发层逐请求读快照），后者保证写盘时不吃掉 config.json 里的
 /// 其它字段。返回是否落盘成功（失败时内存仍已更新，见调用点）。
-pub fn set_debug_mode(enabled: bool) -> bool {
+pub fn set_debug_mode_level(mode: DebugMode) -> bool {
     update_single_key(KEY_DEBUG_MODE, false, |config| {
         config
             .raw
-            .insert(KEY_DEBUG_MODE.to_string(), Value::Bool(enabled));
-        config.debug_mode = enabled;
+            .insert(KEY_DEBUG_MODE.to_string(), mode.to_config_value());
+        config.debug_mode = mode;
     })
+}
+
+/// 兼容旧布尔入口：`true` → `All`，`false` → `Off`。
+#[allow(dead_code)]
+pub fn set_debug_mode(enabled: bool) -> bool {
+    set_debug_mode_level(if enabled { DebugMode::All } else { DebugMode::Off })
 }
 
 // ─── 出站指纹脱敏（sanitizeBlacklistFingerprints）─────────────
@@ -101,6 +107,27 @@ pub fn set_cors_enabled(enabled: bool) -> bool {
             .raw
             .insert(KEY_CORS_ENABLED.to_string(), Value::Bool(enabled));
         config.cors_enabled = enabled;
+    })
+}
+
+/// 写入配额查询 API 开关；内存立即生效，写盘失败时本次运行内仍生效。
+pub fn set_quota_api_enabled(enabled: bool) -> bool {
+    update(|config| {
+        config
+            .raw
+            .insert(KEY_QUOTA_API_ENABLED.to_string(), Value::Bool(enabled));
+        config.quota_api_enabled = enabled;
+    })
+}
+
+/// 写入 `allowApiKeyManagement` 开关；内存立即生效，环境变量若设置了覆写仍以环境变量为准。
+pub fn set_allow_api_key_management(enabled: bool) -> bool {
+    update(|config| {
+        config.raw.insert(
+            KEY_ALLOW_API_KEY_MANAGEMENT.to_string(),
+            Value::Bool(enabled),
+        );
+        config.allow_api_key_management = enabled;
     })
 }
 

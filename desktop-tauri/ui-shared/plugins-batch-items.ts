@@ -1,8 +1,8 @@
-import type { HiddenAccountProvider, PackInstallSource, PackSummary, PluginsPayload, ScriptIdentityRecord, ScriptPackage, ScriptRecommendation, StorePlugin } from './plugins'
+import type { HiddenAccountProvider, PackInstallSource, PackSummary, PluginsPayload, PluginUpdate, ScriptIdentityRecord, ScriptPackage, ScriptRecommendation, StorePlugin } from './plugins'
 import { cachedPluginIconPath, resolvePluginIconSrc } from './provider-icons'
 import { isRecommendationInstalled, recommendationKey, reinstallRequest, scriptPluginName, scriptRecommendations, scriptSourceLabel, scriptUpdate } from './plugins-script-display'
 import { scriptUnavailableReason } from './plugins-script-catalog'
-import { resolveInstalledSourceMeta, resolveStoreSourceMeta, type PluginTranslate } from './plugins-store'
+import { resolveInstalledSourceMeta, resolveStoreSourceMeta, resolveThirdPartyUpdateTarget, type PluginTranslate, type ThirdPartyPrepareInput } from './plugins-store'
 import type { TaskPluginsPayload } from './task-plugins-types'
 
 export type PluginBatchAction = 'install' | 'update' | 'uninstall' | 'enable' | 'disable'
@@ -42,6 +42,7 @@ export type PluginBatchItem = {
   size?: number
   accounts: number
   required?: boolean
+  thirdPartyUpdate?: ThirdPartyPrepareInput | null
   pack?: PackSummary
   store?: StorePlugin
   script?: ScriptPackage
@@ -72,12 +73,16 @@ export type CollectorBatchPayload = {
     sourceKind?: 'official' | 'community_wasm' | 'custom_source'
     sourceName?: string | null
     installed?: boolean
+    hostCompatible?: boolean
+    upgradeAppRequired?: boolean
+    compatibilityReason?: string | null
     asset?: { size?: number } | null
   }>
   updates?: Array<{
     id: string
     latest: string
     sourceKind?: string
+    sourceId?: string | null
   }>
 }
 
@@ -103,6 +108,9 @@ export function collectorBatchItems(
     const store = storeById.get(pack.packId)
     const update = updateById.get(pack.packId)
     const officialUpdate = !update?.sourceKind || update.sourceKind === 'official'
+    const thirdPartyUpdate = update && !officialUpdate
+      ? resolveThirdPartyUpdateTarget(pack.packId, 'local_collector', pack.sourceInfo, update)
+      : null
     const sourceMeta = resolveInstalledSourceMeta(pack.sourceInfo, pack.signed, t, {
       officialLabel: t('官方'),
       localLabel: t('本地导入'),
@@ -122,7 +130,8 @@ export function collectorBatchItems(
       enabled: pack.enabled,
       installable: false,
       enableable: true,
-      updatable: Boolean(update && officialUpdate),
+      updatable: Boolean(update && (officialUpdate || thirdPartyUpdate) && store?.hostCompatible !== false && !store?.upgradeAppRequired),
+      thirdPartyUpdate,
       active: false,
       size: store?.asset?.size,
       accounts: 0,
@@ -132,7 +141,8 @@ export function collectorBatchItems(
     if (item.installed || installedIds.has(item.id)) continue
     const officialStore = !item.sourceKind || item.sourceKind === 'official'
     const sourceMeta = resolveStoreSourceMeta(item.sourceKind, item.sourceName, t)
-    const installable = Boolean(officialStore && item.asset !== null)
+    const needsUpgrade = item.hostCompatible === false || item.upgradeAppRequired === true
+    const installable = Boolean(officialStore && item.asset !== null && !needsUpgrade)
     rows.push({
       key: collectorSelectionKey(scope, item.id),
       kind: 'collector',
@@ -150,7 +160,9 @@ export function collectorBatchItems(
       updatable: false,
       active: false,
       size: item.asset?.size,
-      reason: item.asset === null ? t('暂未发布') : !officialStore ? t('第三方插件需单独确认权限后安装') : undefined,
+      reason: needsUpgrade
+        ? (item.compatibilityReason || t('需先升级主程序'))
+        : item.asset === null ? t('暂未发布') : !officialStore ? t('第三方插件需单独确认权限后安装') : undefined,
       accounts: 0,
     })
   }
@@ -167,6 +179,9 @@ export function taskBatchItems(payload: TaskPluginsPayload | null, t: PluginTran
     const store = storeById.get(plugin.id)
     const update = updateById.get(plugin.id)
     const officialUpdate = !update?.sourceKind || update.sourceKind === 'official'
+    const thirdPartyUpdate = update && !officialUpdate
+      ? resolveThirdPartyUpdateTarget(plugin.id, 'scheduled_task', plugin.sourceInfo, update)
+      : null
     const sourceMeta = resolveInstalledSourceMeta(plugin.sourceInfo, plugin.signed, t, {
       officialLabel: t('官方'),
       localLabel: plugin.source === 'local' && !plugin.sourceInfo ? t('本地自建') : t('本地导入'),
@@ -187,7 +202,8 @@ export function taskBatchItems(payload: TaskPluginsPayload | null, t: PluginTran
       enabled: plugin.enabled,
       installable: false,
       enableable: true,
-      updatable: Boolean(update && officialUpdate),
+      updatable: Boolean(update && (officialUpdate || thirdPartyUpdate) && store?.hostCompatible !== false && !store?.upgradeAppRequired),
+      thirdPartyUpdate,
       active: false,
       size: store?.asset?.size,
       accounts: 0,
@@ -197,7 +213,8 @@ export function taskBatchItems(payload: TaskPluginsPayload | null, t: PluginTran
     if (item.installed || installedIds.has(item.id)) continue
     const officialStore = !item.sourceKind || item.sourceKind === 'official'
     const sourceMeta = resolveStoreSourceMeta(item.sourceKind, item.sourceName, t)
-    const installable = Boolean(officialStore && item.asset)
+    const needsUpgrade = item.hostCompatible === false || item.upgradeAppRequired === true
+    const installable = Boolean(officialStore && item.asset && !needsUpgrade)
     rows.push({
       key: taskSelectionKey(item.id),
       kind: 'task',
@@ -214,7 +231,9 @@ export function taskBatchItems(payload: TaskPluginsPayload | null, t: PluginTran
       updatable: false,
       active: false,
       size: item.asset?.size,
-      reason: !item.asset ? t('暂未发布') : !officialStore ? t('第三方插件需单独确认权限后安装') : undefined,
+      reason: needsUpgrade
+        ? (item.compatibilityReason || t('需先升级主程序'))
+        : !item.asset ? t('暂未发布') : !officialStore ? t('第三方插件需单独确认权限后安装') : undefined,
       accounts: 0,
     })
   }
@@ -226,6 +245,23 @@ export function storeProviderIds(item: StorePlugin): string[] {
   if (declared.length) return declared
   // 兼容尚未返回 providers 字段的官方单提供商目录，不由名称猜测账号归属。
   return item.id.startsWith('agent2api-wasm-') ? [item.id.slice('agent2api-wasm-'.length)] : []
+}
+
+function resolvePackThirdPartyUpdate(pack: PackSummary, update?: PluginUpdate): ThirdPartyPrepareInput | null {
+  if (!update || !update.sourceKind || update.sourceKind === 'official') return null
+  if (update.sourceKind === 'community_wasm') {
+    return pack.providerCategory
+      ? { sourceKind: 'community_wasm', id: pack.id, category: pack.providerCategory }
+      : { sourceKind: 'community_wasm', id: pack.id }
+  }
+  if (update.sourceKind === 'custom_source') {
+    const sourceId = update.sourceId || (pack.source?.kind === 'custom_source' ? pack.source.source_id : '')
+    if (!sourceId) return null
+    return pack.providerCategory
+      ? { sourceKind: 'custom_source', id: pack.id, sourceId, category: pack.providerCategory }
+      : { sourceKind: 'custom_source', id: pack.id, sourceId }
+  }
+  return null
 }
 
 export function pluginBatchItems(payload: PluginsPayload | null, t: PluginTranslate, resolveIcon: (path: string) => string = path => path): PluginBatchItem[] {
@@ -243,6 +279,7 @@ export function pluginBatchItems(payload: PluginsPayload | null, t: PluginTransl
     const providers = pack.providers.map(provider => provider.id)
     const supported = pack.supportState !== 'legacy_unsupported'
     const officialUpdate = !update?.sourceKind || update.sourceKind === 'official'
+    const thirdPartyUpdate = resolvePackThirdPartyUpdate(pack, update)
     const packSource = pack.source?.kind === 'community_wasm' ? t('Agent2API 社区')
       : pack.source?.kind === 'custom_source' ? (pack.source.source_name || t('自定义源'))
         : pack.source?.kind === 'github_repo' ? t('GitHub 仓库')
@@ -250,7 +287,14 @@ export function pluginBatchItems(payload: PluginsPayload | null, t: PluginTransl
     rows.push({ key: packSelectionKey(pack.id), kind: 'pack', id: pack.id, name: store?.name || pack.name || pack.id,
       icon: resolvePluginIconSrc(pack.icon || store?.icon, resolveIcon), version: pack.version, latest: update?.latest, sourceLabel: packSource,
       providers, installed: true, enabled: pack.enabled, installable: false, enableable: supported && pack.entryPresent && !pack.unavailableReason && !pack.updateRequired,
-      updatable: officialUpdate && update?.available === true && !update.error && !update.repairing && supported,
+      updatable: (officialUpdate || Boolean(thirdPartyUpdate))
+        && update?.available === true
+        && !update.error
+        && !update.repairing
+        && supported
+        && update.hostCompatible !== false
+        && !update.upgradeAppRequired,
+      thirdPartyUpdate,
       active: activeOpIds.has(pack.id), size: update?.asset?.size, accounts: accountCount(providers), pack, store })
   }
   for (const store of payload.catalog?.plugins || []) {
@@ -258,13 +302,16 @@ export function pluginBatchItems(payload: PluginsPayload | null, t: PluginTransl
     if (installedPackIds.has(store.id)) continue
     const asset = store.platforms?.find(platform => platform.target === 'wasm32-unknown-unknown')
     const providers = storeProviderIds(store)
-    const installable = Boolean(store.version && asset && !store.error)
+    const needsUpgrade = store.hostCompatible === false || store.upgradeAppRequired === true
+    const installable = Boolean(store.version && asset && !store.error && !needsUpgrade)
     const storeSource = store.sourceKind === 'community_wasm' ? t('Agent2API 社区')
       : store.sourceKind === 'custom_source' ? (store.sourceName || t('自定义源')) : t('Agent2API 官方')
     rows.push({ key: packSelectionKey(store.id), kind: 'pack', id: store.id, name: store.name || store.id, icon: resolvePluginIconSrc(store.icon, resolveIcon),
       version: store.version, sourceLabel: storeSource, providers, installed: false, enabled: false,
       installable, enableable: false, updatable: false, active: activeOpIds.has(store.id), size: asset?.size,
-      reason: installable ? undefined : store.reason || t('当前通道暂无可安装的版本'), accounts: accountCount(providers), store })
+      reason: needsUpgrade
+        ? (store.compatibilityReason || t('需先升级主程序'))
+        : installable ? undefined : store.reason || t('当前通道暂无可安装的版本'), accounts: accountCount(providers), store })
   }
   const scripts = payload.scripts
   if (!scripts) return rows
@@ -369,13 +416,16 @@ export function missingPluginItems(
       return
     }
     const asset = row.store?.platforms.find(platform => platform.target === 'wasm32-unknown-unknown')
+    const needsUpgrade = row.store?.hostCompatible === false || row.store?.upgradeAppRequired === true
     required.push({
       ...row,
       required: true,
       providers: matched.length ? selectedProviders : row.providers,
       accounts: matched.reduce((sum, item) => sum + item.count, 0) || row.accounts,
-      installable: repairFile ? Boolean(row.store?.version && asset && !row.store.error) : row.installable,
-      reason: repairFile && !asset ? row.store?.reason ?? undefined : row.reason,
+      installable: needsUpgrade ? false : (repairFile ? Boolean(row.store?.version && asset && !row.store.error) : row.installable),
+      reason: needsUpgrade
+        ? (row.store?.compatibilityReason || t('需先升级主程序'))
+        : (repairFile && !asset ? row.store?.reason ?? undefined : row.reason),
     })
   }
   const toCandidate = (pack: ScriptPackage, original: string, current: string): PluginAliasCandidate => ({

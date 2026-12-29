@@ -46,7 +46,7 @@ Releases ship the artifacts below; pick the row that matches your machine:
 
 Closing the window minimizes to the tray by default and the gateway keeps forwarding in the background; to quit for real, right-click the tray icon and choose "Exit".
 
-> **First launch on macOS**: the app inside the dmg is neither code-signed nor notarized (signing needs a paid Apple Developer account — see `.github/workflows/build.yml`), so Gatekeeper blocks the first launch. Allow it once under "System Settings → Privacy & Security" and it opens normally afterwards.
+> **First launch & local network permission on macOS**: the app inside the dmg uses ad-hoc signing without a paid Apple Developer ID certificate or notarization, so Gatekeeper still blocks the first launch — allow it once under "System Settings → Privacy & Security". On macOS 15+, allow the Local Network prompt when connecting to LAN services; because an ad-hoc signature changes on each release, if LAN connections are blocked after upgrading, toggle Agent2API off and back on under "System Settings → Privacy & Security → Local Network".
 >
 > **Linux desktop notes**: the tray needs `libayatana-appindicator3` (most desktops ship it; install `libayatana-appindicator3-1` if the tray icon does not appear, then restart). An AppImage needs the executable bit before its first run (`chmod +x`; the app sets it automatically when you pick "Open installer"). Updates: deb goes through the system installer (it asks for your password once), while an AppImage is upgraded by replacing the file.
 >
@@ -152,6 +152,11 @@ Both the administrator and the gateway key can be preset with environment variab
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Listen address (default `0.0.0.0`) / port (default `3065`) |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Paths to the PEM certificate chain and unencrypted private key. Set both to serve the gateway and panel over HTTPS on their existing ports. Leave both empty for HTTP. A missing half or a load error prevents startup. |
 | `AGENT2API_TRUSTED_PROXIES` | Comma-separated trusted reverse-proxy IP/CIDR allowlist (e.g. `127.0.0.1/32,10.0.0.0/8`). Empty by default (forwarding headers are ignored); when the direct peer matches, the client IP is resolved right-to-left from `X-Forwarded-For` |
+| `AGENT2API_IP_WHITELIST` | Read-only global IP whitelist rules (comma-separated IP/CIDR, e.g. `10.0.0.0/8,203.0.113.5`). Merged with database rules and shown as read-only in the panel |
+| `AGENT2API_IP_WHITELIST_DISABLE` | Set to `1` / `true` / `on` to temporarily bypass the global IP whitelist (emergency recovery only; remove and restart after fixing rules) |
+| `AGENT2API_PANEL_ENTRY` | Enforce a custom panel login safe entry path (6–64 chars of letters, digits, `-`, `_`, e.g. `my-panel-8a3f`). Requests outside `/<entry>` get 404; shown as read-only in the panel |
+| `AGENT2API_PANEL_ENTRY_DISABLE` | Set to `1` / `true` / `on` to temporarily bypass the login safe entry (emergency recovery if forgotten; remove and restart afterward) |
+| `AGENT2API_ALLOW_API_KEY_MANAGEMENT` | Override whether unrestricted API keys may access standard management endpoints when admin login is enabled (`1`/`true`/`0`/`false`). Follows panel settings (default off) when unset; high-risk security endpoints always require an admin session |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | Maximum inference request body size in bytes (positive integer, unlimited by default). Larger requests return HTTP 413. |
 | `AGENT2API_PANEL_PORT` | Split the panel onto its own port: the management plane listens there and the main port only serves `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | Set to `1` to turn fail-closed off (private networks only) |
@@ -160,6 +165,9 @@ Both the administrator and the gateway key can be preset with environment variab
 | `AGENT2API_BUN_PATH` | Absolute path to a local Bun executable (1.2.0+) for third-party script plugins; takes precedence over UI settings |
 | `AGENT2API_AGY_MAX_POOLED_PROCS` | Upper bound of the Antigravity `agy acp` idle process pool (default `4`, range 0–64; `0` closes idle processes immediately after use) |
 | `AGENT2API_AGY_IDLE_TTL_SECS` | Idle timeout before reclaiming Antigravity `agy acp` processes (seconds, default `180`, range 10–3600) |
+| `AGENT2API_SAFEGUARDS_ENABLED` | Enable server-side safeguards for Claude Code Auto mode: default `0` (off), set `1` to enable (settings saved in Settings → Gateway → Claude Code Auto Mode Safeguards take precedence over env vars) |
+| `AGENT2API_SAFEGUARDS_CLASSIFIER_MODEL` | Classifier model for Claude Code Auto mode safeguards (any enabled model, alias, or route group in the gateway; a lightweight model is recommended; panel settings take precedence) |
+| `AGENT2API_SAFEGUARDS_TIMEOUT_SECS` | Per-review timeout for Claude Code Auto mode safeguards (seconds, default `20`, range 5–120; panel settings take precedence) |
 
 **HTTPS**
 
@@ -207,7 +215,12 @@ Environment variables (all optional):
 | `AGENT2API_PANEL_PORT` | Serve the panel (UI + `/api/*`) on its own port; map only the main port publicly to keep the management plane internal (bind the panel port as `127.0.0.1:3066:3066`) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Listen address (default `0.0.0.0`) / port (default `3065`) |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Paths to the PEM certificate chain and unencrypted private key. Set both to serve the gateway and panel over HTTPS on their existing ports. Leave both empty for HTTP. A missing half or a load error prevents startup. |
-| `AGENT2API_TRUSTED_PROXIES` | Comma-separated trusted reverse-proxy IP/CIDR allowlist (e.g. `127.0.0.1/32,10.0.0.0/8`). Empty by default (forwarding headers are ignored); when the direct peer matches, the client IP is resolved right-to-left from `X-Forwarded-For` |
+| `AGENT2API_TRUSTED_PROXIES` | Comma-separated trusted reverse-proxy IP/CIDR allowlist (e.g. Docker default bridge `172.17.0.1/32` or internal subnet `172.16.0.0/12`). Empty by default (forwarding headers are ignored); when the direct peer matches, the client IP is resolved right-to-left from `X-Forwarded-For`. Required behind Nginx or other reverse proxies so login brute-force protection does not ban the shared bridge IP |
+| `AGENT2API_IP_WHITELIST` | Read-only global IP whitelist rules (comma-separated IP/CIDR, e.g. `10.0.0.0/8,203.0.113.5`). Merged with database rules and shown as read-only in the panel |
+| `AGENT2API_IP_WHITELIST_DISABLE` | Set to `1` / `true` / `on` to temporarily bypass the global IP whitelist (emergency recovery only; remove and restart after fixing rules) |
+| `AGENT2API_PANEL_ENTRY` | Enforce a custom panel login safe entry path (6–64 chars of letters, digits, `-`, `_`, e.g. `my-panel-8a3f`). Requests outside `/<entry>` get 404; shown as read-only in the panel |
+| `AGENT2API_PANEL_ENTRY_DISABLE` | Set to `1` / `true` / `on` to temporarily bypass the login safe entry (emergency recovery if forgotten; remove and restart afterward) |
+| `AGENT2API_ALLOW_API_KEY_MANAGEMENT` | Override whether unrestricted API keys may access standard management endpoints when admin login is enabled (`1`/`true`/`0`/`false`). Follows panel settings (default off) when unset; high-risk security endpoints always require an admin session |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | Maximum inference request body size in bytes (positive integer, unlimited by default). Larger requests return HTTP 413. |
 | `AGENT2API_ALLOW_NO_KEY` | Set to `1` to serve `/v1` without any key — private networks only |
 | `AGENT2API_CAPTCHA_ENABLED` | Login-page human verification widget: `1` enabled (default), `0` disabled |
@@ -217,6 +230,9 @@ Environment variables (all optional):
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | Upper bound of the in-memory cache for compressed session images (MiB, default `128`, range 8–4096, same rules) |
 | `AGENT2API_AGY_MAX_POOLED_PROCS` | Upper bound of the Antigravity `agy acp` idle process pool (default `4`, range 0–64; `0` closes idle processes immediately after use) |
 | `AGENT2API_AGY_IDLE_TTL_SECS` | Idle timeout before reclaiming Antigravity `agy acp` processes (seconds, default `180`, range 10–3600) |
+| `AGENT2API_SAFEGUARDS_ENABLED` | Enable server-side safeguards for Claude Code Auto mode: default `0` (off), set `1` to enable (settings saved in Settings → Gateway → Claude Code Auto Mode Safeguards take precedence over env vars) |
+| `AGENT2API_SAFEGUARDS_CLASSIFIER_MODEL` | Classifier model for Claude Code Auto mode safeguards (any enabled model, alias, or route group in the gateway; a lightweight model is recommended; panel settings take precedence) |
+| `AGENT2API_SAFEGUARDS_TIMEOUT_SECS` | Per-review timeout for Claude Code Auto mode safeguards (seconds, default `20`, range 5–120; panel settings take precedence) |
 
 Software and plugin updates check versions and download packages only through the [Agent2API website](https://agent2api.dev/downloads). Custom update sources and GitHub accelerators are no longer supported, and no GitHub token is required. Select an outbound proxy for website access in Update settings.
 
@@ -293,7 +309,7 @@ When exposing the panel or gateway behind Nginx, increasing `proxy_read_timeout`
 
 - **Disable buffering and gzip for `/api/panel/events`**: the server sends a heartbeat every 15 seconds and sets `X-Accel-Buffering: no` plus `Cache-Control: no-cache, no-store, no-transform`, but if Nginx has `gzip on` (or an upstream CDN/proxy buffers or compresses responses), small SSE chunks can still be held in the buffer until the frontend times out and reconnects.
 - **Forward `/health` as-is**: the web panel periodically checks `/health` for its JSON status payload. If a proxy blocks, rewrites, or omits `/health`, the top banner will repeatedly report that the server is disconnected. In split-port deployments (`AGENT2API_PANEL_PORT`), the panel port also serves `/health` (versions `3.6.3` and earlier did not mount `/health` on the panel port, so older deployments must proxy `location = /health` to the gateway port).
-- **Preserve real client IPs (opt-in)**: by default, the gateway uses only the direct TCP peer address and ignores `X-Forwarded-For` / `X-Real-IP` to prevent header spoofing. Behind Nginx or another reverse proxy, set `AGENT2API_TRUSTED_PROXIES` on the gateway process (for example `127.0.0.1/32` on the same host, or your container/proxy CIDR; multi-hop chains are stripped right-to-left across trusted entries, and `X-Real-IP` is intentionally not used alone). Add only proxy addresses you control.
+- **Preserve real client IPs (required behind a reverse proxy)**: by default, the gateway uses only the direct TCP peer address and ignores `X-Forwarded-For` / `X-Real-IP` to prevent header spoofing. Meanwhile, panel brute-force auto-ban is enabled by default and only exempts loopback (`127.0.0.1` / `::1`). In a **Docker bridge network + Nginx** setup without a trusted-proxy allowlist, every visitor appears to come from the bridge gateway IP (such as `172.17.0.1`), so repeated login failures will ban that bridge IP and lock out all proxied users including the administrator. Set `AGENT2API_TRUSTED_PROXIES` on the gateway process (e.g. `127.0.0.1/32` on the same host, `172.17.0.1/32` for Docker's default bridge, or your actual proxy IP/CIDR for custom container networks; multi-hop chains are stripped right-to-left across trusted entries, and `X-Real-IP` is intentionally not used alone), and make sure Nginx forwards `X-Forwarded-For`. Add only proxy addresses you control; never use `0.0.0.0/0`.
 
 Reference configuration:
 
@@ -329,6 +345,29 @@ location = /api/panel/events {
 ```
 
 > If another CDN, WAF, or reverse proxy sits in front of Nginx, disable response buffering and compression for `/api/panel/events` (and `/v1/` streaming endpoints) there as well.
+>
+> **How to recover if the Docker bridge IP is already banned?**
+>
+> 1. **Recommended (no database edit needed)**: add `AGENT2API_TRUSTED_PROXIES` to the container (e.g. `172.17.0.1/32`), confirm Nginx forwards `X-Forwarded-For`, and restart the container. The gateway will then see your real client IP so you can sign in immediately and unban the old bridge IP under Settings → Security → IP Blacklist & Brute-Force Protection.
+> 2. **Emergency blacklist clear**: IP bans are persisted in the `kv` table of `agent2api.db` under key `panelIpBlacklist`, so a plain restart does not clear them. If you cannot update the reverse proxy right away, stop the container/service, delete that key, and start it again (accounts, gateway keys, and logs are untouched):
+>
+>    ```bash
+>    docker compose stop
+>    sqlite3 ./data/agent2api.db "DELETE FROM kv WHERE key='panelIpBlacklist';"
+>    docker compose start
+>    ```
+>
+>    Configure `AGENT2API_TRUSTED_PROXIES` promptly afterward so the bridge IP is not banned again.
+>
+> **How to recover if locked out by the global IP whitelist?**
+>
+> 1. **Recommended (temporary bypass)**: set `AGENT2API_IP_WHITELIST_DISABLE=1` on the service or container and restart to temporarily skip whitelist checks. Sign in and fix or disable the whitelist under Settings → Security → Global IP Whitelist, then remove the variable and restart again.
+> 2. **Clear from database**: the whitelist is persisted in the `kv` table of `agent2api.db` under key `panelIpWhitelist`. Stop the service/container, run `sqlite3 ./data/agent2api.db "DELETE FROM kv WHERE key='panelIpWhitelist';"`, and start it again (accounts, gateway keys, and logs are untouched).
+>
+> **How to recover if you forget the login safe entry path?**
+>
+> 1. **Recommended (temporary bypass)**: set `AGENT2API_PANEL_ENTRY_DISABLE=1` on the service or container and restart to temporarily bypass the safe entry check. Sign in and inspect, update, or disable it under Settings → Security → Panel Safe Entry, then remove the variable and restart again.
+> 2. **Clear from database**: the safe entry is persisted in the `kv` table of `agent2api.db` under key `panelSafeEntry`. Stop the service/container, run `sqlite3 ./data/agent2api.db "DELETE FROM kv WHERE key='panelSafeEntry';"`, and start it again (accounts, gateway keys, and logs are untouched).
 
 ## Mobile
 

@@ -154,6 +154,7 @@ mod shutdown;
 pub use core::runtime_capacity::{active_work_counts, ActiveWorkCounts};
 pub use shutdown::ServerHandle;
 mod panel_captcha;
+mod plugin_captcha;
 pub mod request_stats;
 mod static_files;
 pub mod trusted_proxies;
@@ -397,11 +398,17 @@ impl ServerState {
     pub fn initialize_headless_access(&self) -> Result<(), String> {
         #[cfg(feature = "postgres-backend")]
         if self.postgres().is_some() {
+            access::load_ip_blacklist();
+            access::load_ip_whitelist();
+            access::load_safe_entry();
             return Ok(());
         }
         access::attach_db(self.db().cloned());
         access::load_refresh_tokens();
         access::load_access_tokens();
+        access::load_ip_blacklist();
+        access::load_ip_whitelist();
+        access::load_safe_entry();
         access::sync_env_admin_to_store();
         Ok(())
     }
@@ -534,12 +541,8 @@ impl ServerState {
             StartupDatabase::Postgres(store) => initialize_postgres_services(store, verbose)?,
             StartupDatabase::Sqlite(_) => initialize_sqlite_services(&db),
         };
-        if core::checkin_schedules::extend_providers_once() {
-            logging::console_line(
-                "[Checkin]",
-                "已把新加入的签到提供商补进定时条目的签到范围",
-            );
-        }
+        // 定时签到的「签到范围」一次性补齐统一由插件加载/热切换完成时触发
+        // （`checkin_schedules::extend_plugin_providers_once`），不再依赖内置常量表。
         // ── 旧文件一次性迁移：**本切片起不再自动跑** ────────────────
         // 它现在由用户在升级弹窗里点「升级」触发（`POST /api/upgrade/run`）。
         // 为什么改成手动：需求是「弹窗告诉用户换了 SQLite，点升级才开始导」——
@@ -623,7 +626,9 @@ impl ServerState {
         // 的 RPC 缓存在这里首次填充），于是首个 `/v1/models` 请求不必等一次 RPC。
         // 必须在上面那次 `install` 之后 —— 账号库先就绪，插件才能读到记录。
         core::providers::adapter::restore_cached_catalogs();
-        let upstream = UpstreamService::new(store.clone(), auth.clone());
+        let drain_cutoff = tokio_util::sync::CancellationToken::new();
+        let upstream = UpstreamService::new(store.clone(), auth.clone())
+            .with_shutdown(drain_cutoff.clone());
 
         // ── 定时签到与软件更新（切片 6）──────────────────────────
         // 两者都是进程级句柄（同 config / logging 的模式）：
@@ -740,7 +745,7 @@ impl ServerState {
             advertisements,
             docs,
             panel_events_stop: tokio_util::sync::CancellationToken::new(),
-            drain_cutoff: tokio_util::sync::CancellationToken::new(),
+            drain_cutoff,
             db,
             upgrade_pending: Arc::new(AtomicBool::new(upgrade_pending)),
             startup_maintenance: Arc::new(AtomicBool::new(false)),

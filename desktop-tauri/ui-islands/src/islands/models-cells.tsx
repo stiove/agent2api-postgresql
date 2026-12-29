@@ -1,6 +1,6 @@
 import * as React from 'react'
 import {
-  Badge, Button, Checkbox, Switch, TableCell, cn,
+  Badge, Button, Checkbox, Spinner, Switch, TableCell, cn,
 } from '@ui'
 import { t } from '../i18n'
 import * as customSource from './models-custom-source'
@@ -9,6 +9,12 @@ import { bindingReasoningLevel, modelReasoning } from './models-reasoning'
 import { testBlockReason, type ModelTestTarget } from './model-test-dialog'
 import { fingerprintVerdictMeta, useLastFingerprint } from './model-fingerprint-store'
 import { useLastConnectivityTest } from './model-test-store'
+import {
+  findRunningBatchTask,
+  findRunningSingleTaskForModel,
+  focusModelTestTask,
+  useModelFingerprintRunning,
+} from './model-test-tasks-store'
 import { isNonChatModel } from './models-batch-test-dialog'
 import {
   BOOLEAN_KEYS, CAPABILITY_LABELS, capabilitiesOf, capabilityState, capabilityTip, capSourceOf,
@@ -85,6 +91,7 @@ export const ModelCell = React.memo(function ModelCell({ columns, model, selecti
   const pending = pendingProp ?? getSnapshot().pending
   const busyRow = pending.has(rowKeyOf(model))
   const lastFingerprint = useLastFingerprint(model.provider || '', model.id)
+  const fpRunning = useModelFingerprintRunning(model.provider || '', model.id)
   const lastConnectivity = useLastConnectivityTest(model.provider || '', model.id)
   const showRateCol = columns.some(col => col.key === 'rate')
   const showVisibilityCol = columns.some(col => col.key === 'visibility')
@@ -256,12 +263,18 @@ export const ModelCell = React.memo(function ModelCell({ columns, model, selecti
       || row.supports_image_generation === true
       || row.supports_image_editing === true
       || row.effectiveProtocol === 'images'
+      || row.effectiveProtocol === 'images_edits'
     const isEmbedding = row.kind === 'embedding' || row.supports_embeddings === true || row.effectiveProtocol === 'embeddings'
     const isRerank = row.kind === 'rerank' || row.supports_rerank === true || row.effectiveProtocol === 'rerank'
     const isDecision = row.kind === 'decision'
       || row.supports_decisions === true
       || row.effectiveProtocol === 'decisions'
       || row.effectiveProtocol === 'systemone'
+    const isSpeech = row.kind === 'speech'
+      || row.effectiveProtocol === 'tts'
+      || row.effectiveProtocol === 'gemini_tts'
+    const isTranscription = row.kind === 'transcription'
+      || row.effectiveProtocol === 'transcription'
     const imageTags: Array<{ key: string; label: string; title: string }> = []
     if (isImage) {
       if (row.supports_image_generation) imageTags.push({ key: 'generate', label: t('图片生成'), title: 'POST /v1/images/generations' })
@@ -300,6 +313,14 @@ export const ModelCell = React.memo(function ModelCell({ columns, model, selecti
         ) : isDecision ? (
           <span className='mm-spec-img-tags'>
             <span className='binding-default' title='POST /v1/decisions · /v1/systemone'>{t('决策评估')}</span>
+          </span>
+        ) : isSpeech ? (
+          <span className='mm-spec-img-tags'>
+            <span className='binding-default' title='POST /v1/audio/speech'>{t('语音合成')}</span>
+          </span>
+        ) : isTranscription ? (
+          <span className='mm-spec-img-tags'>
+            <span className='binding-default' title='POST /v1/audio/transcriptions'>{t('语音转写')}</span>
           </span>
         ) : (
           <span className='mm-spec-dots'>
@@ -400,7 +421,20 @@ export const ModelCell = React.memo(function ModelCell({ columns, model, selecti
                     title={t('上次连通性测试（{at}）：{summary}', { at: lastConnectivity.at, summary: lastConnectivity.summary })}
                     onClick={e => {
                       e.stopPropagation()
-                      setTestTarget({ provider: row.provider || '', id: row.id, initialMode: 'connectivity' })
+                      const rowProvider = row.provider || ''
+                      if (isRunning) {
+                        const runningSingle = findRunningSingleTaskForModel(rowProvider, row.id)
+                        if (runningSingle) {
+                          focusModelTestTask(runningSingle.id)
+                          return
+                        }
+                        const runningBatch = findRunningBatchTask()
+                        if (runningBatch && runningBatch.mode === 'connectivity') {
+                          focusModelTestTask(runningBatch.id)
+                          return
+                        }
+                      }
+                      setTestTarget({ provider: rowProvider, id: row.id, initialMode: 'connectivity' })
                     }}
                   >
                     <i className='mm-test-dot' aria-hidden='true' />
@@ -432,6 +466,28 @@ export const ModelCell = React.memo(function ModelCell({ columns, model, selecti
         )
       }
       case 'fingerprint': {
+        if (fpRunning) {
+          return (
+            <TableCell className={cellClass('cell-fingerprint', column.align)}>
+              <Button
+                variant='ghost'
+                size='default'
+                type='button'
+                className='caps-open fp-open is-running'
+                title={fpRunning.detail}
+                onClick={e => {
+                  e.stopPropagation()
+                  focusModelTestTask(fpRunning.taskId)
+                }}
+              >
+                <span className='mm-fp-running-badge'>
+                  <Spinner className='size-3 shrink-0' />
+                  <span>{fpRunning.label}</span>
+                </span>
+              </Button>
+            </TableCell>
+          )
+        }
         if (isNonChatModel(row)) {
           return (
             <TableCell className={cellClass('cell-fingerprint', column.align)}>

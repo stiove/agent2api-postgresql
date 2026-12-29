@@ -5,9 +5,107 @@ use reqwest::{
 };
 use serde_json::{json, Value};
 use std::{
+    error::Error as StdError,
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
     sync::OnceLock,
     time::{Duration, Instant},
 };
+
+/// macOS 上 `EHOSTUNREACH`（No route to host）的系统错误码；macOS 15+ NECP 静默拦截局域网连接时会返回此错误。
+const MACOS_EHOSTUNREACH: i32 = 65;
+
+fn is_local_network_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    ip.is_private() || ip.is_link_local() || is_cgnat
+}
+
+fn is_local_network_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_network_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    let is_ula = (first & 0xfe00) == 0xfc00;
+    let is_link_local = (first & 0xffc0) == 0xfe80;
+    is_ula || is_link_local
+}
+
+/// 判断目标地址是否指向局域网/内网主机（排除本机回环）。
+pub(super) fn is_local_network_base(base: &str) -> bool {
+    let Ok(url) = url::Url::parse(base) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_local_network_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_local_network_ipv6(ip),
+        Some(url::Host::Domain(raw)) => {
+            let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() || host == "localhost" {
+                return false;
+            }
+            host.ends_with(".local")
+                || host.ends_with(".lan")
+                || host.ends_with(".home.arpa")
+                || host.ends_with(".internal")
+                || !host.contains('.')
+        }
+        None => false,
+    }
+}
+
+fn is_host_unreachable_chain(err: &(dyn StdError + 'static), is_macos: bool) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(node) = cur {
+        if let Some(io_err) = node.downcast_ref::<io::Error>() {
+            if io_err.kind() == io::ErrorKind::HostUnreachable {
+                return true;
+            }
+            if is_macos && io_err.raw_os_error() == Some(MACOS_EHOSTUNREACH) {
+                return true;
+            }
+        }
+        let lower = node.to_string().to_ascii_lowercase();
+        if lower.contains("no route to host")
+            || lower.contains("ehostunreach")
+            || (is_macos && lower.contains("os error 65"))
+        {
+            return true;
+        }
+        cur = node.source();
+    }
+    false
+}
+
+fn format_connect_error_for_platform(
+    base: &str,
+    is_timeout: bool,
+    host_unreachable: bool,
+    is_macos: bool,
+) -> String {
+    if is_timeout {
+        format!("等待服务器 {base} 响应超时")
+    } else if is_macos && host_unreachable && is_local_network_base(base) {
+        format!(
+            "无法连接服务器 {base}，系统可能拦截了局域网访问。请前往「系统设置 → 隐私与安全性 → 本地网络」确认已允许 Agent2API；若开关已开启（例如覆盖升级后），请先关闭再重新打开后重试。"
+        )
+    } else {
+        format!("无法连接服务器 {base}，请检查网络、端口或 HTTPS 证书。")
+    }
+}
+
+/// 统一格式化远端连接失败提示；macOS 15+ 连接局域网遇到 NECP 拦截（EHOSTUNREACH / errno 65）时给出权限排查指引。
+pub(super) fn format_connect_error(base: &str, err: &reqwest::Error) -> String {
+    let is_macos = cfg!(target_os = "macos");
+    let host_unreachable = !err.is_timeout() && is_host_unreachable_chain(err, is_macos);
+    format_connect_error_for_platform(base, err.is_timeout(), host_unreachable, is_macos)
+}
 
 pub(super) fn client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -61,14 +159,21 @@ async fn send(
     if let Some(body) = body {
         req = req.json(body);
     }
-    req.send().await.map_err(|e| {
-        if e.is_timeout() {
-            format!("等待服务器 {base} 响应超时")
-        } else {
-            format!("无法连接服务器 {base}，请检查网络、端口或 HTTPS 证书。")
-        }
-    })
+    req.send()
+        .await
+        .map_err(|e| format_connect_error(base, &e))
 }
+pub(super) fn attach_entry(headers: &mut HeaderMap, entry_path: &str) -> Result<(), String> {
+    let trimmed = entry_path.trim().trim_matches('/').trim();
+    if !trimmed.is_empty() {
+        headers.insert(
+            HeaderName::from_static("x-panel-entry"),
+            HeaderValue::from_str(trimmed).map_err(|_| "安全入口格式错误")?,
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn headers(c: &Credential) -> Result<HeaderMap, String> {
     let mut h = HeaderMap::new();
     let (key, value) = if !c.key.is_empty() {
@@ -80,6 +185,12 @@ pub(super) fn headers(c: &Credential) -> Result<HeaderMap, String> {
         HeaderName::from_static(key),
         HeaderValue::from_str(value).map_err(|_| "登录凭证格式错误")?,
     );
+    Ok(h)
+}
+
+pub(super) fn headers_with_entry(c: &Credential, entry_path: &str) -> Result<HeaderMap, String> {
+    let mut h = headers(c)?;
+    attach_entry(&mut h, entry_path)?;
     Ok(h)
 }
 pub(super) async fn json_body(mut response: Response) -> Result<Value, String> {
@@ -105,12 +216,14 @@ pub(super) async fn json_body(mut response: Response) -> Result<Value, String> {
 }
 pub async fn challenge(connection: Option<&str>) -> Result<Value, String> {
     let (p, _, _) = store::current(connection)?;
+    let mut h = HeaderMap::new();
+    attach_entry(&mut h, &p.entry_path)?;
     let value = json_body(
         send(
             &p.base,
             "/api/panel/captcha",
             Method::GET,
-            HeaderMap::new(),
+            h,
             None,
             10,
         )
@@ -176,17 +289,27 @@ fn compare_pair(
     }
 }
 
-pub async fn probe(raw: &str) -> Result<Value, String> {
-    let base = store::normalize(raw)?;
+pub async fn probe(raw: &str, raw_entry: &str) -> Result<Value, String> {
+    let (base, entry_path) = store::parse_base_and_entry(raw, raw_entry)?;
     let started = Instant::now();
+    let mut panel_headers = HeaderMap::new();
+    attach_entry(&mut panel_headers, &entry_path)?;
     // 健康检查与面板状态并行发送并放宽到 12 秒，避免窄带宽或瞬时拥堵把正常远端误判为掉线。
     let (health_res, panel_res) = tokio::join!(
         send(&base, "/health", Method::GET, HeaderMap::new(), None, 12),
-        send(&base, "/api/panel/status", Method::GET, HeaderMap::new(), None, 12),
+        send(&base, "/api/panel/status", Method::GET, panel_headers, None, 12),
     );
     let health = json_body(health_res?).await?;
     let latency = started.elapsed().as_millis().max(1) as u64;
-    let panel = json_body(panel_res?).await?;
+    let panel_response = panel_res?;
+    if panel_response.status().as_u16() == 404 {
+        return Err(if entry_path.is_empty() {
+            "服务器已连通，但管理入口返回 404。若服务器已启用登录安全入口，请填写安全入口路径后重试。".into()
+        } else {
+            "服务器已连通，但安全入口校验未通过（HTTP 404），请核对安全入口路径是否正确（区分大小写）。".into()
+        });
+    }
+    let panel = json_body(panel_response).await?;
     if !health["status"].is_string() || !panel["registered"].is_boolean() {
         return Err("该地址不是兼容的 Agent2API 服务器".into());
     }
@@ -211,6 +334,7 @@ pub async fn probe(raw: &str) -> Result<Value, String> {
         "compatibility": compatibility,
         "panel": panel,
         "base": base,
+        "entryPath": entry_path,
     }))
 }
 fn now() -> i64 {
@@ -239,9 +363,10 @@ fn save(conn: &str, id: &str, c: Option<Credential>) -> Result<(), String> {
         s.credential(id, c)
     })
 }
-async fn token_request(base: &str, path: &str, body: &Value) -> Result<Value, String> {
+async fn token_request(base: &str, entry_path: &str, path: &str, body: &Value) -> Result<Value, String> {
     let mut h = HeaderMap::new();
     h.insert("x-panel-auth-mode", HeaderValue::from_static("body"));
+    attach_entry(&mut h, entry_path)?;
     json_body(send(base, path, Method::POST, h, Some(body), 25).await?).await
 }
 pub async fn login(conn: &str, kind: &str, input: &Value) -> Result<(), String> {
@@ -268,7 +393,7 @@ pub async fn login(conn: &str, kind: &str, input: &Value) -> Result<(), String> 
                 ..Default::default()
             };
             // 健康检查和公开模型清单不验证管理权限。必须实际调用受保护的管理接口。
-            json_body(send(&p.base, "/api/cors", Method::GET, headers(&c)?, None, 12).await?)
+            json_body(send(&p.base, "/api/cors", Method::GET, headers_with_entry(&c, &p.entry_path)?, None, 12).await?)
                 .await?;
             c
         }
@@ -276,7 +401,7 @@ pub async fn login(conn: &str, kind: &str, input: &Value) -> Result<(), String> 
             let username = input["username"].as_str().unwrap_or("").trim();
             let body = json!({"username":username,"password":input["password"],"captcha":input["captcha"]});
             tokens(
-                &token_request(&p.base, &format!("/api/panel/{kind}?auth-mode=body"), &body)
+                &token_request(&p.base, &p.entry_path, &format!("/api/panel/{kind}?auth-mode=body"), &body)
                     .await?,
                 username,
             )?
@@ -284,6 +409,7 @@ pub async fn login(conn: &str, kind: &str, input: &Value) -> Result<(), String> 
         "exchange" => tokens(
             &token_request(
                 &p.base,
+                &p.entry_path,
                 "/api/panel/oauth/exchange?auth-mode=body",
                 &json!({"ticket":input["ticket"]}),
             )
@@ -300,12 +426,14 @@ pub async fn oauth(conn: &str, input: &Value, poll: bool) -> Result<Value, Strin
         let state =
             url::form_urlencoded::byte_serialize(input["state"].as_str().unwrap_or("").as_bytes())
                 .collect::<String>();
+        let mut h = HeaderMap::new();
+        attach_entry(&mut h, &p.entry_path)?;
         json_body(
             send(
                 &p.base,
                 &format!("/api/panel/oauth/poll?state={state}"),
                 Method::GET,
-                HeaderMap::new(),
+                h,
                 None,
                 12,
             )
@@ -315,6 +443,7 @@ pub async fn oauth(conn: &str, input: &Value, poll: bool) -> Result<Value, Strin
     } else {
         token_request(
             &p.base,
+            &p.entry_path,
             "/api/panel/oauth/start-url",
             &json!({"origin":p.base,"provider":input["provider"]}),
         )
@@ -328,7 +457,7 @@ pub async fn logout(conn: &str) -> Result<(), String> {
     let (p, _, c) = store::current(Some(conn))?;
     save(conn, &p.id, None)?;
     if let Some(c) = c.filter(|c| !c.refresh.is_empty()) {
-        let mut h = headers(&c)?;
+        let mut h = headers_with_entry(&c, &p.entry_path)?;
         h.insert(
             "x-panel-refresh",
             HeaderValue::from_str(&c.refresh).map_err(|_| "登录凭证格式错误")?,
@@ -361,6 +490,7 @@ pub(super) async fn credential(
     }
     let mut h = HeaderMap::new();
     h.insert("x-panel-auth-mode", HeaderValue::from_static("body"));
+    attach_entry(&mut h, &p.entry_path)?;
     h.insert(
         "x-panel-refresh",
         HeaderValue::from_str(&c.refresh).map_err(|_| "登录凭证格式错误")?,
@@ -387,7 +517,7 @@ pub async fn direct(conn: &str, base: &str, force: bool) -> Result<Value, String
     if base != p.base {
         return Err("服务器地址已变化".into());
     }
-    let h = headers(&credential(conn, None, force).await?)?;
+    let h = headers_with_entry(&credential(conn, None, force).await?, &p.entry_path)?;
     Ok(Value::Object(
         h.iter()
             .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
@@ -423,7 +553,7 @@ pub(super) async fn desktop_launch_call(
     let mut c = credential(conn, None, false).await?;
     for attempt in 0..2 {
         store::check(Some(conn))?;
-        let mut h = headers(&c)?;
+        let mut h = headers_with_entry(&c, &p.entry_path)?;
         h.insert(
             "x-agent2api-desktop-client",
             HeaderValue::from_static(desktop_client_platform()),
@@ -436,13 +566,7 @@ pub(super) async fn desktop_launch_call(
             .timeout(Duration::from_secs(timeout_secs))
             .send()
             .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    format!("等待服务器 {} 响应超时", p.base)
-                } else {
-                    format!("无法连接服务器 {}，请检查网络、端口或 HTTPS 证书。", p.base)
-                }
-            })?;
+            .map_err(|e| format_connect_error(&p.base, &e))?;
         let status = res.status().as_u16();
         let raw = res.text().await.map_err(|_| "读取服务器响应失败")?;
         store::check(Some(conn))?;
@@ -500,7 +624,7 @@ pub(super) async fn desktop_launch_server_call(
     let mut c = credential(conn, None, false).await?;
     for attempt in 0..2 {
         store::check(Some(conn))?;
-        let mut h = headers(&c)?;
+        let mut h = headers_with_entry(&c, &p.entry_path)?;
         h.insert(
             "x-agent2api-desktop-client",
             HeaderValue::from_static(desktop_client_platform()),
@@ -517,13 +641,10 @@ pub(super) async fn desktop_launch_server_call(
         if let Some(payload) = data {
             req = req.json(payload);
         }
-        let res = req.send().await.map_err(|e| {
-            if e.is_timeout() {
-                format!("等待服务器 {} 响应超时", p.base)
-            } else {
-                format!("无法连接服务器 {}，请检查网络、端口或 HTTPS 证书。", p.base)
-            }
-        })?;
+        let res = req
+            .send()
+            .await
+            .map_err(|e| format_connect_error(&p.base, &e))?;
         let status = res.status().as_u16();
         let raw = res.text().await.map_err(|_| "读取服务器响应失败")?;
         store::check(Some(conn))?;
@@ -626,7 +747,7 @@ async fn request_inner(
     let max_attempts = if allow_auth_replay { 2 } else { 1 };
     for attempt in 0..max_attempts {
         store::check(Some(conn))?;
-        let mut h = headers(&c)?;
+        let mut h = headers_with_entry(&c, &p.entry_path)?;
         if let Some(key) = model_key {
             if path != "/api/models/test" {
                 return Err("此处不能指定模型 Key".into());
@@ -714,5 +835,75 @@ mod tests {
         let unknown = evaluate_compatibility("3.6.2", None, None);
         assert_eq!(unknown["status"], "unknown");
         assert_eq!(unknown["severity"], "none");
+    }
+
+    #[test]
+    fn detects_local_network_bases_and_excludes_loopback_and_public_hosts() {
+        assert!(is_local_network_base("http://192.168.1.20:3065"));
+        assert!(is_local_network_base("http://10.0.0.8:3065"));
+        assert!(is_local_network_base("http://172.16.4.9:3065"));
+        assert!(is_local_network_base("http://169.254.1.2:3065"));
+        assert!(is_local_network_base("http://100.64.0.12:3065"));
+        assert!(is_local_network_base("http://[fd12:3456:789a::1]:3065"));
+        assert!(is_local_network_base("http://[fe80::1]:3065"));
+        assert!(is_local_network_base("http://mac-mini.local:3065"));
+        assert!(is_local_network_base("http://gateway.lan:3065"));
+        assert!(is_local_network_base("http://nas:3065"));
+
+        assert!(!is_local_network_base("http://127.0.0.1:3065"));
+        assert!(!is_local_network_base("http://localhost:3065"));
+        assert!(!is_local_network_base("http://[::1]:3065"));
+        assert!(!is_local_network_base("https://agent2api.dev"));
+        assert!(!is_local_network_base("http://8.8.8.8:3065"));
+    }
+
+    #[test]
+    fn detects_host_unreachable_io_error_chain_and_formats_macos_local_network_hint() {
+        let unreachable_kind = io::Error::new(io::ErrorKind::HostUnreachable, "No route to host");
+        assert!(is_host_unreachable_chain(&unreachable_kind, true));
+
+        let macos_errno_65 = io::Error::from_raw_os_error(MACOS_EHOSTUNREACH);
+        assert!(is_host_unreachable_chain(&macos_errno_65, true));
+        assert!(!is_host_unreachable_chain(&macos_errno_65, false));
+
+        let mac_lan_msg = format_connect_error_for_platform(
+            "http://192.168.1.20:3065",
+            false,
+            true,
+            true,
+        );
+        assert!(mac_lan_msg.starts_with("无法连接服务器 http://192.168.1.20:3065"));
+        assert!(mac_lan_msg.contains("系统设置 → 隐私与安全性 → 本地网络"));
+
+        // 公网地址、超时与非 macOS 均保持通用提示，不误导用户去检查本地网络权限
+        let mac_public_msg = format_connect_error_for_platform(
+            "https://example.com",
+            false,
+            true,
+            true,
+        );
+        assert_eq!(
+            mac_public_msg,
+            "无法连接服务器 https://example.com，请检查网络、端口或 HTTPS 证书。"
+        );
+
+        let non_mac_lan_msg = format_connect_error_for_platform(
+            "http://192.168.1.20:3065",
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            non_mac_lan_msg,
+            "无法连接服务器 http://192.168.1.20:3065，请检查网络、端口或 HTTPS 证书。"
+        );
+
+        let timeout_msg = format_connect_error_for_platform(
+            "http://192.168.1.20:3065",
+            true,
+            true,
+            true,
+        );
+        assert_eq!(timeout_msg, "等待服务器 http://192.168.1.20:3065 响应超时");
     }
 }

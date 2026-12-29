@@ -46,7 +46,7 @@ impl<'a> ConfigRepository<'a> {
     }
 
     /// Replace only configuration rows. Reserved keys belong to other repositories.
-    pub async fn replace(&self, raw: &Map<String, Value>) -> Result<(), String> {
+    pub async fn replace(&self, raw: &Map<String, Value>) -> Result<Vec<String>, String> {
         let values = raw
             .iter()
             .map(|(key, value)| encode_config_entry(key, value).map(|encoded| (key, encoded)))
@@ -87,6 +87,34 @@ impl<'a> ConfigRepository<'a> {
             .map_err(config_error)?;
         }
 
+        tx.commit().await.map_err(config_error)?;
+        Ok(stale)
+    }
+
+    pub async fn write_key_and_remove(
+        &self,
+        key: &str,
+        value: &Value,
+        remove_key: &str,
+    ) -> Result<(), String> {
+        let encoded = encode_config_entry(key, value)?;
+        let mut tx = self.pool.begin().await.map_err(config_error)?;
+        sqlx::query(
+            "INSERT INTO agent2api.kv (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(encoded)
+        .execute(&mut *tx)
+        .await
+        .map_err(config_error)?;
+        if !remove_key.is_empty() && !crate::server::db::schema::is_reserved(remove_key) {
+            sqlx::query("DELETE FROM agent2api.kv WHERE key = $1")
+                .bind(remove_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(config_error)?;
+        }
         tx.commit().await.map_err(config_error)
     }
 }

@@ -24,7 +24,8 @@ import type { CategorySourceCounts } from './plugins-filter-bar'
 import type { PluginNotes } from './plugins-notes'
 import type { CollectorScope } from './plugins-rail'
 import type { PluginSortKey } from './plugins-toolbar'
-import { api, errorMessage, toast } from './plugins-shared'
+import { api, errorMessage, openAppUpdate, toast } from './plugins-shared'
+import { downloadZipBase64, type ExportedPluginZip } from '../../../ui-shared/plugins'
 import { ScriptRepository } from '../../../ui-shared/plugins-script-catalog'
 import { openExternal } from './update-shared'
 import { t } from '../i18n'
@@ -79,6 +80,13 @@ export type StoreCollectorEntry = {
   publishedAt?: string | null
   prerelease?: boolean
   requires?: string[]
+  abi?: number | null
+  minAppVersion?: string | null
+  hostCompatible?: boolean
+  upgradeAppRequired?: boolean
+  missingCapabilities?: string[]
+  compatibilityReason?: string | null
+  latestIncompatibleVersion?: string | null
   allowedRoots?: CollectorAllowedRoot[]
   sourceKind?: 'official' | 'community_wasm' | 'custom_source'
   sourceId?: string | null
@@ -651,6 +659,8 @@ export function LocalCollectorsSection({
                 : store?.notes
                   ? { name: pack.name, version: store.version || pack.version, notes: store.notes, page: store.page, prerelease: store.prerelease }
                   : null
+              const storeNeedsAppUpgrade = store?.upgradeAppRequired === true || store?.hostCompatible === false
+              const latestIncompatible = store?.latestIncompatibleVersion && !update ? store.latestIncompatibleVersion : null
               const iconSrc = resolveCollectorIcon(pack.iconUrl || store?.icon, resolveIcon)
 
               return (
@@ -678,7 +688,8 @@ export function LocalCollectorsSection({
                   badges={
                     <>
                       {showScopeTag && remoteMode ? <ScopeTag scope={row.scope} serverName={serverLabel} /> : null}
-                      {update ? <Badge variant='warning' shape='tag' className='font-normal'>{t('可更新')}</Badge> : null}
+                      {storeNeedsAppUpgrade ? <Badge variant='warning' shape='tag' className='font-normal'>{t('需升级主程序')}</Badge>
+                        : update ? <Badge variant='warning' shape='tag' className='font-normal'>{t('可更新')}</Badge> : null}
                     </>
                   }
                   selection={selecting && onToggleSelect ? {
@@ -714,6 +725,16 @@ export function LocalCollectorsSection({
                   }
                   feedback={pack.lastError ? (
                     <p className='m-0 text-xs text-destructive'>{pack.lastError}</p>
+                  ) : storeNeedsAppUpgrade ? (
+                    <div className='flex flex-wrap items-center gap-2 text-xs text-warning'>
+                      <span>{store?.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</span>
+                      <Button variant='link' size='xs' onClick={openAppUpdate}>{t('升级主程序')}</Button>
+                    </div>
+                  ) : latestIncompatible ? (
+                    <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                      <span>{t('发现新版 v{version}，需先升级主程序后方可安装', { version: latestIncompatible })}</span>
+                      <Button variant='link' size='xs' onClick={openAppUpdate}>{t('升级主程序')}</Button>
+                    </div>
                   ) : null}
                   onDetails={() => setDetailTarget({ kind: 'installed', key: row.key })}
                 />
@@ -721,6 +742,7 @@ export function LocalCollectorsSection({
             }
 
             const { item, slice } = row
+            const needsAppUpgrade = item.upgradeAppRequired === true || item.hostCompatible === false
             const disabled = locked || busyKey === `${slice.scope}:${item.id}`
             const sourceMeta = resolveStoreSourceMeta(item.sourceKind, item.sourceName, t)
             const sourceVariant = sourceMeta.variant === 'warning' ? 'outline' : sourceMeta.variant
@@ -747,6 +769,7 @@ export function LocalCollectorsSection({
                 badges={
                   <>
                     {item.prerelease ? <Badge variant='warning' shape='tag' className='font-normal'>{t('beta 版')}</Badge> : null}
+                    {needsAppUpgrade ? <Badge variant='warning' shape='tag' className='font-normal'>{t('需升级主程序')}</Badge> : null}
                   </>
                 }
                 selection={selecting && onToggleSelect ? {
@@ -754,14 +777,26 @@ export function LocalCollectorsSection({
                   disabled: selectionDisabled || disabled,
                   onChange: checked => onToggleSelect(collectorSelectionKey(row.scope, item.id), checked),
                 } : undefined}
-                actions={
+                actions={needsAppUpgrade ? (
+                  <Button variant='outline' size={viewMode === 'list' ? 'xs' : 'sm'} onClick={openAppUpdate}>
+                    {t('升级主程序')}
+                  </Button>
+                ) : (
                   <PluginInstallButton
                     size={viewMode === 'list' ? 'xs' : 'sm'}
                     t={t}
-                    disabled={disabled}
+                    disabled={disabled || !item.asset}
                     onClick={() => handleInstallStoreItem(slice, item)}
                   />
-                }
+                )}
+                feedback={needsAppUpgrade ? (
+                  <p className='m-0 text-xs text-warning'>{item.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</p>
+                ) : item.latestIncompatibleVersion ? (
+                  <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                    <span>{t('发现新版 v{version}，需先升级主程序后方可安装', { version: item.latestIncompatibleVersion })}</span>
+                    <Button variant='link' size='xs' onClick={openAppUpdate}>{t('升级主程序')}</Button>
+                  </div>
+                ) : null}
                 footerAction={
                   item.version && onOpenNotes ? (
                     <Button
@@ -829,6 +864,22 @@ export function LocalCollectorsSection({
                   {description ? (
                     <p className='m-0 text-xs leading-relaxed text-subtle'>{description}</p>
                   ) : null}
+
+                  {(() => {
+                    const targetStore = isInstalled ? activeDetailRow.store : activeDetailRow.item
+                    const needsUpgrade = targetStore?.upgradeAppRequired === true || targetStore?.hostCompatible === false
+                    if (!needsUpgrade) return null
+                    return (
+                      <Alert variant='warning'>
+                        <div className='flex flex-wrap items-center justify-between gap-2'>
+                          <span>{targetStore?.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</span>
+                          <Button variant='outline' size='xs' onClick={() => { setDetailTarget(null); openAppUpdate() }}>
+                            {t('升级主程序')}
+                          </Button>
+                        </div>
+                      </Alert>
+                    )
+                  })()}
 
                   {isInstalled ? (() => {
                     const { pack, slice } = activeDetailRow
@@ -947,6 +998,30 @@ export function LocalCollectorsSection({
                   {isInstalled ? (
                     <>
                       <Button
+                        variant='outline'
+                        size='sm'
+                        disabled={locked || busyKey === `${activeDetailRow.slice.scope}:${activeDetailRow.pack.packId}`}
+                        onClick={() => {
+                          const { slice, pack } = activeDetailRow
+                          const key = `${slice.scope}:${pack.packId}`
+                          setBusyKey(key)
+                          void api<ExportedPluginZip>(
+                            'GET',
+                            `${slice.apiBase}/${encodeURIComponent(pack.packId)}/export`,
+                          )
+                            .then(async data => {
+                              const saved = await downloadZipBase64(data.filename, data.zipBase64)
+                              if (saved) toast(t('已导出插件包「{name}」', { name: data.filename }), 'ok')
+                            })
+                            .catch(cause => {
+                              toast(errorMessage(cause), 'err')
+                            })
+                            .finally(() => setBusyKey(''))
+                        }}
+                      >
+                        {t('导出 ZIP')}
+                      </Button>
+                      <Button
                         variant='destructive'
                         size='sm'
                         disabled={locked || busyKey === `${activeDetailRow.slice.scope}:${activeDetailRow.pack.packId}`}
@@ -971,17 +1046,29 @@ export function LocalCollectorsSection({
                   ) : (
                     <>
                       <Button variant='outline' size='sm' onClick={() => setDetailTarget(null)}>{t('关闭')}</Button>
-                      <Button
-                        size='sm'
-                        disabled={locked || busyKey === `${activeDetailRow.slice.scope}:${activeDetailRow.item.id}`}
-                        onClick={() => {
-                          const { slice, item } = activeDetailRow
-                          setDetailTarget(null)
-                          handleInstallStoreItem(slice, item)
-                        }}
-                      >
-                        {t('安装')}
-                      </Button>
+                      {activeDetailRow.item.upgradeAppRequired === true || activeDetailRow.item.hostCompatible === false ? (
+                        <Button
+                          size='sm'
+                          onClick={() => {
+                            setDetailTarget(null)
+                            openAppUpdate()
+                          }}
+                        >
+                          {t('升级主程序')}
+                        </Button>
+                      ) : (
+                        <Button
+                          size='sm'
+                          disabled={locked || !activeDetailRow.item.asset || busyKey === `${activeDetailRow.slice.scope}:${activeDetailRow.item.id}`}
+                          onClick={() => {
+                            const { slice, item } = activeDetailRow
+                            setDetailTarget(null)
+                            handleInstallStoreItem(slice, item)
+                          }}
+                        >
+                          {t('安装')}
+                        </Button>
+                      )}
                     </>
                   )}
                 </DialogFooter>

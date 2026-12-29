@@ -172,17 +172,6 @@ export type WebLoginController = {
   dispose(): void
 }
 
-/** autoclaw-oauth.js 的控制器 */
-export type OauthController = {
-  provider: string
-  start(vendor: 'zai' | 'google'): void
-  syncTexts(): void
-  cancel(): void
-  dispose(): void
-}
-
-export type SmsController = { dispose(): void }
-
 export type SharedWindow = {
   workbuddyDesktop?: {
     /** 壳的编译目标平台（'macos' / 'windows' / 'linux' / 'web'） */
@@ -194,6 +183,17 @@ export type SharedWindow = {
     onLoginState?: (callback: (progress: LoginProgress) => void) => (() => void) | void
     onLoginProgress?: (callback: (progress: LoginProgress) => void) => (() => void) | void
     cancelLogin?(state?: string): Promise<unknown>
+    readLocalDesktopCredentials?: (provider: string) => Promise<{ content?: string; fileName?: string }>
+    getModelManage?: () => Promise<import('./models-custom-source').ManageView | null | undefined>
+    refreshModels?: (payload: { accounts: Record<string, string>; providers: string[] }) => Promise<unknown>
+    setModelStatesBatch?: (payload: {
+      provider: string
+      items: Array<{ id: string; enabled: boolean }>
+    }) => Promise<unknown>
+    setAutoEnableNewModels?: (enabled: boolean) => Promise<{ autoEnableNewModels?: boolean } | null | undefined>
+  }
+  wbModelsCustom?: {
+    addModels?: (id: string, modelIds: readonly unknown[]) => Promise<number>
   }
   wbApp?: {
     toast?: (message: string, kind?: 'err' | 'ok' | 'warn') => void
@@ -225,32 +225,12 @@ export type SharedWindow = {
     activeProvider?: () => string
     cancelIfActive?: (provider: string) => Promise<boolean>
   }
-  /** 手机验证码引擎（sms-login.js）：只调 create，交互全在引擎里 */
-  wbSmsLogin?: {
-    create(config: {
-      provider: string
-      proxy?: () => unknown
-      onBusyChange?: (busy: boolean) => void
-      onSuccess: (data?: unknown) => unknown
-    }): SmsController | null | undefined
-  }
-  /** AutoClaw 国际版 OAuth 引擎（autoclaw-oauth.js）：create / cancel（模块级遍历） */
-  wbAutoclawOauth?: {
-    create(config: {
-      provider: string
-      mode: () => string
-      hint: () => string
-      proxy?: () => unknown
-      onBusyChange?: (busy: boolean) => void
-      cancelId?: string
-      onSuccess: (result?: unknown) => unknown
-    }): OauthController | null | undefined
-    cancel?: () => void
-  }
   /** 自定义提供商的目录操作（custom-provider-ui.js，账号页那一侧的实现） */
   wbCustomProvidersUi?: {
     remove?: (providerId: string) => Promise<boolean>
   }
+  wbModelsFetchModal?: { open?: (options: { providerId: string; custom?: boolean; name?: string; autoFetch?: boolean; onDone?: () => void; onRefreshed?: () => void }) => void }
+  wbModelsPanel?: { load?: (options?: { force?: boolean }) => Promise<unknown> | unknown; render?: () => void }
   /** 本弹窗的命令式外壳（本文件所在子系统提供，跨模块调用走它） */
   wbAddAccountModal?: { open?: () => void; openProvider?: (provider: string) => void; close?: () => void }
   /** 各家表单块的注册表（本子系统提供；account-panel / 模型管理页要调它的两个入口） */
@@ -271,20 +251,6 @@ export type SharedWindow = {
     list?: PresetRecord[]
     presetOf?: (key: string) => PresetRecord | null
     iconOf?: (key: string) => string
-  }
-  wbModelsFetchModal?: {
-    open?: (options: {
-      providerId: string
-      custom?: boolean
-      name?: string
-      autoFetch?: boolean
-      onDone?: () => void
-      onRefreshed?: () => void
-    }) => void
-  }
-  wbModelsPanel?: {
-    load?: (options?: { force?: boolean }) => Promise<unknown> | unknown
-    render?: () => void
   }
   /** 壳的原始 IPC：POST /api/accounts 在桥里没有具名方法，只能直连 */
   __TAURI_INTERNALS__?: { invoke?: (cmd: string, args: unknown) => Promise<unknown> }
@@ -584,29 +550,13 @@ export function closeAddModals(): void {
   shared().wbAddAccountModal?.close?.()
 }
 
-/** 添加成功后统一收尾：关窗、刷新列表、提示；如果是该提供商的首个账号，自动弹出获取模型窗口 */
-export async function afterAdd(name: string, label: string, result?: unknown, providerId?: string): Promise<void> {
-  const resultObj = resultRecord(result)
-  const accountObj = resultRecord(resultObj?.account)
-  const sessionObj = resultRecord(resultObj?.session)
-  const resolvedProvider = providerId
-    || (typeof accountObj?.provider === 'string' ? accountObj.provider : '')
-    || (typeof sessionObj?.provider === 'string' ? sessionObj.provider : '')
-  const wasFirstAccount = Boolean(resolvedProvider) && accountCountOf(resolvedProvider) === 0
+/** A successful account save refreshes the accounts list; model refreshes stay user initiated. */
+export async function afterAdd(name: string, label: string, result?: unknown): Promise<void> {
   closeAddModals()
   await shared().wbApp?.refresh?.()
   const added = t('✅ {label}账号已添加{name}', { label, name: name ? `：${name}` : '' })
   const notice = accountImportNotice(result)
   toast(notice ? `${added}\n${t(notice.text)}` : added, notice?.warning ? 'warn' : 'ok')
-  if (wasFirstAccount && resolvedProvider) {
-    shared().wbModelsFetchModal?.open?.({
-      providerId: resolvedProvider,
-      custom: false,
-      name: label || resolvedProvider,
-      autoFetch: true,
-      onRefreshed: () => { void shared().wbModelsPanel?.load?.({ force: true }) },
-    })
-  }
 }
 
 /* ─── 表单草稿（非受控输入的「关掉再打开还在」）──────────────

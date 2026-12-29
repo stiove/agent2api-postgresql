@@ -244,11 +244,17 @@ pub fn with_raw<R>(reader: impl FnOnce(&Map<String, Value>) -> R) -> Option<R> {
 /// 由 `sql::write_all` 的一个事务保证（多行 UPSERT + 删除要么全成、要么全不成）。
 pub(super) static CONFIG_UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+enum PersistMode<'a> {
+    Full,
+    SingleKey(&'a str),
+    ReplaceKey { write: &'a str, remove: &'a str },
+}
+
 pub(super) fn update<F>(mutate: F) -> bool
 where
     F: FnOnce(&mut RuntimeConfig),
 {
-    apply_update(None, true, mutate)
+    apply_update(PersistMode::Full, true, mutate)
 }
 
 /// 仅改动单个配置键并直写该键，避免为简单开关重写整张 `kv` 表或抢占无关锁。
@@ -256,10 +262,10 @@ pub(super) fn update_single_key<F>(key: &str, require_usage_lock: bool, mutate: 
 where
     F: FnOnce(&mut RuntimeConfig),
 {
-    apply_update(Some(key), require_usage_lock, mutate)
+    apply_update(PersistMode::SingleKey(key), require_usage_lock, mutate)
 }
 
-fn apply_update<F>(single_key: Option<&str>, require_usage_lock: bool, mutate: F) -> bool
+fn apply_update<F>(mode: PersistMode<'_>, require_usage_lock: bool, mutate: F) -> bool
 where
     F: FnOnce(&mut RuntimeConfig),
 {
@@ -285,9 +291,14 @@ where
             crate::server::core::custom_providers::parse_items_from_raw(&next.raw),
         );
     }
-    let saved = match single_key {
-        Some(key) => save_single_key(key, next.raw.get(key).unwrap_or(&Value::Null)),
-        None => save_raw(&next.raw),
+    let saved = match mode {
+        PersistMode::SingleKey(key) => {
+            save_single_key(key, next.raw.get(key).unwrap_or(&Value::Null))
+        }
+        PersistMode::ReplaceKey { write, remove } => {
+            save_key_and_remove(write, next.raw.get(write).unwrap_or(&Value::Null), remove)
+        }
+        PersistMode::Full => save_raw(&next.raw),
     };
     if !saved && !allows_legacy_file() {
         return false;
@@ -366,11 +377,15 @@ pub(super) fn synced_fingerprint(raw: &Map<String, Value>) -> String {
 /// 那一路会静默丢弃，只剩控制台 —— 这也正是它该用的通道（`console_line`
 /// 与 `log` 的控制台部分是同一个输出）。
 pub fn save_raw(raw: &Map<String, Value>) -> bool {
-    persist_write(|store| store.replace(raw))
+    persist_write_all(|store| store.replace(raw))
 }
 
 fn save_single_key(key: &str, value: &Value) -> bool {
     persist_write(|store| store.write_key(key, value))
+}
+
+fn save_key_and_remove(key: &str, value: &Value, remove_key: &str) -> bool {
+    persist_write(|store| store.write_key_and_remove(key, value, remove_key))
 }
 
 fn persist_write(write: impl FnOnce(&ConfigStore) -> Result<(), String>) -> bool {
@@ -384,16 +399,48 @@ fn persist_write(write: impl FnOnce(&ConfigStore) -> Result<(), String>) -> bool
     match write(store) {
         Ok(()) => true,
         Err(error) => {
-            if !store.uses_legacy_file() {
-                // The commit result may be uncertain. Only a confirmed read
-                // may reopen the key authority; previous approvals are stale.
-                model_key_source::fail_closed();
-                plugin_task_grants::before_reload();
-            }
-            crate::server::logging::log("[Config]", &format!("❌ 保存失败: {error}"));
+            report_save_error(store, error);
             false
         }
     }
+}
+
+fn persist_write_all(
+    write: impl FnOnce(&ConfigStore) -> Result<Vec<String>, String>,
+) -> bool {
+    let Some(store) = config_store() else {
+        crate::server::logging::log(
+            "[Config]",
+            "❌ 保存失败: 数据库不可用（本次改动仅内存生效）",
+        );
+        return false;
+    };
+    match write(store) {
+        Ok(deleted_keys) => {
+            if !deleted_keys.is_empty() {
+                crate::server::logging::log(
+                    "[Config]",
+                    &format!(
+                        "⚠️ 整份配置写回时移除了以下配置键: {}",
+                        deleted_keys.join(", ")
+                    ),
+                );
+            }
+            true
+        }
+        Err(error) => {
+            report_save_error(store, error);
+            false
+        }
+    }
+}
+
+fn report_save_error(store: &ConfigStore, error: String) {
+    if !store.uses_legacy_file() {
+        model_key_source::fail_closed();
+        plugin_task_grants::before_reload();
+    }
+    crate::server::logging::log("[Config]", &format!("❌ 保存失败: {error}"));
 }
 
 /// 设置 API Key：`None` 表示删除（对应 Node 版 `body.apiKey === null` 分支）。
@@ -451,13 +498,20 @@ pub fn set_api_key(api_key: Option<String>) -> Result<bool, String> {
 /// 整份替换 `apiKeys` 列表，并删掉旧的单 Key 字段 `apiKey`（从此只有一份真相；
 /// 环境变量注入的 Key 不在文件里，`active_api_keys` 仍会把它算进去）。
 pub fn replace_api_keys(list: Value) -> bool {
-    update(move |config| {
-        config
-            .raw
-            .insert(crate::server::core::api_keys::KEY_API_KEYS.to_string(), list.clone());
-        config.raw.remove(crate::server::core::api_keys::KEY_API_KEY);
-        config.api_key = None;
-    })
+    apply_update(
+        PersistMode::ReplaceKey {
+            write: crate::server::core::api_keys::KEY_API_KEYS,
+            remove: crate::server::core::api_keys::KEY_API_KEY,
+        },
+        true,
+        move |config| {
+            config
+                .raw
+                .insert(crate::server::core::api_keys::KEY_API_KEYS.to_string(), list.clone());
+            config.raw.remove(crate::server::core::api_keys::KEY_API_KEY);
+            config.api_key = None;
+        },
+    )
 }
 
 /// 更新语言（只接受非空字符串，对应 Node 版 `typeof body.locale === 'string' && body.locale`）
@@ -520,7 +574,7 @@ pub fn remember_request_model(model: &str) {
         return;
     }
     let value = trimmed.to_string();
-    update(|config| {
+    update_single_key("lastRequestModel", false, |config| {
         config
             .raw
             .insert("lastRequestModel".to_string(), Value::String(value.clone()));

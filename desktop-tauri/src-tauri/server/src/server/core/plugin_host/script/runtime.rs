@@ -61,13 +61,15 @@ pub fn known_provider(provider: &str) -> bool {
                 .iter()
                 .any(|package| package.providers.iter().any(|id| id == provider))
         })
-        || super::identities::load_shared()
-            .is_some_and(|synced| {
+        || match super::identities::shared_db() {
+            Some(db) => super::identities::has_synced_provider(&db, provider),
+            None => super::identities::load_shared().is_some_and(|synced| {
                 synced
                     .packages
                     .values()
                     .any(|record| record.aliases.values().any(|id| id == provider))
-            })
+            }),
+        }
 }
 
 pub fn provider_state(provider: &str) -> Option<&'static str> {

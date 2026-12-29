@@ -382,6 +382,23 @@ pub async fn handle(
                 .ok_or_else(|| "缺少 enabled 布尔值".to_string())?;
             set_enabled(connection, id, enabled).await
         }
+        ("GET", p) if p.starts_with("/api/client-collectors/") && p.ends_with("/export") => {
+            let raw_id = p
+                .strip_prefix("/api/client-collectors/")
+                .and_then(|rest| rest.strip_suffix("/export"))
+                .map(|rest| rest.trim_end_matches('/'))
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "缺少插件标识 id".to_string())?;
+            let pack_id = percent_decode_segment(raw_id)?;
+            let (filename, bytes) = tokio::task::spawn_blocking(move || {
+                agent2api_server::server::core::local_direct::manifest::export_pack_zip(&pack_id)
+            })
+            .await
+            .map_err(|err| format!("采集插件导出任务中断：{err}"))??;
+            Ok(agent2api_server::server::core::plugin_host::export::export_zip_json(
+                filename, bytes,
+            ))
+        }
         ("POST", "/api/client-collectors/uninstall") => {
             let id = body
                 .and_then(|v| v.get("id"))
@@ -742,6 +759,36 @@ async fn third_party_prepare(connection: Option<&str>, payload: &Value) -> Resul
                                 || item["sourceId"].as_str() == source_id)
                     })
                     .ok_or_else(|| format!("商店目录中找不到对应的采集插件：{id}"))?;
+                let protocol = entry
+                    .get("protocol")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v > 0);
+                let abi = entry
+                    .get("abi")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let requires: Vec<String> = entry
+                    .get("requires")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .take(256)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let min_app = entry
+                    .get("minAppVersion")
+                    .or_else(|| entry.get("min_app_version"))
+                    .and_then(Value::as_str);
+                let compat = manifest::check_collector_host_compatibility(protocol, abi, &requires, min_app);
+                if !compat.compatible {
+                    return Err(compat
+                        .reason
+                        .unwrap_or_else(|| "当前软件版本过低，请先升级主程序后再安装".to_string()));
+                }
                 let version = entry["version"]
                     .as_str()
                     .ok_or_else(|| "当前通道暂无可安装的版本".to_string())?
@@ -989,4 +1036,33 @@ async fn third_party_confirm(connection: Option<&str>, payload: &Value) -> Resul
         sync::wake();
     }
     Ok(json!({ "kind": "local_collector", "collectorPack": saved }))
+}
+
+fn percent_decode_segment(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes.get(i + 1).ok_or_else(|| "插件标识编码无效".to_string())?;
+            let lo = bytes.get(i + 2).ok_or_else(|| "插件标识编码无效".to_string())?;
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let decoded = hex(*hi).ok_or_else(|| "插件标识编码无效".to_string())? * 16
+                + hex(*lo).ok_or_else(|| "插件标识编码无效".to_string())?;
+            if decoded == 0 || decoded == b'/' || decoded == b'\\' {
+                return Err("插件标识包含非法路径字符".to_string());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "插件标识编码无效".to_string())
 }

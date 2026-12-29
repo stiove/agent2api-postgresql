@@ -87,7 +87,7 @@
 
   const PRESET_PROVIDERS = [
     {
-      key: 'beichen', name: wbI18n.t('北辰 API 中转站'), icon: 'beichen.png',
+      key: 'beichen', name: wbI18n.t('北辰 API'), icon: 'beichen.png',
       sponsored: true,
       protocol: P.openai, baseUrl: 'https://api.beichenapi.com/v1',
       hint: wbI18n.t('使用北辰控制台生成的 API Key；可用模型与价格以平台实时信息为准。'),
@@ -208,6 +208,13 @@
       key: 'alitp-intl', name: 'Alibaba Token Plan', icon: 'alitp-intl.png',
       protocol: P.openai, baseUrl: 'https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1',
       hint: wbI18n.t('阿里云 Token Plan 套餐（国际站）'),
+    },
+    {
+      key: 'alitp-cn', name: wbI18n.t('阿里云百炼 Token Plan 国内版'),
+      aliases: ['Alibaba', 'Alibaba Token Plan', 'Aliyun', '阿里云', '百炼', '阿里云百炼', 'DashScope', 'Token Plan', 'token-plan.cn-beijing.maas.aliyuncs.com'],
+      icon: 'alitp-intl.png',
+      protocol: P.openai, baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+      hint: wbI18n.t('阿里云百炼国内站 Token Plan 套餐；请使用 Token Plan 专属 API Key（不要与按量付费 Key 混用）；Anthropic 兼容地址为 https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic'),
     },
     {
       key: 'xiaomi-tokenplan', name: '小米 MiMo (Token Plan)', icon: 'xiaomi-tokenplan.png',
@@ -346,6 +353,13 @@
       key: 'tencent-tokenhub', name: wbI18n.t('腾讯 TokenHub 国际版'), icon: 'tencentcloud-color.svg',
       protocol: P.openai, baseUrl: 'https://tokenhub-intl.tencentmaas.com/v1',
       hint: wbI18n.t('腾讯 TokenHub 国际站按量 API；使用 TokenHub API Key，不是 Token Plan 套餐或 WorkBuddy 凭证'),
+    },
+    {
+      key: 'tencent-tokenplan-cn', name: wbI18n.t('腾讯 Token Plan 国内版'),
+      aliases: ['Tencent', '腾讯云', '腾讯', 'TokenHub', 'Token Plan', 'tokenhub.tencentmaas.com'],
+      icon: 'tencentcloud-color.svg',
+      protocol: P.openai, baseUrl: 'https://tokenhub.tencentmaas.com/plan/v3',
+      hint: wbI18n.t('腾讯云国内站 Token Plan 套餐；请使用 Token Plan 专属 API Key（不是按量 TokenHub API Key 或 WorkBuddy 凭证）；Anthropic 兼容地址为 https://tokenhub.tencentmaas.com/plan/anthropic'),
     },
     {
       key: 'xai', name: 'xAI', icon: 'xai.svg',

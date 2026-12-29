@@ -402,7 +402,7 @@ pub(super) async fn send_for_account<'a, 'b>(
                     .priority
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| "-".to_string()),
-                describe_proxy(target.proxy.as_ref()),
+                describe_proxy(target.proxy.as_ref(), target.proxy.is_none() && !direct),
                 ctx.body
                     .get("messages")
                     .and_then(Value::as_array)
@@ -636,7 +636,7 @@ pub(super) async fn send_for_account<'a, 'b>(
                                 upstream::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
                                 return Err(failure.error);
                             }
-                            ctx.telemetry.note_attempt_retry("登录凭证已刷新，在原账号重试一次", Some(401), delay);
+                            ctx.telemetry.note_attempt_retry("登录凭证已刷新，在原账号重试一次", Some(401), delay, Some(&failure.error.message));
                             upstream::error_policy_send::sleep_or_cancel(ctx.telemetry, delay).await;
                             *session = fresh;
                             *last_error = Some(failure.error);
@@ -644,8 +644,9 @@ pub(super) async fn send_for_account<'a, 'b>(
                         }
                     } else if let Err(refresh_error) = &refresh_result {
                         let marked = crate::server::core::blocking::in_place(|| {
-                            crate::server::core::credential_maintenance::note_refresh_failure(
+                            crate::server::core::credential_maintenance::note_refresh_failure_for(
                                 &service.store,
+                                Some(provider_id),
                                 &account_id,
                                 refresh_before,
                                 refresh_error,
@@ -726,6 +727,7 @@ pub(super) async fn send_for_account<'a, 'b>(
                     target, &mut error, tried_ids, switches_left, switch_total, sticky) {
                     *last_error = Some(error); return Ok(None);
                 }
+                ctx.telemetry.record_capture_error(&error, budget.used().max(tried_ids.len()), true);
                 return Err(error);
 
             }

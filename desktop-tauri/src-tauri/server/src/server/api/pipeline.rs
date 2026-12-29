@@ -181,6 +181,8 @@ enum ResolveKind {
     Embedding,
     Rerank,
     Decision,
+    Speech,
+    Transcription,
 }
 
 impl ResolveKind {
@@ -199,7 +201,14 @@ impl ResolveKind {
                     profiles.group_for_model(model)
                 }
             }
-            Self::Image | Self::Embedding | Self::Rerank | Self::Decision => profiles.group_for_exact_model(model),
+            Self::Image
+            | Self::Embedding
+            | Self::Rerank
+            | Self::Decision
+            | Self::Speech
+            | Self::Transcription => {
+                profiles.group_for_exact_model(model)
+            }
         }
     }
 }
@@ -226,6 +235,22 @@ pub fn resolve_embedding_model(
     scope: Option<&KeyScope>,
 ) -> Result<String, GatewayError> {
     resolve_model_for(state, payload, scope, ResolveKind::Embedding)
+}
+
+pub fn resolve_speech_model(
+    state: &ServerState,
+    payload: &mut Value,
+    scope: Option<&KeyScope>,
+) -> Result<String, GatewayError> {
+    resolve_model_for(state, payload, scope, ResolveKind::Speech)
+}
+
+pub fn resolve_transcription_model(
+    state: &ServerState,
+    payload: &mut Value,
+    scope: Option<&KeyScope>,
+) -> Result<String, GatewayError> {
+    resolve_model_for(state, payload, scope, ResolveKind::Transcription)
 }
 
 pub fn resolve_rerank_model(
@@ -273,6 +298,12 @@ fn resolve_model_for(
         }
         if kind == ResolveKind::Decision {
             return Err(GatewayError::bad_request("决策请求必须指定 model"));
+        }
+        if kind == ResolveKind::Speech {
+            return Err(GatewayError::bad_request("语音合成请求必须指定 model"));
+        }
+        if kind == ResolveKind::Transcription {
+            return Err(GatewayError::bad_request("语音转写请求必须指定 model"));
         }
         // 客户端没点名 → 网关默认。三级回落链的候选集合走
         // `default_model_catalog()`（按「认不认默认模型概念」收窄后的聚合清单）：
@@ -342,6 +373,8 @@ fn resolve_model_for(
         if kind == ResolveKind::Embedding { return Err(GatewayError::bad_request("对话路由组不能用于嵌入向量请求")); }
         if kind == ResolveKind::Rerank { return Err(GatewayError::bad_request("对话路由组不能用于重排请求")); }
         if kind == ResolveKind::Decision { return Err(GatewayError::bad_request("对话路由组不能用于决策评估请求")); }
+        if kind == ResolveKind::Speech { return Err(GatewayError::bad_request("对话路由组不能用于语音合成请求")); }
+        if kind == ResolveKind::Transcription { return Err(GatewayError::bad_request("对话路由组不能用于语音转写请求")); }
         if let Some(object) = payload.as_object_mut() {
             object.insert("model".into(), group.model.clone().into());
             object.insert("_wb_route_group_id".into(), group.id.clone().into());
@@ -393,7 +426,23 @@ fn resolve_model_for(
             return Err(GatewayError::with_status(404, message).with_code("model_not_found"));
         }
     }
-    if !requested_model.is_empty() && !key_scope::allows_model(scope, &requested_model) {
+    let model_allowed = if let Some((target_provider, inner_model)) =
+        crate::server::core::providers::catalog::split_provider_prefixed_model(&requested_model)
+    {
+        let label = crate::server::core::providers::label_of(&target_provider);
+        let suffix = label.trim();
+        let canonical_suffix = format!("{inner_model}/{suffix}");
+        let legacy_prefix = format!("{suffix}/{inner_model}");
+        let id_suffix = format!("{inner_model}/{target_provider}");
+        let id_prefix = format!("{target_provider}/{inner_model}");
+        key_scope::allows_model_equivalents(
+            scope,
+            &[&requested_model, &canonical_suffix, &legacy_prefix, &id_suffix, &id_prefix],
+        )
+    } else {
+        key_scope::allows_model(scope, &requested_model)
+    };
+    if !requested_model.is_empty() && !model_allowed {
         let message = if scope.is_some_and(KeyScope::restricts_routing_groups) {
             format!("模型 '{requested_model}' 不可用：不在这把网关 Key 的允许访问范围内")
         } else {
@@ -446,6 +495,82 @@ fn resolve_model_for(
                 "模型 '{requested_model}' 是决策模型，请使用 POST /v1/decisions 或 POST /v1/systemone"
             ))
             .with_code("decision_endpoint_required"));
+        }
+        if kind == ResolveKind::Chat
+            && !providers.is_empty()
+            && providers.iter().all(|provider| {
+                crate::server::core::providers::speech::provider_model_is_speech(provider, &requested_model)
+            })
+        {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested_model}' 是语音合成模型，请使用 POST /v1/audio/speech"
+            ))
+            .with_code("tts_endpoint_required"));
+        }
+        if kind == ResolveKind::Chat
+            && !providers.is_empty()
+            && providers.iter().all(|provider| {
+                crate::server::core::providers::transcription::provider_model_is_transcription(provider, &requested_model)
+            })
+        {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested_model}' 是语音转写模型，请使用 POST /v1/audio/transcriptions"
+            ))
+            .with_code("transcription_endpoint_required"));
+        }
+        if kind == ResolveKind::Speech
+            && !providers.is_empty()
+            && !providers.iter().any(|provider| {
+                crate::server::core::providers::speech::provider_model_is_speech(provider, &requested_model)
+            })
+        {
+            let message = if providers.iter().all(|provider| {
+                crate::server::core::providers::images::provider_model_is_image(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是图片模型，请使用 POST /v1/images/generations 或 POST /v1/images/edits")
+            } else if providers.iter().all(|provider| {
+                crate::server::core::providers::embeddings::provider_model_is_embedding(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是嵌入模型，请使用 POST /v1/embeddings")
+            } else if providers.iter().all(|provider| {
+                crate::server::core::providers::rerank::provider_model_is_rerank(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是重排模型，请使用 POST /v1/rerank")
+            } else if providers.iter().all(|provider| {
+                crate::server::core::providers::transcription::provider_model_is_transcription(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是语音转写模型，请使用 POST /v1/audio/transcriptions")
+            } else {
+                format!("模型 '{requested_model}' 不是语音合成模型，请使用对话接口或在模型管理中将其协议调整为 Speech")
+            };
+            return Err(GatewayError::bad_request(message).with_code("tts_not_supported"));
+        }
+        if kind == ResolveKind::Transcription
+            && !providers.is_empty()
+            && !providers.iter().any(|provider| {
+                crate::server::core::providers::transcription::provider_model_is_transcription(provider, &requested_model)
+            })
+        {
+            let message = if providers.iter().all(|provider| {
+                crate::server::core::providers::images::provider_model_is_image(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是图片模型，请使用 POST /v1/images/generations 或 POST /v1/images/edits")
+            } else if providers.iter().all(|provider| {
+                crate::server::core::providers::embeddings::provider_model_is_embedding(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是嵌入模型，请使用 POST /v1/embeddings")
+            } else if providers.iter().all(|provider| {
+                crate::server::core::providers::rerank::provider_model_is_rerank(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是重排模型，请使用 POST /v1/rerank")
+            } else if providers.iter().all(|provider| {
+                crate::server::core::providers::speech::provider_model_is_speech(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是语音合成模型，请使用 POST /v1/audio/speech")
+            } else {
+                format!("模型 '{requested_model}' 不是语音转写模型，请使用对话接口或在模型管理中将其协议调整为 Transcription")
+            };
+            return Err(GatewayError::bad_request(message).with_code("transcription_not_supported"));
         }
         if kind == ResolveKind::Embedding
             && !providers.is_empty()
@@ -845,7 +970,7 @@ impl RecordingStream {
         // 响应侧采集与请求侧同一道闸：调试模式或请求明细记录关着就不攒缓冲（零开销）——
         // 这里定格一次，本请求的响应侧行为此后不再看开关（见 `RawCapture` 的说明）
         let raw = RawCapture::new(
-            crate::server::core::debug_traffic::enabled() && context.stats.request_log_enabled(),
+            crate::server::core::debug_traffic::captures_all() && context.stats.request_log_enabled(),
         );
         Self {
             inner: Some(inner),
@@ -1106,7 +1231,7 @@ pub fn error_response(
 /// 与 Node 版一致：目录不存在时创建，任何 IO 失败都静默吞掉 ——
 /// 调试落盘是排障辅助，不能因为它失败就让用户的请求失败。
 pub fn write_debug_files(body: &[u8], method: &str, path: &str, user_agent: &str) {
-    if !config::debug_mode_enabled() {
+    if !config::debug_mode_level().is_all() {
         return;
     }
     let dir = config::config_dir().join(DEBUG_DIR);

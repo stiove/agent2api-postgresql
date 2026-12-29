@@ -112,7 +112,9 @@ impl Host {
             if !runtime.shared.options.allows("accounts.cas.v1") && provider.capabilities.chat {
                 return Err("Wasm 对话必须声明受控账号访问能力".into());
             }
-            runtime.shared.system_proxy_when_unset.store(provider.capabilities.system_proxy_when_unset, Ordering::Release);
+            // 账号设置已明确区分「系统代理」（缺省/null）与「直连」（source=direct）；
+            // 未配独立代理时默认跟随系统代理，由 proxy_override=true 显式控制直连。
+            runtime.shared.system_proxy_when_unset.store(true, Ordering::Release);
             Ok((providers, settings, error_rules, usage_policies, runtime))
         }.await;
         match result {
@@ -388,24 +390,15 @@ impl Host {
         let sms_captcha = sms_action && result["status"] == "captcha";
         let _sms_completed = (sms_verify && !sms_captcha).then(|| LoginCleanup { shared: runtime.shared.clone(),
             flow: sms.map(|call| call.flow().to_string()).unwrap_or_default() });
-        if sms_captcha && result["challenge"]["type"] == "geetest"
-            && !runtime.shared.options.allows("login.captcha.geetest.v1")
-        {
-            return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
-        }
-        if sms_captcha && result["challenge"]["type"] == "alicom4"
-            && !(runtime.shared.options.allows("login.sms.alicom4.v1")
-                || runtime.shared.options.allows("login.captcha.alicom4.v1"))
-        {
-            return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
-        }
-        if sms_captcha && result["challenge"]["type"] == "aliyun"
-            && !runtime.shared.options.allows("login.captcha.aliyun.v1")
-        {
-            return Err(proto::WireError::with_code("插件未声明阿里云人机验证能力", "forbidden"));
-        }
-        if sms_captcha && result["challenge"]["type"] == "external" {
-            runtime.shared.options.check_url(result["challenge"]["url"].as_str().unwrap_or(""), false)?;
+        if sms_captcha {
+            let kind = result["challenge"]["type"].as_str().unwrap_or("");
+            if kind == "external" {
+                runtime.shared.options.check_url(result["challenge"]["url"].as_str().unwrap_or(""), false)?;
+            } else if !crate::server::core::login::sms::captcha_type_allowed(kind, |cap| {
+                runtime.shared.options.allows(cap)
+            }) {
+                return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
+            }
         }
         if sms_verify && !sms_captcha {
             validate_identity(&runtime.shared.options, &result)?;

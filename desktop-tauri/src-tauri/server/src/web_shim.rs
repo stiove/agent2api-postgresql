@@ -706,6 +706,25 @@ pub fn shim_js() -> &'static str {
       }));
     } catch (e) { /* 忽略 */ }
   }
+  function notifyIpBlocked(message, blocked) {
+    try {
+      var detail = { message: String(message || '当前 IP 已被封禁'), blocked: blocked || null };
+      window.__wbIpBlocked = detail;
+      window.__wbIsIpBlocked = true;
+      window.dispatchEvent(new CustomEvent('wb:ip-blocked', { detail: detail }));
+    } catch (e) { /* 忽略 */ }
+  }
+  function clearIpBlockedState(emitEvent) {
+    var wasBlocked = window.__wbIsIpBlocked === true;
+    window.__wbIsIpBlocked = false;
+    window.__wbIpBlocked = null;
+    if (emitEvent && wasBlocked) {
+      try { window.dispatchEvent(new CustomEvent('wb:ip-unblocked')); } catch (e) { /* 忽略 */ }
+    }
+  }
+  function isIpBlockedMessage(message) {
+    return typeof message === 'string' && message.indexOf('当前 IP 已被') === 0;
+  }
   function isGatewayProxyError(status, text) {
     if (status !== 502 && status !== 503 && status !== 504) return false;
     if (!text || !text.trim()) return true;
@@ -750,7 +769,17 @@ pub fn shim_js() -> &'static str {
         || loginOwner.saved === true || loginOwner.phase !== 'waiting')) throw new Error(MANAGED_SAVE_UNKNOWN);
     }
     if (desktop) {
-      var data = await desktop.remoteRequest(method, path, body, selectedKey);
+      var data;
+      try {
+        data = await desktop.remoteRequest(method, path, body, selectedKey);
+      } catch (remoteErr) {
+        if (remoteErr && isIpBlockedMessage(remoteErr.message)) {
+          remoteErr.code = 'ip_blacklisted';
+          notifyIpBlocked(remoteErr.message, null);
+        }
+        throw remoteErr;
+      }
+      clearIpBlockedState(true);
       if (requestGeneration !== managementGeneration && (noAuthReplay || managedRead)) throw new Error('管理会话已变化，请重新操作');
       if (loginOwner && loginOwner.managed && requestPath.indexOf('/api/session/login/') === 0) checkManagedFlow(loginOwner, requestPath === '/api/session/login/cancel');
       return data;
@@ -830,6 +859,16 @@ pub fn shim_js() -> &'static str {
     emitNetworkStatus(true);
     var ok = response.status >= 200 && response.status < 300;
     var success = typeof payload.success === 'boolean' ? payload.success : undefined;
+    if (response.status === 429 && payload && payload.code === 'ip_blacklisted') {
+      var blockedDetail = typeof payload.error === 'string' && payload.error
+        ? payload.error
+        : '当前 IP 已被封禁';
+      notifyIpBlocked(blockedDetail, payload.blocked || null);
+      var blockedError = new Error(blockedDetail);
+      blockedError.code = 'ip_blacklisted';
+      blockedError.blocked = payload.blocked || null;
+      throw blockedError;
+    }
     if (!ok || success === false) {
       var detail = payload.error != null ? payload.error
         : payload.message != null ? payload.message
@@ -837,7 +876,62 @@ pub fn shim_js() -> &'static str {
         : 'HTTP ' + response.status;
       throw asError(typeof detail === 'string' ? detail : (detail && detail.message) || JSON.stringify(detail));
     }
+    clearIpBlockedState(true);
     return payload && Object.prototype.hasOwnProperty.call(payload, 'data') ? payload.data : payload;
+  }
+
+  async function recheckIpBlocked() {
+    if (desktop) {
+      try {
+        await desktop.remoteRequest('GET', '/api/session?accounts=index&models=0', null);
+        clearIpBlockedState(true);
+        return { blocked: false, ok: true };
+      } catch (error) {
+        var remoteMessage = error && error.message ? error.message : '';
+        if (isIpBlockedMessage(remoteMessage)) {
+          notifyIpBlocked(remoteMessage, null);
+          return { blocked: true, message: remoteMessage };
+        }
+        return { blocked: true, networkError: true, message: remoteMessage };
+      }
+    }
+    var headers = { 'Accept': 'application/json' };
+    if (apiKey) headers['x-api-key'] = apiKey;
+    var panelAccess = storedPanelToken('access');
+    if (panelAccess) {
+      headers['x-panel-token'] = panelAccess;
+      headers['Authorization'] = 'Bearer ' + panelAccess;
+    }
+    var resp;
+    try {
+      resp = await fetch('/api/session?accounts=index&models=0', { method: 'GET', headers: headers, cache: 'no-store' });
+    } catch (error) {
+      return { blocked: true, networkError: true, message: '无法连接网关，请稍后重试' };
+    }
+    var raw = await resp.text();
+    var data = null;
+    try { data = raw ? JSON.parse(raw) : null; } catch (e) { /* 非 JSON */ }
+    if (resp.status === 429 && data && data.code === 'ip_blacklisted') {
+      var msg = typeof data.error === 'string' && data.error ? data.error : '当前 IP 已被封禁';
+      notifyIpBlocked(msg, data.blocked || null);
+      return { blocked: true, message: msg, blockedInfo: data.blocked || null };
+    }
+    if (resp.status === 401 && data && data.error && data.error.type === 'panel_login_required') {
+      var refreshed = await tryRefresh();
+      if (refreshed) return recheckIpBlocked();
+      clearIpBlockedState(false);
+      clearPanelAuth();
+      window.location.href = '/login';
+      return { blocked: false, redirected: true };
+    }
+    if (resp.ok) {
+      clearIpBlockedState(true);
+      return { blocked: false, ok: true };
+    }
+    return {
+      blocked: true,
+      message: (data && typeof data.error === 'string' && data.error) || ('HTTP ' + resp.status),
+    };
   }
 
   function call(method, path, body) {
@@ -2078,6 +2172,8 @@ pub fn shim_js() -> &'static str {
     getTitleRoutes: function () { return call('GET', '/api/models/title-routes'); },
     saveTitleRoutes: function (payload) { return call('PUT', '/api/models/title-routes', payload); },
     setModelState: function (payload) { return call('POST', '/api/models/state', payload); },
+    setModelStatesBatch: function (payload) { return call('POST', '/api/models/state/batch', payload); },
+    setAutoEnableNewModels: function (enabled) { return call('POST', '/api/models/auto-enable', { autoEnableNewModels: Boolean(enabled) }); },
     // 第 4 / 第 5 个参数（思考等级 / 映射开关）都按「有没有传」决定是否进请求体：
     // 后端按「请求体里有没有这个键」区分三态，undefined 的键不会进 JSON
     addModelMapping: function (alias, target, provider, reasoning, enabled, create, ownedBy) {
@@ -2465,6 +2561,8 @@ pub fn shim_js() -> &'static str {
     checkUpdate: function () { return invokeShell('check_update'); },
     getUpdateStatus: function () { return call('GET', '/api/update/status'); },
     getAdvertisements: function () { return call('GET', '/api/advertisements'); },
+    getActiveVoucher: function () { return call('GET', '/api/vouchers/active'); },
+    claimVoucher: function (campaignId) { return call('POST', '/api/vouchers/claim', { campaignId: campaignId || '' }); },
     // 设置页「版本信息」：与桌面 bridge 的同名方法成对存在（两边必须一起加，
     // 少一边时那一半形态会报「桥接方法缺失」）。网页端没有壳侧的
     // package_info / WebView 版本，这里补的是**浏览器**那份：
@@ -2564,6 +2662,12 @@ pub fn shim_js() -> &'static str {
     getCors: function () { return call('GET', '/api/cors'); },
     saveCors: function (enabled) {
       return call('PUT', '/api/cors', { corsEnabled: enabled === true });
+    },
+
+    // ── 额度快照只读接口（GET /v1/quota，默认关）──
+    getQuotaApi: function () { return call('GET', '/api/quota'); },
+    saveQuotaApi: function (enabled) {
+      return call('PUT', '/api/quota', { quotaApiEnabled: enabled === true });
     },
 
     // ── 系统提示词与内容拦截降级 ──
@@ -2728,6 +2832,43 @@ pub fn shim_js() -> &'static str {
         newPassword: String(newPassword || ''),
       });
     },
+    changePanelUsername: function (currentPassword, newUsername) {
+      return call('POST', '/api/panel/change-username', {
+        currentPassword: String(currentPassword || ''),
+        newUsername: String(newUsername || ''),
+      });
+    },
+    getIpBlacklist: function () { return call('GET', '/api/panel/ip-blacklist'); },
+    saveIpBlacklistSettings: function (payload) {
+      return call('PUT', '/api/panel/ip-blacklist/settings', payload || {});
+    },
+    banIpAddress: function (payload) {
+      return call('POST', '/api/panel/ip-blacklist/ban', payload || {});
+    },
+    unbanIpAddress: function (ip) {
+      return call('POST', '/api/panel/ip-blacklist/unban', { ip: String(ip || '') });
+    },
+    clearIpBlacklist: function () { return call('POST', '/api/panel/ip-blacklist/clear', {}); },
+    recheckIpBlocked: recheckIpBlocked,
+    getIpWhitelist: function () { return call('GET', '/api/panel/ip-whitelist'); },
+    saveIpWhitelistSettings: function (payload) {
+      return call('PUT', '/api/panel/ip-whitelist/settings', payload || {});
+    },
+    addIpWhitelistEntry: function (payload) {
+      return call('POST', '/api/panel/ip-whitelist/add', payload || {});
+    },
+    removeIpWhitelistEntry: function (cidr) {
+      return call('POST', '/api/panel/ip-whitelist/remove', { cidr: String(cidr || '') });
+    },
+    clearIpWhitelist: function () { return call('POST', '/api/panel/ip-whitelist/clear', {}); },
+    getSafeEntry: function () { return call('GET', '/api/panel/safe-entry'); },
+    saveSafeEntry: function (payload) {
+      return call('PUT', '/api/panel/safe-entry', payload || {});
+    },
+    getApiKeyManagement: function () { return call('GET', '/api/panel/api-key-management'); },
+    saveApiKeyManagement: function (allow) {
+      return call('PUT', '/api/panel/api-key-management', { allowApiKeyManagement: allow === true });
+    },
 
     // ── models.dev 模型元数据（能力位与逐模型思考档位）──
     // 与上面几个开关同形：GET 读（开关 + 索引状态）、PUT 写开关；
@@ -2776,6 +2917,9 @@ pub fn shim_js() -> &'static str {
     // ── 余额自动查询调度策略 ──
     getUsageSchedule: function () { return call('GET', '/api/usage-schedule'); },
     saveUsageSchedule: function (patch) { return call('PUT', '/api/usage-schedule', patch); },
+    // ── Claude Code Auto mode 服务器端安全检查（safeguards）──
+    getSafeguards: function () { return call('GET', '/api/safeguards'); },
+    saveSafeguards: function (patch) { return call('PUT', '/api/safeguards', patch); },
     // ── 验证码令牌池（ZCode 活动套餐通道的补货节奏）──
     getCaptchaPool: function () { return call('GET', '/api/zcode/captcha-pool'); },
     saveCaptchaPool: function (patch) { return call('PUT', '/api/zcode/captcha-pool', patch); },
@@ -2785,7 +2929,9 @@ pub fn shim_js() -> &'static str {
       var path = options && options.lightweight ? '/api/debug?view=switch' : '/api/debug';
       return call('GET', path);
     },
-    saveDebug: function (enabled) { return call('PUT', '/api/debug', { debugMode: enabled }); },
+    saveDebug: function (mode) {
+      return call('PUT', '/api/debug', typeof mode === 'string' ? { mode: mode } : { debugMode: mode });
+    },
     getDebugTraffic: function (id) {
       return call('GET', '/api/debug/traffic?id=' + encodeURIComponent(id));
     },
@@ -2881,7 +3027,7 @@ pub fn shim_js() -> &'static str {
   };
 
   if (desktop) {
-    ['exportLogs', 'exportAccounts', 'exportAccountFiles', 'importAccounts',
+    ['exportLogs', 'importAccounts',
       'getSystemInfo', 'cloudSyncUpload', 'cloudSyncDownload', 'importCloudSyncKey',
       'checkUpdate', 'downloadUpdate', 'updateProgress', 'cancelUpdate', 'runInstaller',
       'installUpdate', 'startSystemdUpdate', 'startWindowsServiceUpdate', 'restartService'].forEach(function (name) { desktop[name] = webApi[name]; });

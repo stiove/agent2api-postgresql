@@ -207,6 +207,18 @@ pub async fn configure(State(state): State<ServerState>, ConnectInfo(peer): Conn
     response(desktop_launch::configure(source, state.store().clone(), input.selection, input.path, input.args, &input.revision).await)
 }
 
+pub async fn isolated_close(State(state): State<ServerState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+    let source = match source(peer, &headers) { Ok(source) => source, Err(message) => return management_error(403, message) };
+    let selection: Selection = match parse(&body) { Ok(selection) => selection, Err(error) => return response(Err(error)) };
+    response(desktop_launch::isolated_close(source, state.store().clone(), selection).await)
+}
+
+pub async fn isolated_focus(State(state): State<ServerState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+    let source = match source(peer, &headers) { Ok(source) => source, Err(message) => return management_error(403, message) };
+    let selection: Selection = match parse(&body) { Ok(selection) => selection, Err(error) => return response(Err(error)) };
+    response(desktop_launch::isolated_focus(source, state.store().clone(), selection).await)
+}
+
 pub async fn remote_spec(headers: HeaderMap, body: Bytes) -> Response {
     if let Err(message) = require_remote_desktop(&headers) {
         return management_error(403, message);

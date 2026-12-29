@@ -61,6 +61,7 @@ export type RouteDecision = {
   blocked?: RouteEntry[]
   localQueueWaitMs?: number
   localQueueReason?: string
+  localQueueOutcome?: string
   parallel?: {
     enabled?: boolean
     targetKey?: string
@@ -150,7 +151,7 @@ export type RouteAttempt = {
   parallelBatch?: string
   parallelOutcome?: 'winner' | 'cancelled' | 'failed'
   errorPolicy?: import('../../../ui-shared/routing-errors-types').ErrorPolicyRecord
-  retries?: Array<{ reason?: string; status?: number | null; delayMs?: number }>
+  retries?: Array<{ reason?: string; status?: number | null; delayMs?: number; error?: string | null }>
 }
 export type ReplayRow = {
   traceKey?: string
@@ -283,10 +284,28 @@ export type RoutingHost = {
   wbUnits?: { formatTokens?(value: unknown): string }
 }
 export const host = () => window as unknown as RoutingHost
+const workspaceInflight = new Map<string, Promise<RoutingWorkspaceResponse>>()
+const wrappedBridges = new WeakMap<RoutingBridge, RoutingBridge>()
 export function bridge(): RoutingBridge {
   const api = host().workbuddyDesktop
   if (!api?.getRoutingWorkspace) throw new Error(t('路由接口不可用，请确认网关与界面已更新'))
-  return api
+  const cached = wrappedBridges.get(api)
+  if (cached) return cached
+  const getRoutingWorkspace = ((model?: string, options?: { rev?: string }) => {
+    const key = `${model ?? ''}\0${options?.rev ?? ''}`
+    const existing = workspaceInflight.get(key)
+    if (existing) return existing
+    const pending = (options ? api.getRoutingWorkspace(model, options) : api.getRoutingWorkspace(model))
+      .finally(() => {
+        if (workspaceInflight.get(key) === pending) workspaceInflight.delete(key)
+      })
+    workspaceInflight.set(key, pending)
+    return pending
+  }) as RoutingBridge['getRoutingWorkspace']
+  const wrapped: RoutingBridge = Object.create(api)
+  wrapped.getRoutingWorkspace = getRoutingWorkspace
+  wrappedBridges.set(api, wrapped)
+  return wrapped
 }
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error)
 export function notify(message: string, kind = 'ok'): void { host().wbShell?.toast(message, kind) }

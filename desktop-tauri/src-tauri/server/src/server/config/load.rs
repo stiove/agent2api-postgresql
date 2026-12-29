@@ -175,9 +175,11 @@ pub(super) fn build(raw: Map<String, Value>) -> RuntimeConfig {
         log_dir: string_field(&raw, KEY_LOG_DIR),
         request_stats_dir: string_field(&raw, KEY_REQUEST_STATS_DIR),
         debug_dir: string_field(&raw, KEY_DEBUG_DIR),
-        // 只有字面 `true` 算开启（手改文件写 "1" / "yes" 一律当关）：与
-        // 「写坏回落」同一取向 —— 这个开关控制是否把凭据落盘，宁可少采
-        debug_mode: raw.get(KEY_DEBUG_MODE).and_then(Value::as_bool).unwrap_or(false),
+        // 仅认合法布尔值与三档字符串（off / errors_only / all），写坏一律回落关闭。
+        debug_mode: raw
+            .get(KEY_DEBUG_MODE)
+            .and_then(DebugMode::from_json)
+            .unwrap_or(DebugMode::Off),
         sanitize: sanitize_config::from_raw(&raw),
         privacy: privacy_config::from_raw(&raw),
         // 只有字面 `false` 算关闭：**默认开**（缺失 → true）。改写语义无损
@@ -205,6 +207,14 @@ pub(super) fn build(raw: Map<String, Value>) -> RuntimeConfig {
         // 因为两者的默认值代价不同。
         cors_enabled: raw
             .get(KEY_CORS_ENABLED)
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        quota_api_enabled: raw
+            .get(KEY_QUOTA_API_ENABLED)
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        allow_api_key_management: raw
+            .get(KEY_ALLOW_API_KEY_MANAGEMENT)
             .and_then(Value::as_bool)
             .unwrap_or(false),
         // AI 助手配置：容忍度与 cline_upstream_headers 一致（逐项容错、

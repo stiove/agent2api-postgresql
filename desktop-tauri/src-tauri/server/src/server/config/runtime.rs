@@ -80,12 +80,8 @@ pub struct RuntimeConfig {
     pub(super) request_stats_dir: Option<String>,
     /// 调试模式原始报文的保存目录（原始配置值；None = 未设置）
     pub(super) debug_dir: Option<String>,
-    /// 调试模式开关（设置页「通用 → 调试模式」）。
-    ///
-    /// 与保留期同一理由：转发层**每次发送前**都要判一次（改完开关下一个请求
-    /// 就生效，不重启进程），从 `Value` 里翻一次要处理类型判定，解析一次存下来
-    /// 最省事 —— 这条判定在转发热路径上。
-    pub(super) debug_mode: bool,
+    /// 调试模式档位（关闭 / 仅错误 / 全部）。
+    pub(super) debug_mode: DebugMode,
     /// 规则在配置读取 / 保存时编译，请求间共享，同一次转发使用完整快照。
     pub(super) sanitize: SanitizeSettings,
     pub(super) privacy: privacy_config::PrivacyConfigSnapshot,
@@ -115,6 +111,10 @@ pub struct RuntimeConfig {
     /// 生效，不重启进程），解析一次存下来最省事。默认 `false`，见 `KEY_CORS_ENABLED`。
     /// 只作用于网关面，面板路由不受它影响。
     pub(super) cors_enabled: bool,
+    /// 配额查询 API 是否允许访问，默认 `false`，见 `KEY_QUOTA_API_ENABLED`。
+    pub(super) quota_api_enabled: bool,
+    /// 管理员登录开启后是否允许不受限 API Key 访问普通管理接口，默认 `false`。
+    pub(super) allow_api_key_management: bool,
     /// AI 助手配置（助手页「助手设置」抽屉：默认行为 / 系统提示词 / 工具勾选）。
     ///
     /// 与 `prompt` 同一模式：低频读取 + 整块进出（只有助手页的设置抽屉与对话
@@ -217,8 +217,13 @@ impl RuntimeConfig {
         self.last_request_model.as_deref()
     }
 
-    /// 调试模式是否开启（转发层每次发送前判一次，见字段说明）
+    /// 调试模式是否开启（`errors_only` 或 `all` 均返回 true，兼容旧布尔口径）
     pub fn debug_mode(&self) -> bool {
+        self.debug_mode.is_enabled()
+    }
+
+    /// 当前调试模式三档（关闭 / 仅错误 / 全部）
+    pub fn debug_mode_level(&self) -> DebugMode {
         self.debug_mode
     }
 
@@ -245,6 +250,16 @@ impl RuntimeConfig {
     /// 网关面（`/v1/*`）跨域访问是否开启（CORS 中间件逐请求判一次，见字段说明）
     pub fn cors_enabled(&self) -> bool {
         self.cors_enabled
+    }
+
+    /// 配额查询 API 是否允许访问（默认关闭）。
+    pub fn quota_api_enabled(&self) -> bool {
+        self.quota_api_enabled
+    }
+
+    /// 持久化配置中是否允许不受限 API Key 访问普通管理接口（默认关闭）。
+    pub fn allow_api_key_management(&self) -> bool {
+        self.allow_api_key_management
     }
 
     /// 「丢弃保活换行分片」开关（与能力位相与后才生效，见字段说明）

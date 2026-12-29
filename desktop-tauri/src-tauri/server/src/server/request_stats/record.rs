@@ -436,6 +436,9 @@ pub struct RetryEvent {
     /// 退避时长（毫秒）
     #[serde(rename = "delayMs", default)]
     pub delay_ms: u64,
+    /// 触发重试时的上游原始错误摘要
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// `attempts` 的 serde 默认值（载入缺该字段的旧行时按 1 次算）
@@ -792,10 +795,18 @@ impl NewRequestEntry {
                         .retries
                         .into_iter()
                         .filter(|retry| !retry.reason.trim().is_empty())
-                        .map(|retry| RetryEvent {
-                            reason: retry.reason.trim().to_string(),
-                            status: retry.status,
-                            delay_ms: retry.delay_ms,
+                        .map(|retry| {
+                            let reason = retry.reason.trim().to_string();
+                            let error = retry
+                                .error
+                                .map(|text| text.trim().to_string())
+                                .filter(|text| !text.is_empty() && text != &reason);
+                            RetryEvent {
+                                reason,
+                                status: retry.status,
+                                delay_ms: retry.delay_ms,
+                                error,
+                            }
                         })
                         .collect(),
                     // notice 空串收敛成 None，理由同 error
@@ -895,7 +906,9 @@ fn stored_route(route: Value, keep_full: bool) -> Value {
         "scope", "strategy", "sticky", "priority", "stickyHit", "picked", "pickedCandidate",
         "sessionId", "stickyId", "sessionSource",
         "orderedTotal", "blockedTotal", "queuedTotal", "blockedByReason",
+        "localQueueWaitMs", "localQueueReason", "localQueueOutcome",
         "visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig", "parallel",
+        "serviceTier",
     ] {
         if let Some(value) = object.get(key) {
             kept.insert(key.to_string(), value.clone());
@@ -1424,6 +1437,7 @@ pub(super) struct RequestListRow {
     pub upstream_request_id: String,
     pub service_tier_json: String,
     pub client_ip: String,
+    pub local_queue_wait_ms: Option<i64>,
 }
 
 #[cfg(feature = "postgres-backend")]
@@ -1502,6 +1516,11 @@ impl RequestListRow {
             upstream_request_id: entry.upstream_request_id,
             service_tier_json: entry.route.get("serviceTier").map(Value::to_string).unwrap_or_default(),
             client_ip: entry.source.client_ip,
+            local_queue_wait_ms: entry
+                .route
+                .get("localQueueWaitMs")
+                .and_then(Value::as_i64)
+                .filter(|&value| value > 0),
         }
     }
 }
@@ -1534,6 +1553,12 @@ mod route_summary_tests {
             "blockedByReason": {"cooldown": 4},
             "parallel": {"enabled": true, "concurrency": 2},
             "visionCompatibility": {"mode": "assist_call"},
+            "serviceTier": {
+                "requested": "priority",
+                "outbound": "priority",
+                "response": "priority",
+                "adaptation": "passthrough"
+            },
             "configSnapshot": {
                 "groupId": "grp-1",
                 "groupName": "Pro",
@@ -1547,6 +1572,10 @@ mod route_summary_tests {
         assert_eq!(compact["priority"], "sticky_first");
         assert_eq!(compact["parallel"]["concurrency"], 2);
         assert_eq!(compact["visionCompatibility"]["mode"], "assist_call");
+        assert_eq!(compact["serviceTier"]["requested"], "priority");
+        assert_eq!(compact["serviceTier"]["outbound"], "priority");
+        assert_eq!(compact["serviceTier"]["response"], "priority");
+        assert_eq!(compact["serviceTier"]["adaptation"], "passthrough");
         assert_eq!(compact["configSnapshot"]["groupId"], "grp-1");
         assert!(compact["configSnapshot"].get("members").is_none());
         let ordered = compact["ordered"].as_array().expect("ordered array");

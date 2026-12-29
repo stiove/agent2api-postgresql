@@ -161,9 +161,7 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--offline-stats-v45")) {
         return run_offline_stats();
     }
-    if std::env::args_os().nth(1).is_some_and(|arg| {
-        arg == agent2api_server::server::core::plugin_host::ANTIGRAVITY_MCP_BRIDGE_ARG
-    }) {
+    if agent2api_server::server::core::plugin_host::should_run_antigravity_mcp_bridge() {
         return agent2api_server::server::core::plugin_host::run_antigravity_mcp_bridge();
     }
     if std::env::args_os().nth(1).is_some_and(|arg| {

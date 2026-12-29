@@ -5,9 +5,9 @@ import {
   defaultTestReasoning,
   imageCapabilitiesOf,
   testBlockReason,
-} from '../model-test-dialog'
+} from '../model-test-shared'
 import type { FingerprintVerdict } from '../model-fingerprint-store'
-import { modelApiKeyAllows, type ModelApiKey } from '../../../../ui-shared/model-api-key'
+import { modelApiKeyAllowsTest, type ModelApiKeyScope } from '../../../../ui-shared/model-api-key'
 import { t } from '../../i18n'
 
 export type BatchTestMode = 'connectivity' | 'fingerprint'
@@ -40,6 +40,9 @@ const NON_CHAT_PROTOCOLS = new Set([
   'rerank',
   'decisions',
   'systemone',
+  'tts',
+  'gemini_tts',
+  'transcription',
 ])
 
 export function resolvedModelProtocol(model: ManageModel): string {
@@ -55,6 +58,7 @@ export function resolvedModelProtocol(model: ManageModel): string {
       const caps = imageCapabilitiesOf(model)
       return caps.supportsEdit && !caps.supportsGen ? 'images_edits' : 'images_generations'
     }
+    if (customProto === 'gemini_tts') return 'tts'
     return customProto
   }
 
@@ -67,6 +71,12 @@ export function resolvedModelProtocol(model: ManageModel): string {
   }
   if (model.kind === 'rerank' || model.supports_rerank === true || model.effectiveProtocol === 'rerank') {
     return 'rerank'
+  }
+  if (model.kind === 'speech' || model.effectiveProtocol === 'tts' || model.effectiveProtocol === 'gemini_tts') {
+    return 'tts'
+  }
+  if (model.kind === 'transcription' || model.effectiveProtocol === 'transcription') {
+    return 'transcription'
   }
   if (model.effectiveProtocol === 'systemone') return 'systemone'
   if (model.kind === 'decision' || model.supports_decisions === true || model.effectiveProtocol === 'decisions') {
@@ -86,6 +96,8 @@ export function isNonChatModel(model: ManageModel): boolean {
     || model.supports_rerank === true
     || model.kind === 'decision'
     || model.supports_decisions === true
+    || model.kind === 'speech'
+    || model.kind === 'transcription'
   ) {
     return true
   }
@@ -100,7 +112,7 @@ export function isImageEditOnlyModel(model: ManageModel): boolean {
 /** 批量连通性测试前置校验：返回空串表示可发送，非空则说明跳过/阻断原因。 */
 export function batchConnectivityBlockReason(
   model: ManageModel,
-  selectedKey?: Pick<ModelApiKey, 'allowedProviders' | 'allowedModels'> | null,
+  selectedKey?: ModelApiKeyScope | null,
 ): string {
   const provider = model.provider || ''
   const blocked = testBlockReason(provider, model)
@@ -108,18 +120,7 @@ export function batchConnectivityBlockReason(
   if (isImageEditOnlyModel(model)) {
     return t('仅支持图片编辑的模型需要参考图，请在单行「测试」中上传后测试')
   }
-  if (
-    selectedKey
-    && !modelApiKeyAllows({
-      id: '',
-      name: '',
-      key: '',
-      masked: '',
-      source: 'key',
-      allowedProviders: selectedKey.allowedProviders,
-      allowedModels: selectedKey.allowedModels,
-    }, model.id, provider)
-  ) {
+  if (selectedKey && !modelApiKeyAllowsTest(selectedKey, model.id, provider)) {
     return t('当前所选 API Key 无权访问该模型')
   }
   return ''

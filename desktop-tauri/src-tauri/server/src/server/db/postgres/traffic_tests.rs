@@ -63,6 +63,8 @@ async fn traffic_preserves_payload_and_order_and_rejects_late_writes() -> Result
         response_headers: Some(json!({})),
         response_body: Some(String::new()),
         truncated: true,
+        capture_mode: "all".to_owned(),
+        error_attempts: Vec::new(),
     };
     crate::server::core::debug_traffic::record(upstream.clone());
     let entry = crate::server::core::debug_traffic::get(id).expect("matching upstream body");

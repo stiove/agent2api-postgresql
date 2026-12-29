@@ -240,6 +240,17 @@ fn push_task_store_item(
     }
     let installed_pack = installed.iter().find(|p| p.id == id);
     let remote_ver = item["version"].as_str().unwrap_or("");
+    let min_app = item
+        .get("minAppVersion")
+        .or_else(|| item.get("min_app_version"))
+        .and_then(Value::as_str);
+    let compat = super::types::check_task_host_compatibility(min_app);
+    let host_compatible = compat.compatible && item["hostCompatible"].as_bool().unwrap_or(true);
+    let upgrade_app_required = compat.upgrade_app_required || item["upgradeAppRequired"].as_bool().unwrap_or(false);
+    let compatibility_reason = compat
+        .reason
+        .or_else(|| item["compatibilityReason"].as_str().map(str::to_string));
+    let incompatible = !host_compatible || upgrade_app_required;
     let same_source = installed_pack.is_some_and(|pack| match (pack.effective_source(), source_kind) {
         (PackInstallSource::Official, "official") => true,
         (PackInstallSource::CommunityWasm { repository }, "community_wasm") => item["repository"]
@@ -251,6 +262,7 @@ fn push_task_store_item(
         _ => false,
     });
     let updatable = same_source
+        && !incompatible
         && !remote_ver.is_empty()
         && asset.is_some()
         && installed_pack.is_some_and(|pack| compare_versions(remote_ver, &pack.version) == Some(1));
@@ -273,6 +285,12 @@ fn push_task_store_item(
         "sourceKind": source_kind,
         "sourceId": source_id,
         "sourceName": source_name,
+        "minAppVersion": compat.min_app_version,
+        "hostCompatible": host_compatible,
+        "upgradeAppRequired": upgrade_app_required,
+        "missingCapabilities": item.get("missingCapabilities").cloned().unwrap_or_else(|| json!([])),
+        "compatibilityReason": compatibility_reason,
+        "latestIncompatibleVersion": item.get("latestIncompatibleVersion"),
         "domains": item["domains"],
         "notify": item["notify"],
         "fieldsCount": item["fieldsCount"],
@@ -375,7 +393,11 @@ pub fn store_snapshot_with_catalog_and_states(
         };
         let Some(item) = matched else { continue };
         let Some(remote_ver) = item["version"].as_str() else { continue };
-        if item["asset"].is_null() || compare_versions(remote_ver, &pack.version) != Some(1) {
+        if item["hostCompatible"] == false
+            || item["upgradeAppRequired"] == true
+            || item["asset"].is_null()
+            || compare_versions(remote_ver, &pack.version) != Some(1)
+        {
             continue;
         }
         updates.push(json!({
@@ -429,6 +451,13 @@ pub async fn install_from_store(plugin_id: &str) -> Result<TaskPlugin, String> {
         })
         .cloned()
         .ok_or_else(|| format!("商店目录中未找到定时任务插件：{plugin_id}"))?;
+    if entry["hostCompatible"] == false || entry["upgradeAppRequired"] == true {
+        return Err(entry["compatibilityReason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("当前软件版本过低，请先升级主程序后再安装")
+            .to_string());
+    }
 
     let platform = entry["platforms"]
         .as_array()
@@ -458,6 +487,91 @@ pub async fn install_from_store(plugin_id: &str) -> Result<TaskPlugin, String> {
     plugin.source = "official".to_string();
     plugin.source_info = Some(PackInstallSource::Official);
     store::upsert_plugin(plugin, true)
+}
+
+/// 将已安装的定时任务插件导出为可重新导入的 ZIP 字节（仅含清单、图标与脚本代码，不含账号密码与参数）。
+pub fn export_plugin_zip(plugin: &TaskPlugin) -> Result<(String, Vec<u8>), String> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let mut icon_entry: Option<(&'static str, Vec<u8>)> = None;
+    let icon_raw = plugin.icon.trim();
+    if let Some((prefix, b64)) = icon_raw.split_once(";base64,") {
+        let filename = match prefix {
+            "data:image/png" => Some("icon.png"),
+            "data:image/webp" => Some("icon.webp"),
+            "data:image/svg+xml" => Some("icon.svg"),
+            _ => None,
+        };
+        if let Some(name) = filename {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                if !decoded.is_empty() && decoded.len() <= 256 * 1024 {
+                    icon_entry = Some((name, decoded));
+                }
+            }
+        }
+    }
+    // 图标已作为独立 icon.<ext> 写入 ZIP 时，清空脚本头部里的重复 base64 图标，
+    // 防止带较大图标的任务插件导出后 script.js 超过 320 KiB 导致再导入被静默截断。
+    let script = if icon_entry.is_some() {
+        let mut stripped = plugin.clone();
+        stripped.icon.clear();
+        super::types::serialize_single_file(&stripped)
+    } else {
+        super::types::serialize_single_file(plugin)
+    };
+    let mut manifest = json!({
+        "id": plugin.id,
+        "name": plugin.name,
+        "version": plugin.version,
+        "description": plugin.description,
+        "target": TASK_SCRIPT_TARGET,
+        "category": "scheduled_task",
+    });
+    if let Some(PackInstallSource::GithubRepo { repository, .. }) = plugin.source_info.as_ref() {
+        manifest["homepage"] = json!(format!("https://github.com/{repository}"));
+    }
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| format!("序列化 pack.json 失败：{error}"))?;
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated);
+        writer
+            .start_file("pack.json", options)
+            .map_err(|error| format!("写入 pack.json 失败：{error}"))?;
+        writer
+            .write_all(&manifest_bytes)
+            .map_err(|error| format!("写入 pack.json 内容失败：{error}"))?;
+        writer
+            .start_file("script.js", options)
+            .map_err(|error| format!("写入 script.js 失败：{error}"))?;
+        writer
+            .write_all(script.as_bytes())
+            .map_err(|error| format!("写入 script.js 内容失败：{error}"))?;
+        if let Some((icon_name, icon_bytes)) = icon_entry {
+            writer
+                .start_file(icon_name, options)
+                .map_err(|error| format!("写入图标失败：{error}"))?;
+            writer
+                .write_all(&icon_bytes)
+                .map_err(|error| format!("写入图标内容失败：{error}"))?;
+        }
+        writer
+            .finish()
+            .map_err(|error| format!("完成 ZIP 打包失败：{error}"))?;
+    }
+
+    let bytes = cursor.into_inner();
+    if bytes.is_empty() || bytes.len() > MAX_ZIP_BYTES {
+        return Err("导出 ZIP 超过 2 MB 上限".to_string());
+    }
+    let filename =
+        crate::server::core::plugin_host::export::safe_zip_filename(&plugin.id, &plugin.version);
+    Ok((filename, bytes))
 }
 
 /// 导入 ZIP 包（支持官方 ed25519 签名验证与第三方未签名包）。
@@ -535,6 +649,8 @@ fn import_zip_bytes_with_meta(
     if let Some(pack_raw) = pack_json_raw {
         let manifest: Value = serde_json::from_str(&pack_raw)
             .map_err(|error| format!("pack.json 格式无效：{error}"))?;
+        let pack_min_app = super::types::extract_min_app_version(&manifest);
+        super::types::validate_min_app_version(pack_min_app.as_deref())?;
         homepage = manifest["homepage"]
             .as_str()
             .map(str::trim)
@@ -825,5 +941,128 @@ export async function onSchedule() { return { level: "success", message: "ok" };
             .expect("oversized asset must fail before network request");
         assert!(err.contains("超过 2 MB 上限"), "unexpected err: {err}");
         assert!(!err.contains("图标地址无效"), "must not go through icon fetch_bytes");
+    }
+
+    #[test]
+    fn export_plugin_zip_roundtrips_with_import_and_omits_secrets() {
+        let mut plugin = super::super::types::parse_single_file(
+            r#"/* @agent2api-task-plugin
+{
+  "id": "demo-export",
+  "name": "Demo Export",
+  "version": "1.2.3",
+  "description": "Roundtrip test",
+  "domains": ["example.com"],
+  "fields": [{ "key": "password", "label": "密码", "type": "password", "secret": true }],
+  "actions": [{ "id": "checkin", "label": "签到", "defaultCron": "0 8 * * *" }]
+}
+*/
+export async function run(ctx) {
+  return { ok: true, message: "ok" };
+}
+"#,
+            "local",
+        )
+        .unwrap();
+        plugin.icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=".to_string();
+
+        let (filename, bytes) = export_plugin_zip(&plugin).unwrap();
+        assert_eq!(filename, "demo-export-1.2.3.zip");
+        assert!(looks_like_task_plugin_zip(&bytes));
+
+        let imported = import_zip_bytes(&bytes, false).unwrap();
+        assert_eq!(imported.id, "demo-export");
+        assert_eq!(imported.version, "1.2.3");
+        assert_eq!(imported.name, "Demo Export");
+        assert!(imported.icon.starts_with("data:image/png;base64,"));
+        assert!(!imported.signed);
+    }
+
+    #[test]
+    fn export_and_reimport_large_icon_task_plugin_without_truncating_script() {
+        use base64::Engine;
+        let mut plugin = super::super::types::parse_single_file(
+            r#"/* @agent2api-task-plugin
+{
+  "id": "demo-large-icon",
+  "name": "Demo Large Icon",
+  "version": "1.0.0",
+  "description": "large icon roundtrip test",
+  "fields": [],
+  "actions": [{ "id": "checkin", "label": "签到", "defaultCron": "0 8 * * *" }]
+}
+*/
+export async function run(ctx) {
+  return { ok: true, message: "large-icon-ok" };
+}
+"#,
+            "local",
+        )
+        .unwrap();
+        let big_png = vec![0x42u8; 220 * 1024];
+        plugin.icon = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&big_png)
+        );
+
+        let (_filename, zip_bytes) = export_plugin_zip(&plugin).unwrap();
+        let imported = import_zip_bytes(&zip_bytes, false).unwrap();
+        assert_eq!(imported.id, "demo-large-icon");
+        assert!(imported.script_body.contains("large-icon-ok"));
+        assert_eq!(imported.icon, plugin.icon);
+    }
+
+    #[test]
+    fn rejects_task_plugin_with_higher_min_app_version_in_header_or_pack_json() {
+        let script_future = r#"/* @agent2api-task-plugin
+{
+  "id": "demo-future-task",
+  "name": "Future Task",
+  "version": "1.0.0",
+  "minAppVersion": "99.0.0",
+  "permissions": { "domains": [] }
+}
+*/
+export async function onSchedule() { return { message: "ok" }; }
+"#;
+        let err = super::super::types::parse_single_file_for_version(script_future, "local", "3.7.6")
+            .err()
+            .expect("future minAppVersion must fail");
+        assert!(err.contains("请先升级主程序") && err.contains("99.0.0"), "err={err}");
+
+        let zip_future_pack = make_zip(&[
+            (
+                "pack.json",
+                r#"{"id":"demo-task-plugin","version":"1.2.3","min_app_version":"99.0.0","category":"scheduled_task","target":"task-script"}"#,
+            ),
+            ("script.js", SAMPLE_SCRIPT),
+        ]);
+        let zip_err = import_zip_bytes(&zip_future_pack, false)
+            .err()
+            .expect("future pack.json min_app_version must fail");
+        assert!(zip_err.contains("请先升级主程序") && zip_err.contains("99.0.0"), "err={zip_err}");
+    }
+
+    #[test]
+    fn task_store_keeps_incompatible_entry_without_marking_updatable() {
+        let installed = vec![super::super::types::parse_single_file(SAMPLE_SCRIPT, "official").unwrap()];
+        let snap = json!({
+            "plugins": [{
+                "id": "demo-task-plugin",
+                "name": "示例定时插件",
+                "description": "demo",
+                "category": "scheduled_task",
+                "version": "2.0.0",
+                "minAppVersion": "99.0.0",
+                "error": false,
+                "platforms": [{ "target": "task-script", "url": "https://example.com/task.zip", "size": 100 }]
+            }]
+        });
+        let (store, updates) = store_snapshot_with_catalog_and_states(&installed, &snap, &HashMap::new());
+        assert_eq!(store.len(), 1);
+        assert_eq!(store[0]["hostCompatible"], false);
+        assert_eq!(store[0]["upgradeAppRequired"], true);
+        assert_eq!(store[0]["updatable"], false);
+        assert!(updates.is_empty());
     }
 }

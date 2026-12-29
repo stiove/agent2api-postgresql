@@ -18,13 +18,20 @@ import {
   UNITS_EVENT,
   type UnitsPreference,
 } from './units'
-import { clearPanelAuth, setAuthLostHandler, storeApiKey } from './client'
+import { apiCall, clearPanelAuth, setAuthLostHandler, storeApiKey } from './client'
 import {
   beginInitialConnecting,
   isNetworkEverConnected,
   setNetworkHandlers,
   syncNetworkTarget,
 } from './network'
+import {
+  configurePageCacheBridge,
+  markMobilePageCacheStale,
+  resetMobilePageCache,
+  scheduleMobilePreload,
+  syncKeysCacheTimestamp,
+} from './page-cache'
 import { getCachedMobileUpdate, type MobileUpdateInfo } from './updater'
 import {
   activeServer,
@@ -58,7 +65,7 @@ const NAV_TABS_KEY = 'agent2api.mobile.navTabs'
 export type SheetState =
   | { kind: 'servers' }
   | { kind: 'add-account'; defaultProvider?: string }
-  | { kind: 'account-detail'; account: Account }
+  | { kind: 'account-detail'; account: Account; initialQuotaTab?: 'windows' | 'models' }
   | { kind: 'model-test'; model: ManageModel }
   | { kind: 'model-mappings' }
   | { kind: 'key-editor'; item?: GatewayKey }
@@ -99,6 +106,7 @@ export type AppState = {
   mobileUpdate: MobileUpdateInfo | null
   toasts: ToastItem[]
   revision: number
+  refreshSeq: number
 }
 
 const THEME_KEY = 'workbuddy-desktop-theme'
@@ -191,6 +199,7 @@ let state: AppState = {
   mobileUpdate: null,
   toasts: [],
   revision: 0,
+  refreshSeq: 0,
 }
 
 const listeners = new Set<() => void>()
@@ -291,6 +300,7 @@ export const store = {
       keysMutationSeq += 1
     }
     if (keysData?.providers) syncProviderLabels(keysData.providers)
+    syncKeysCacheTimestamp(Boolean(keysData))
     patchState({ keysData })
   },
 
@@ -312,6 +322,7 @@ export const store = {
   selectServer(id: string): void {
     setActiveServer(id)
     keysMutationSeq += 1
+    resetMobilePageCache()
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       server: activeServer(),
@@ -325,7 +336,7 @@ export const store = {
     void store.refresh(true)
   },
 
-  upsertServer(input: { id?: string; name?: string; base: string }, makeActive = true): ServerEntry {
+  upsertServer(input: { id?: string; name?: string; base: string; entryPath?: string }, makeActive = true): ServerEntry {
     const prevIdentity = serverIdentity()
     const entry = saveServer(input)
     if (makeActive) {
@@ -339,6 +350,7 @@ export const store = {
     }
     if (targetChanged) {
       keysMutationSeq += 1
+      resetMobilePageCache()
     }
     patchState({
       server: nextServer,
@@ -367,6 +379,7 @@ export const store = {
   deleteServer(id: string): void {
     removeServer(id)
     keysMutationSeq += 1
+    resetMobilePageCache()
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       server: activeServer(),
@@ -386,6 +399,7 @@ export const store = {
     clearPanelAuth()
     storeApiKey('')
     keysMutationSeq += 1
+    resetMobilePageCache()
     patchState({
       authLost: 'login',
       session: null,
@@ -421,6 +435,7 @@ export const store = {
 
     const hadSession = Boolean(state.session)
     const hadError = Boolean(state.sessionError)
+    const refreshStartedAt = Date.now()
     const cachedIcons = state.session?.providerIcons
     const iconsRev = cachedIcons ? state.session?.providerIconsRev : undefined
 
@@ -444,13 +459,26 @@ export const store = {
             }
           : payload
       syncProviderLabels(mergedPayload.accounts?.providers)
+      if (Array.isArray(mergedPayload.models)) {
+        syncProviderLabels(
+          mergedPayload.models
+            .filter(item => item?.provider && item?.providerLabel)
+            .map(item => ({ provider: item.provider, providerLabel: item.providerLabel })),
+        )
+      }
+      if (hadSession || hadError) {
+        markMobilePageCacheStale(refreshStartedAt)
+      }
       patchState({
         session: mergedPayload,
         loading: false,
         sessionError: '',
         authLost: null,
-        ...(hadSession || hadError ? { revision: state.revision + 1 } : {}),
+        ...(hadSession || hadError
+          ? { revision: state.revision + 1, refreshSeq: state.refreshSeq + 1 }
+          : {}),
       })
+      scheduleMobilePreload(identity)
       void fetchGatewayConfig(controller.signal)
         .then(cfg => {
           if (serverIdentity() !== identity || controller.signal.aborted) return
@@ -465,6 +493,21 @@ export const store = {
         .then(res => {
           if (serverIdentity() !== identity || controller.signal.aborted) return
           if (syncProviderLabels(res?.providers)) {
+            patchState({})
+          }
+        })
+        .catch(() => {})
+      void apiCall<{
+        packs?: Array<{ providers?: Array<{ id?: string | null; label?: string | null }> | null }> | null
+        scripts?: {
+          packages?: Array<{ providers?: Array<{ id?: string | null; label?: string | null }> | null }> | null
+        } | null
+      }>('/api/plugins?scope=installed&icons=url', { signal: controller.signal })
+        .then(res => {
+          if (serverIdentity() !== identity || controller.signal.aborted) return
+          const changedPacks = syncProviderLabels(res?.packs)
+          const changedScripts = syncProviderLabels(res?.scripts?.packages)
+          if (changedPacks || changedScripts) {
             patchState({})
           }
         })
@@ -495,6 +538,14 @@ export const store = {
 
 setAuthLostHandler(mode => {
   store.setAuthLost(mode)
+})
+
+configurePageCacheBridge({
+  getNavTabs: () => state.navTabs,
+  isAuthLost: () => Boolean(state.authLost),
+  getKeysData: () => state.keysData,
+  getKeysMutationSeq: () => keysMutationSeq,
+  setKeysData: (keysData, options) => store.setKeysData(keysData, options),
 })
 
 setNetworkHandlers({

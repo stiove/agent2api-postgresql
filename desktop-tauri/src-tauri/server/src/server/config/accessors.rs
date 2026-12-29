@@ -21,13 +21,48 @@ pub fn cors_enabled() -> bool {
     false
 }
 
-pub fn debug_mode_enabled() -> bool {
+/// 只取配额查询 API 开关的轻量读取，未初始化时默认关闭。
+pub fn quota_api_enabled() -> bool {
+    if let Ok(guard) = CONFIG.read() {
+        if let Some(config) = guard.as_ref() {
+            return config.quota_api_enabled;
+        }
+    }
+    false
+}
+
+/// 读取环境变量 `AGENT2API_ALLOW_API_KEY_MANAGEMENT` 的覆写值（`None` = 未覆写）。
+pub fn allow_api_key_management_env_override() -> Option<bool> {
+    env_allow_api_key_management()
+}
+
+/// 读取持久化的 `allowApiKeyManagement` 配置值（默认 `false`）。
+pub fn allow_api_key_management_configured() -> bool {
+    if let Ok(guard) = CONFIG.read() {
+        if let Some(config) = guard.as_ref() {
+            return config.allow_api_key_management;
+        }
+    }
+    false
+}
+
+/// 生效的 API Key 管理访问开关：环境变量覆写优先，其次取持久化配置（默认 `false`）。
+pub fn allow_api_key_management() -> bool {
+    allow_api_key_management_env_override()
+        .unwrap_or_else(allow_api_key_management_configured)
+}
+
+pub fn debug_mode_level() -> DebugMode {
     if let Ok(guard) = CONFIG.read() {
         if let Some(config) = guard.as_ref() {
             return config.debug_mode;
         }
     }
-    false
+    DebugMode::Off
+}
+
+pub fn debug_mode_enabled() -> bool {
+    debug_mode_level().is_enabled()
 }
 
 /// 只取 AI 助手配置（**不克隆整份 raw**）。
@@ -504,6 +539,20 @@ pub fn set_queue(patch: QueuePatch) -> bool {
                 .raw
                 .insert(KEY_QUEUE_WAIT_SECONDS.to_string(), Value::from(seconds));
             next.wait_seconds = seconds;
+        }
+        if let Some(seconds) = patch.account_wait_seconds {
+            config.raw.insert(
+                KEY_ACCOUNT_QUEUE_WAIT_SECONDS.to_string(),
+                Value::from(seconds),
+            );
+            next.account_wait_seconds = seconds;
+        }
+        if let Some(max_requests) = patch.account_max_requests {
+            config.raw.insert(
+                KEY_ACCOUNT_QUEUE_MAX_REQUESTS.to_string(),
+                Value::from(max_requests),
+            );
+            next.account_max_requests = max_requests;
         }
         config.queue = next;
     })

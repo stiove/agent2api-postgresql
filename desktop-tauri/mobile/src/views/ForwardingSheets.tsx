@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   createKey,
   fetchKeys,
-  fetchManageModels,
   removeModelMapping,
   resetKeyUsage,
   saveModelMapping,
@@ -22,6 +21,7 @@ import {
   ModelTestImageResults,
 } from './ModelTestImageView'
 import { formatDuration, providerDisplayName } from '../core/format'
+import { getCachedModels, loadCachedModels, updateCachedModels } from '../core/page-cache'
 import { serverIdentity } from '../core/servers'
 import { store } from '../core/store'
 import {
@@ -48,6 +48,8 @@ type ProtocolType =
   | 'rerank'
   | 'decisions'
   | 'systemone'
+  | 'tts'
+  | 'transcription'
 
 const PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
   { id: 'chat_completions', label: 'OpenAI Chat' },
@@ -67,6 +69,14 @@ const RERANK_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }
 const DECISION_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
   { id: 'decisions', label: 'Decisions' },
   { id: 'systemone', label: 'System One' },
+]
+
+const TTS_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'tts', label: 'Speech' },
+]
+
+const TRANSCRIPTION_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'transcription', label: 'Transcription' },
 ]
 
 /* ─── 1. 在线模型测试抽屉 ────────────────────────────────── */
@@ -93,19 +103,41 @@ export function ModelTestSheet({
   const isEmbedding = model.kind === 'embedding' || model.supports_embeddings === true
   const isRerank = model.kind === 'rerank' || model.supports_rerank === true
   const isDecision = model.kind === 'decision' || model.supports_decisions === true
+  const isTts = model.kind === 'speech' || model.effectiveProtocol === 'tts' || model.effectiveProtocol === 'gemini_tts'
+  const isTranscription = model.kind === 'transcription' || model.effectiveProtocol === 'transcription'
   const imageProtocolOptions: ReadonlyArray<{ id: ProtocolType; label: string }> = [
     ...(supportsImageGen ? [{ id: 'images_generations' as const, label: '图片生成' }] : []),
     ...(supportsImageEdit ? [{ id: 'images_edits' as const, label: '图片编辑' }] : []),
   ]
   const initialProtocol: ProtocolType = isImage
     ? (supportsImageGen ? 'images_generations' : 'images_edits')
-    : isEmbedding ? 'embeddings' : isRerank ? 'rerank' : isDecision ? 'decisions' : 'chat_completions'
+    : isEmbedding
+      ? 'embeddings'
+      : isRerank
+        ? 'rerank'
+        : isDecision
+          ? 'decisions'
+          : isTts
+            ? 'tts'
+            : isTranscription
+              ? 'transcription'
+              : 'chat_completions'
   const defaultPromptFor = (proto: ProtocolType): string => (
     proto === 'images_generations'
       ? DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT
       : proto === 'images_edits'
         ? DEFAULT_MOBILE_IMAGE_EDIT_PROMPT
-        : isEmbedding ? '你好' : isRerank ? '人工智能' : isDecision ? '订单破损，请尽快退款' : '你好，请用一句话回答1+1等于几？'
+        : isEmbedding
+          ? '你好'
+          : isRerank
+            ? '人工智能'
+            : isDecision
+              ? '订单破损，请尽快退款'
+              : isTts
+                ? '你好，这是一次语音合成连通性测试。'
+                : isTranscription
+                  ? ''
+                  : '你好，请用一句话回答1+1等于几？'
   )
   const [protocol, setProtocol] = useState<ProtocolType>(() => initialProtocol)
   const [prompt, setPrompt] = useState(() => defaultPromptFor(initialProtocol))
@@ -148,7 +180,11 @@ export function ModelTestSheet({
             ? 'rerank'
             : isDecision
               ? (protocol === 'systemone' ? 'systemone' : 'decisions')
-              : protocol
+              : isTts
+                ? 'tts'
+                : isTranscription
+                  ? 'transcription'
+                  : protocol
       const res = await testModelOnline({
         provider,
         model: modelId,
@@ -207,7 +243,17 @@ export function ModelTestSheet({
               options={
                 isImage
                   ? imageProtocolOptions
-                  : isEmbedding ? EMBEDDING_PROTOCOL_OPTIONS : isRerank ? RERANK_PROTOCOL_OPTIONS : isDecision ? DECISION_PROTOCOL_OPTIONS : PROTOCOL_OPTIONS
+                  : isEmbedding
+                    ? EMBEDDING_PROTOCOL_OPTIONS
+                    : isRerank
+                      ? RERANK_PROTOCOL_OPTIONS
+                      : isDecision
+                        ? DECISION_PROTOCOL_OPTIONS
+                        : isTts
+                          ? TTS_PROTOCOL_OPTIONS
+                          : isTranscription
+                            ? TRANSCRIPTION_PROTOCOL_OPTIONS
+                            : PROTOCOL_OPTIONS
               }
               value={protocol}
               onChange={handleProtocolChange}
@@ -227,7 +273,17 @@ export function ModelTestSheet({
           placeholder={
             isImage
               ? (isImageEdit ? '输入图片编辑指令…' : '输入生图提示词…')
-              : isEmbedding ? '输入测试文本…' : isRerank ? '输入测试查询语句…' : isDecision ? '输入待评估材料…' : '输入测试提示词…'
+              : isEmbedding
+                ? '输入测试文本…'
+                : isRerank
+                  ? '输入测试查询语句…'
+                  : isDecision
+                    ? '输入待评估材料…'
+                    : isTts
+                      ? '输入待合成文本…'
+                      : isTranscription
+                        ? '留空即可，将自动上传内置短测试音频…'
+                        : '输入测试提示词…'
           }
         />
 
@@ -319,17 +375,19 @@ export function ModelTestSheet({
 /* ─── 2. 模型别名映射抽屉 ────────────────────────────────── */
 
 export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
-  const [mappings, setMappings] = useState<ManageMapping[]>([])
-  const [models, setModels] = useState<ManageModel[]>([])
+  const initialManage = getCachedModels()?.manage
+  const [mappings, setMappings] = useState<ManageMapping[]>(() => initialManage?.mappings || [])
+  const [models, setModels] = useState<ManageModel[]>(() => initialManage?.models || [])
   const [alias, setAlias] = useState('')
-  const [target, setTarget] = useState('')
+  const [target, setTarget] = useState(() => initialManage?.models?.[0]?.id || '')
   const [mapSearch, setMapSearch] = useState('')
   const [targetPickerOpen, setTargetPickerOpen] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const reload = async () => {
     try {
-      const view = await fetchManageModels()
+      const bundle = await loadCachedModels()
+      const view = bundle.manage
       setMappings(view.mappings || [])
       setModels(view.models || [])
       if (!target && view.models?.[0]?.id) {
@@ -358,6 +416,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         create: true,
       })
       setMappings(updated.mappings || [])
+      updateCachedModels({ manage: updated })
       setAlias('')
       store.toast('已添加模型别名映射', 'success')
       void store.refresh(true)
@@ -378,6 +437,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         provider: m.provider,
       })
       setMappings(updated.mappings || [])
+      updateCachedModels({ manage: updated })
       store.toast('已移除映射', 'success')
       void store.refresh(true)
     } catch (err) {

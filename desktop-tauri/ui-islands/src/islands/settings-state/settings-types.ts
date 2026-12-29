@@ -1,4 +1,4 @@
-import { CATEGORIES, shared } from '../settings-model'
+import { CATEGORIES, shared, type DebugModeLevel } from '../settings-model'
 import { INITIAL_PRIVACY, type PrivacyState } from '../settings-privacy-model'
 import { INITIAL_SANITIZE, type SanitizeState } from '../settings-sanitize-model'
 import { type GatewayBlocks } from '../settings-model'
@@ -31,6 +31,7 @@ export type BusyScope =
   | 'reasoningCollapse'
   | 'clineHeaders'
   | 'cors'
+  | 'quotaApi'
   | 'prompt'
   | 'modelsDev'
   | 'modelsDevRefresh'
@@ -95,6 +96,8 @@ export type RoutingState = {
 
 export type DebugState = {
   status: LoadStatus
+  mode: DebugModeLevel
+  /** 兼容既有布尔判断：`mode !== 'off'` */
   on: boolean
   /** 已保存条数 / 上限；后端没给可用的数时为 null（文案里那一句整个不出现） */
   count: number | null
@@ -253,6 +256,7 @@ export type SettingsSnapshot = {
   reasoningCollapse: ReasoningCollapseState
   clineHeaders: ClineHeadersState
   cors: CorsState
+  quotaApi: CorsState
   prompt: PromptState
   storage: StorageState
   /**
@@ -267,6 +271,8 @@ export type SettingsSnapshot = {
     username: string
     /** 改密码弹窗（非空 = 开着；busy 时按钮转圈，error 非空显示红字） */
     password: { busy: boolean; error: string } | null
+    /** 改管理员账号弹窗（非空 = 开着；busy 时按钮转圈，error 非空显示红字） */
+    usernameDialog: { busy: boolean; error: string } | null
   }
   /**
    * models.dev 模型元数据（能力位与逐模型思考档位）。
@@ -383,13 +389,14 @@ export const INITIAL: SettingsSnapshot = {
   imageCompress: { status: 'loading', enabled: true, values: null },
   captchaPool: { status: 'loading', values: null },
   routing: { status: 'loading', strategy: 'order', sticky: 'auto', failoverBackoff: true, sink: true, breakerEnabled: false },
-  debug: { status: 'loading', on: false, count: null, limit: null },
+  debug: { status: 'loading', mode: 'off', on: false, count: null, limit: null },
   sanitize: INITIAL_SANITIZE,
   privacy: INITIAL_PRIVACY,
   developerRoleCompat: { status: 'loading', on: false },
   reasoningCollapse: { status: 'loading', on: false },
   clineHeaders: { status: 'loading', defaults: {}, overrides: {}, effective: {} },
   cors: { status: 'loading', on: false },
+  quotaApi: { status: 'loading', on: false },
   prompt: {
     status: 'loading',
     mode: 'passthrough',
@@ -417,7 +424,7 @@ export const INITIAL: SettingsSnapshot = {
     downstreamRaw: null,
     upstreamRaw: null,
   },
-  account: { status: 'loading', registered: false, username: '', password: null },
+  account: { status: 'loading', registered: false, username: '', password: null, usernameDialog: null },
   modelsDev: { status: 'loading', enabled: true, source: '', updatedAt: 0, count: 0 },
   ioFailure: null,
   retentionConfirm: null,

@@ -8,11 +8,12 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 use crate::server::core::{
     account_store::{sql::decode_data, store_view::display_name_of_record},
+    credit_expiry,
     credit_snapshots::{
         build_report_with_identities, daily_usage_for_series, date_key, day_bounds, day_of_local,
         day_start, parse_day, primary_snapshot, should_write_sample, AccountDays, AccountIdentity,
-        CreditSnapshot, DaySeries, DayUsage, SeriesKind, BALANCE_WALLET, RETENTION_DAYS,
-        ROLLUP_BATCH_DAYS, TOTAL_WALLET,
+        CreditSnapshot, DaySeries, DayUsage, BALANCE_WALLET, RETENTION_DAYS, ROLLUP_BATCH_DAYS,
+        TOTAL_WALLET,
     },
 };
 use crate::server::request_stats::{
@@ -229,19 +230,29 @@ async fn refresh_rollups(conn: &mut PgConnection, now: i64) -> Result<(), String
     for _ in 0..ROLLUP_BATCH_DAYS {
         let Some(day) = next.filter(|day| *day < today) else { break };
         let key = date_key(day).into_bytes();
+        let active = credit_expiry::load_day_active_accounts_pg(conn, day)
+            .await
+            .map_err(storage_error)?;
         for (account, series) in day_series(conn, day).await? {
-            let Some(usage) = daily_usage_for_series(&series, day_of_local).remove(&day) else { continue };
+            let samples = series.len() as i64;
+            let Some(usage) = daily_usage_for_series(&account, &series, &active, day_of_local)
+                .remove(&day)
+            else {
+                continue;
+            };
             sqlx::query(
-                "INSERT INTO agent2api.account_credit_daily (account_id, day, credit_used, resets, samples)
-                 VALUES ($1, $2, $3, $4, $5)
+                "INSERT INTO agent2api.account_credit_daily (account_id, day, credit_used, credit_expired, resets, samples)
+                 VALUES ($1, $2, $3, $4, $5, $6)
                  ON CONFLICT (account_id, day) DO UPDATE SET
-                    credit_used = EXCLUDED.credit_used, resets = EXCLUDED.resets, samples = EXCLUDED.samples",
+                    credit_used = EXCLUDED.credit_used, credit_expired = EXCLUDED.credit_expired,
+                    resets = EXCLUDED.resets, samples = EXCLUDED.samples",
             )
             .bind(account.into_bytes())
             .bind(&key)
             .bind(usage.credit_used)
+            .bind(usage.credit_expired)
             .bind(i64::from(usage.resets))
-            .bind(series.points.len() as i64)
+            .bind(samples)
             .execute(&mut *conn)
             .await
             .map_err(storage_error)?;
@@ -262,29 +273,45 @@ type AccountSeries = BTreeMap<String, DaySeries>;
 
 async fn day_series(conn: &mut PgConnection, day: NaiveDate) -> Result<AccountSeries, String> {
     let Some((start, end)) = day_bounds(day) else { return Ok(BTreeMap::new()) };
-    // Prefer a cumulative wallet for the whole account-day, just like SQLite.
-    let rows: Vec<(Vec<u8>, bool, i64, f64)> = sqlx::query_as(
-        "SELECT s.account_id, s.wallet_type = $1 AS cumulative, s.ts,
-                CASE WHEN s.wallet_type = $1 THEN s.credit_used ELSE s.credit_remaining END
-         FROM agent2api.account_credit_seen a JOIN agent2api.account_credit_snapshots s
-           ON s.account_id = a.account_id
-         WHERE a.first_ts < $3 AND s.wallet_type IN ($1, $4) AND s.ts >= $2 AND s.ts < $3
-         ORDER BY s.account_id, cumulative DESC, s.ts",
+    let accounts: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT account_id FROM agent2api.account_credit_seen WHERE first_ts < $1 ORDER BY account_id",
     )
-    .bind(TOTAL_WALLET.as_bytes())
-    .bind(start)
     .bind(end)
-    .bind(BALANCE_WALLET.as_bytes())
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await
     .map_err(storage_error)?;
     let mut out: AccountSeries = BTreeMap::new();
-    for (account, cumulative, timestamp, reading) in rows {
-        let kind = if cumulative { SeriesKind::Used } else { SeriesKind::Remaining };
-        let series = out.entry(utf8(account)?)
-            .or_insert_with(|| DaySeries { kind, points: Vec::new() });
-        if series.kind == kind {
-            series.points.push((timestamp, reading));
+    for account in accounts {
+        let used_points: Vec<(i64, f64, f64, f64)> = sqlx::query_as(
+            "SELECT ts, credit_used, credit_remaining, credit_total
+             FROM agent2api.account_credit_snapshots
+             WHERE account_id = $1 AND wallet_type = $2 AND ts >= $3 AND ts < $4 ORDER BY ts",
+        )
+        .bind(&account)
+        .bind(TOTAL_WALLET.as_bytes())
+        .bind(start)
+        .bind(end)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(storage_error)?;
+        if !used_points.is_empty() {
+            out.insert(utf8(account)?, DaySeries::Used(used_points));
+            continue;
+        }
+        let balance_points: Vec<(i64, f64, f64)> = sqlx::query_as(
+            "SELECT ts, credit_remaining, credit_expired
+             FROM agent2api.account_credit_snapshots
+             WHERE account_id = $1 AND wallet_type = $2 AND ts >= $3 AND ts < $4 ORDER BY ts",
+        )
+        .bind(&account)
+        .bind(BALANCE_WALLET.as_bytes())
+        .bind(start)
+        .bind(end)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(storage_error)?;
+        if !balance_points.is_empty() {
+            out.insert(utf8(account)?, DaySeries::Remaining(balance_points));
         }
     }
     Ok(out)
@@ -309,8 +336,8 @@ async fn usage_by_day(
         .await
         .map_err(storage_error)?;
         let rolled: HashSet<_> = rolled.iter().filter_map(|day| decode_day(day)).collect();
-        let rows: Vec<(Vec<u8>, Vec<u8>, f64, i64, i64)> = sqlx::query_as(
-            "SELECT account_id, day, credit_used, resets, samples
+        let rows: Vec<(Vec<u8>, Vec<u8>, f64, f64, i64, i64)> = sqlx::query_as(
+            "SELECT account_id, day, credit_used, credit_expired, resets, samples
              FROM agent2api.account_credit_daily WHERE day BETWEEN $1 AND $2",
         )
         .bind(start_key)
@@ -318,23 +345,44 @@ async fn usage_by_day(
         .fetch_all(&mut *conn)
         .await
         .map_err(storage_error)?;
-        for (account, day, credit_used, resets, samples) in rows {
+        for (account, day, credit_used, credit_expired, resets, samples) in rows {
             let Some(day) = decode_day(&day) else { continue };
             out.entry(utf8(account)?).or_default().insert(
                 day,
-                DayUsage { credit_used, resets: resets as u32, partial: samples < 2 },
+                DayUsage {
+                    credit_used,
+                    credit_expired,
+                    resets: resets as u32,
+                    partial: samples < 2,
+                },
             );
         }
         let present = actual_days(conn, start, last).await?;
         for day in present.into_iter().filter(|day| !rolled.contains(day)) {
+            let active = credit_expiry::load_day_active_accounts_pg(conn, day)
+                .await
+                .map_err(storage_error)?;
             for (account_id, series) in day_series(conn, day).await? {
-                out.entry(account_id).or_default().extend(daily_usage_for_series(&series, day_of_local));
+                out.entry(account_id.clone()).or_default().extend(daily_usage_for_series(
+                    &account_id,
+                    &series,
+                    &active,
+                    day_of_local,
+                ));
             }
         }
     }
     if start <= today && today <= end {
+        let active = credit_expiry::load_day_active_accounts_pg(conn, today)
+            .await
+            .map_err(storage_error)?;
         for (account_id, series) in day_series(conn, today).await? {
-            out.entry(account_id).or_default().extend(daily_usage_for_series(&series, day_of_local));
+            out.entry(account_id.clone()).or_default().extend(daily_usage_for_series(
+                &account_id,
+                &series,
+                &active,
+                day_of_local,
+            ));
         }
     }
     Ok(out)

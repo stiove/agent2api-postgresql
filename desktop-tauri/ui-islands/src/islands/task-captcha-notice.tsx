@@ -5,15 +5,21 @@ import { api } from './plugins-shared'
 import { isCaptchaBusy, setCaptchaBusy } from '../../../ui-shared/plugin-captcha-busy'
 import {
   buildAlicom4Page,
+  buildGeetest4Page,
   buildGeetestPage,
+  formatHostedCaptchaError,
+  isHostedFrameCaptchaEngine,
   loadAliyunCaptchaApi,
-  parseAlicom4Result,
-  parseGeetestResult,
+  parsePluginCaptchaResult,
+  resolveHostedCaptchaFrameUrl,
   type Alicom4Config,
   type AliyunLoginConfig,
+  type Geetest4Config,
   type GeetestConfig,
+  type HostedCaptchaEngine,
+  type PluginCaptchaEngine,
 } from '../../../ui-shared/plugin-captcha-frames'
-import { useCaptchaPopupSession } from '../../../ui-shared/plugin-login-captcha-session'
+import { useCaptchaPopupSession, useHostedCaptchaPopupSession } from '../../../ui-shared/plugin-login-captcha-session'
 
 type TaskCaptchaTask = {
   requestId: string
@@ -22,7 +28,7 @@ type TaskCaptchaTask = {
   jobId: string
   jobName: string
   title: string
-  engine: 'aliyun' | 'geetest' | 'alicom4'
+  engine: PluginCaptchaEngine
   config: Record<string, unknown>
   expiresAt: number
   remainingMs: number
@@ -31,6 +37,14 @@ type TaskCaptchaTask = {
 type PollResponse = {
   active?: boolean
   task?: TaskCaptchaTask | null
+  pollIntervalMs?: number
+}
+
+function nextPollDelay(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.min(30_000, Math.max(2_000, Math.round(raw)))
+  }
+  return 10_000
 }
 
 const CLIENT_ID = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -48,11 +62,16 @@ function FrameCaptchaModal({
 }) {
   const doneRef = React.useRef(false)
   const { frame, nonce, open, ready, attempt, start, dismiss } = useCaptchaPopupSession({
-    parseResult: value => (task.engine === 'alicom4' ? parseAlicom4Result(value) : parseGeetestResult(value)),
+    parseResult: value => parsePluginCaptchaResult(task.engine, value),
     onChange: value => {
       if (doneRef.current || !value || typeof value !== 'object') return
       doneRef.current = true
       onVerified(value as Record<string, string>)
+    },
+    onDismiss: () => {
+      if (doneRef.current) return
+      doneRef.current = true
+      onCancel()
     },
   })
 
@@ -64,7 +83,9 @@ function FrameCaptchaModal({
   const page = open
     ? task.engine === 'alicom4'
       ? buildAlicom4Page(String((task.config as Alicom4Config).captchaId || ''), nonce)
-      : buildGeetestPage(task.config as GeetestConfig, nonce)
+      : task.engine === 'geetest4'
+        ? buildGeetest4Page(task.config as unknown as Geetest4Config, nonce)
+        : buildGeetestPage(task.config as unknown as GeetestConfig, nonce)
     : ''
 
   return (
@@ -105,6 +126,111 @@ function FrameCaptchaModal({
               />
             ) : null}
           </div>
+          <div className='flex justify-end'>
+            <Button
+              variant='outline'
+              size='sm'
+              onClick={() => {
+                if (!doneRef.current) {
+                  doneRef.current = true
+                  dismiss()
+                  onCancel()
+                }
+              }}
+            >
+              {t('取消验证')}
+            </Button>
+          </div>
+        </DialogBody>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function HostedTaskCaptchaModal({
+  task,
+  onVerified,
+  onCancel,
+}: {
+  task: TaskCaptchaTask & { engine: HostedCaptchaEngine }
+  onVerified: (result: Record<string, string>) => void
+  onCancel: () => void
+}) {
+  const doneRef = React.useRef(false)
+  const frameUrl = resolveHostedCaptchaFrameUrl(task.engine)
+  const { frame, src, open, ready, failed, errorCode, attempt, start, dismiss, onFrameLoad, onFrameError } =
+    useHostedCaptchaPopupSession({
+      engine: task.engine,
+      config: task.config,
+      frameUrl,
+      parseResult: value => parsePluginCaptchaResult(task.engine, value),
+      onChange: value => {
+        if (doneRef.current || !value || typeof value !== 'object') return
+        doneRef.current = true
+        onVerified(value as Record<string, string>)
+      },
+      onDismiss: () => {
+        if (doneRef.current) return
+        doneRef.current = true
+        onCancel()
+      },
+    })
+
+  React.useEffect(() => {
+    doneRef.current = false
+    start()
+  }, [task.requestId, start])
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(next, details) => {
+        if (!next && details.reason === 'focus-out') {
+          details.cancel()
+          return
+        }
+        if (!next && !doneRef.current) {
+          doneRef.current = true
+          dismiss()
+          onCancel()
+        }
+      }}
+    >
+      <DialogContent className='w-[min(560px,calc(100vw-32px))]'>
+        <DialogHeader>
+          <DialogTitle>{task.title || t('定时任务人机验证')}</DialogTitle>
+        </DialogHeader>
+        <DialogBody className='space-y-3'>
+          <p className='m-0 text-xs text-muted-foreground'>
+            {task.pluginName}{task.jobName ? ` · ${task.jobName}` : ''}
+          </p>
+          {failed ? (
+            <div className='space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive'>
+              <p className='m-0'>{formatHostedCaptchaError(task.engine, errorCode, t)}</p>
+              <Button variant='outline' size='sm' onClick={start}>{t('重新验证')}</Button>
+            </div>
+          ) : (
+            <div className='relative h-[min(520px,68vh)] w-full overflow-hidden rounded-md border border-hairline bg-surface-2'>
+              {!ready ? (
+                <div className='pointer-events-none absolute inset-0 flex items-center justify-center gap-2 text-xs text-muted-foreground'>
+                  <Spinner className='size-4' />
+                  {t('正在加载人机验证…')}
+                </div>
+              ) : null}
+              {open && src ? (
+                <iframe
+                  key={attempt}
+                  ref={frame}
+                  title={task.title || t('人机验证')}
+                  referrerPolicy='no-referrer'
+                  className='block h-full w-full border-0 bg-transparent'
+                  src={src}
+                  onLoad={onFrameLoad}
+                  onError={onFrameError}
+                />
+              ) : null}
+            </div>
+          )}
           <div className='flex justify-end'>
             <Button
               variant='outline'
@@ -213,7 +339,7 @@ export function TaskCaptchaNotice() {
     const pollOnce = async () => {
       if (stopped || pollingRef.current) return
       if (document.visibilityState !== 'visible') {
-        schedule(4000)
+        window.clearTimeout(timer)
         return
       }
       if (activeRef.current) {
@@ -222,12 +348,14 @@ export function TaskCaptchaNotice() {
       }
       const ready = !isCaptchaBusy()
       pollingRef.current = true
+      let nextDelay = 10_000
       try {
         const res = await api<PollResponse>('POST', '/api/task-plugins/captcha/poll', {
           clientId: CLIENT_ID,
           ready,
         })
         if (stopped) return
+        nextDelay = nextPollDelay(res?.pollIntervalMs)
         const task = res?.task
         if (task && !activeRef.current && ready) {
           const now = Date.now()
@@ -243,10 +371,11 @@ export function TaskCaptchaNotice() {
           }
         }
       } catch {
+        nextDelay = 15_000
         /* 面板未登录或断连时静默跳过 */
       } finally {
         pollingRef.current = false
-        if (!stopped) schedule(2500)
+        if (!stopped && document.visibilityState === 'visible') schedule(nextDelay)
       }
     }
 
@@ -256,7 +385,12 @@ export function TaskCaptchaNotice() {
     }
 
     const wake = () => {
-      if (!stopped) schedule(300)
+      if (stopped) return
+      if (document.visibilityState !== 'visible') {
+        window.clearTimeout(timer)
+        return
+      }
+      schedule(300)
     }
 
     schedule(1800)
@@ -273,7 +407,16 @@ export function TaskCaptchaNotice() {
   }, [runAliyun])
 
   if (!active) return null
-  if (active.engine === 'geetest' || active.engine === 'alicom4') {
+  if (isHostedFrameCaptchaEngine(active.engine)) {
+    return (
+      <HostedTaskCaptchaModal
+        task={active as TaskCaptchaTask & { engine: HostedCaptchaEngine }}
+        onVerified={result => void finishTask(active, 'verified', result)}
+        onCancel={() => void finishTask(active, 'cancelled')}
+      />
+    )
+  }
+  if (active.engine === 'geetest' || active.engine === 'alicom4' || active.engine === 'geetest4') {
     return (
       <FrameCaptchaModal
         task={active}

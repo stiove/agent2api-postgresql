@@ -41,6 +41,7 @@ struct EndState {
     task_issued: bool,
     source_issued: bool,
     http_submission: bool,
+    http_submission_handle: Option<String>,
     workbuddy_retry_allowed: bool,
     workbuddy_retries_used: u8,
     // Some 即已绑定过，Weak回收不能把一次调用还原成可绑定的新调用。
@@ -237,8 +238,12 @@ impl ConversationOwner {
         let Some(output) = &self.output else { return Ok(()); };
         let state = self.signal.state.lock().map_err(|_| output_unavailable())?;
         if state.consumer { return Err(output_unavailable()); }
-        self.lease.as_ref().ok_or_else(output_unavailable)?.preparation().freeze()
-            .map_err(|_| output_unavailable())?;
+        let preparation = self.lease.as_ref().ok_or_else(output_unavailable)?.preparation();
+        preparation.freeze().map_err(|_| output_unavailable())?;
+        preparation.lock_permanent_replay_block_with_detail(
+            "stream_started",
+            "已开始向客户端输出 CatPaw 响应",
+        );
         output.select().map_err(|_| output_unavailable())
     }
 

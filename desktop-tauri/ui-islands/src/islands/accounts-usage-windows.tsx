@@ -1,6 +1,6 @@
 import * as React from 'react'
 import {
-  Badge, BadgeDot, Button, Meter, Popover, PopoverContent, PopoverDescription,
+  Badge, BadgeDot, Meter, Popover, PopoverContent, PopoverDescription,
   PopoverHeader, PopoverTitle, PopoverTrigger, SegmentedControl, Spinner,
   Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, cn,
 } from '@ui'
@@ -13,7 +13,7 @@ import {
 } from './accounts-usage-feedback'
 import {
   compactDurationText, exactResetLabel, formatResetCountdown, groupWindows,
-  isExhaustedRow, isLongWindowCode, isShortWindowCode, pickTopResetSummary,
+  hasActiveWindowCountdown, isExhaustedRow, isLongWindowCode, isShortWindowCode, pickTopResetSummary,
   supplementaryReadings, usageModelQuotas,
   type ModelQuotaReading, type UsageWindowReading, type WindowGroup,
 } from './accounts-usage-windows-data'
@@ -81,25 +81,26 @@ function WindowResetRow({
   )
 }
 
-function effectiveWindowResetAt(row: UsageWindowReading): number | null {
-  const isFull = row.unlimited || (row.percent !== null && row.percent >= 100)
+function effectiveWindowResetAt(row: UsageWindowReading, referenceNow: number): number | null {
   if (row.constrainedByModel && isLongWindowCode(row.windowCode)) return null
   if (row.constrainedByModel && isShortWindowCode(row.windowCode)) return row.modelResetsAt
-  return row.resetsAt !== null && !isFull ? row.resetsAt : null
+  return hasActiveWindowCountdown(row, referenceNow) ? row.resetsAt : null
 }
 
 function WindowTooltipBody({
   row,
   models,
   now,
+  referenceNow,
 }: {
   row: UsageWindowReading
   models: ModelQuotaReading[]
   now: number
+  referenceNow: number
 }) {
   const value = row.percentText || row.view
   const isFull = row.unlimited || (row.percent !== null && row.percent >= 100)
-  const ownResetAt = row.resetsAt !== null && !isFull ? row.resetsAt : null
+  const ownResetAt = hasActiveWindowCountdown(row, referenceNow) ? row.resetsAt : null
   const isConstrainedLong = row.constrainedByModel && isLongWindowCode(row.windowCode)
   const isConstrainedShort = row.constrainedByModel && isShortWindowCode(row.windowCode)
   const lowModels = isConstrainedShort && row.group
@@ -171,10 +172,12 @@ function AllWindowsTooltipBoard({
   groups,
   models,
   now,
+  referenceNow,
 }: {
   groups: WindowGroup[]
   models: ModelQuotaReading[]
   now: number
+  referenceNow: number
 }) {
   const lowModels = models.filter(model => model.percent !== null && model.percent < 20)
   return (
@@ -188,7 +191,7 @@ function AllWindowsTooltipBoard({
               const value = row.percentText || row.view
               const isFull = row.unlimited || (row.percent !== null && row.percent >= 100)
               const isConstrainedLong = row.constrainedByModel && isLongWindowCode(row.windowCode)
-              const effectiveResetAt = effectiveWindowResetAt(row)
+              const effectiveResetAt = effectiveWindowResetAt(row, referenceNow)
               const reset = effectiveResetAt !== null ? formatResetCountdown(effectiveResetAt, now) : null
               const exact = reset && effectiveResetAt !== null ? exactResetLabel(effectiveResetAt) : ''
               return (
@@ -232,14 +235,18 @@ function WindowReading({
   row,
   models,
   now,
+  referenceNow,
+  showCaret,
 }: {
   row: UsageWindowReading
   models: ModelQuotaReading[]
   now: number
+  referenceNow: number
+  showCaret?: boolean
 }) {
   const value = row.percentText || row.view
   const remaining = row.percent === null ? row.view : t('剩余 {percent}%', { percent: numberText(row.percent) })
-  const effectiveResetAt = effectiveWindowResetAt(row)
+  const effectiveResetAt = effectiveWindowResetAt(row, referenceNow)
   const reset = effectiveResetAt !== null ? formatResetCountdown(effectiveResetAt, now) : null
   const isZero = isExhaustedRow(row)
   const cdTone = reset?.overdue ? 'muted' : row.tone
@@ -259,17 +266,18 @@ function WindowReading({
                 <span className='usage-window-reset-text'>{reset.inline}</span>
               </span>
             ) : null}
+            {showCaret ? <span className='uq-pill-caret' aria-hidden='true'>▾</span> : null}
           </span>
         </span>
         {row.percent !== null && !row.unlimited ? (
           <Meter value={row.percent} variant={row.tone === 'warn' ? 'warning' : row.tone === 'muted' ? 'muted' : 'success'}
-            className='mt-[4px]' trackClassName='h-[3.5px]'
+            className='mt-[4px]' trackClassName='h-[3px]'
             indicatorClassName={row.tone === 'muted' ? 'opacity-45' : row.tone === 'ok' ? 'opacity-85' : undefined}
             aria-label={`${row.label} · ${remaining}${reset ? ` · ${reset.inline}` : ''}`} />
         ) : null}
       </TooltipTrigger>
       <TooltipContent variant='plain' side='top' sideOffset={6} className='p-2'>
-        <WindowTooltipBody row={row} models={models} now={now} />
+        <WindowTooltipBody row={row} models={models} now={now} referenceNow={referenceNow} />
       </TooltipContent>
     </Tooltip>
   )
@@ -328,7 +336,10 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
   children?: React.ReactNode
 }) {
   const [detailTab, setDetailTab] = React.useState<'models' | 'windows'>('models')
+  const [popOpen, setPopOpen] = React.useState(false)
+  const headToggleGuard = React.useRef(false)
   const now = nowProp ?? Date.now()
+  const referenceNow = updatedAt > 0 ? updatedAt : now
   const data = entry && typeof entry === 'object' ? entry : {}
   const subscription = data.subscription && typeof data.subscription === 'object'
     ? data.subscription as Record<string, unknown> : {}
@@ -362,8 +373,8 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
   const hasAnyReset = rows.some(row => row.resetsAt !== null || row.modelResetsAt !== null)
     || models.some(model => model.percent !== null && model.percent < 20)
   const updateTitle = updatedAt ? t('上次成功查询：{time}', { time: formatTime(updatedAt) }) : ''
-  const caption = rows.every(row => row.percentText || row.view === '—') ? t('剩余比例') : t('分窗口额度')
   const maxCols = grouped ? Math.min(2, groups.length) : 1
+  const multiCol = grouped && groups.length >= 2
   // 弹层新版式（总额块 + 到期时间轴）只给带附加读数的账号 —— Magpie 插件那一类；其它账号维持原样
   const detailSections = split.supplement.length > 0
   const detailGroups = groupWindows(split.primary)
@@ -374,7 +385,7 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
     ? supplementary.filter(line => line !== String(data.balanceView ?? '').trim())
     : supplementary
 
-  const topStatusNode = topReset ? (
+  const alertStatusNode = topReset ? (
     <Tooltip>
       <TooltipTrigger
         render={
@@ -386,147 +397,192 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
         }
       />
       <TooltipContent variant='plain' side='top' sideOffset={6} className='p-2.5'>
-        <AllWindowsTooltipBoard groups={groups} models={models} now={now} />
+        <AllWindowsTooltipBoard groups={groups} models={models} now={now} referenceNow={referenceNow} />
       </TooltipContent>
     </Tooltip>
-  ) : hasAnyReset ? (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <span className={`usage-window-status ${tone}`}>
-            <BadgeDot />
-            <span>{status}</span>
-          </span>
-        }
-      />
-      <TooltipContent variant='plain' side='top' sideOffset={6} className='p-2.5'>
-        <AllWindowsTooltipBoard groups={groups} models={models} now={now} />
-      </TooltipContent>
-    </Tooltip>
-  ) : (
-    <span className={`usage-window-status ${tone}`} title={status}>
-      <BadgeDot /><span>{status}</span>
-    </span>
-  )
-
-  const isRunning = feedback?.phase === 'running' || feedback?.phase === 'starting'
-
-  const renderFootLeft = () => {
-    if (feedback) {
-      if (isRunning) {
-        return (
-          <span className='uq-win-foot-status is-running' role='status'>
-            <Spinner className='size-2.5' />
-            <span>
-              {feedback.phase === 'starting'
-                ? t('启动中…')
-                : t('查询中… {sec}s', { sec: feedback.elapsedSeconds.toFixed(1) })}
+  ) : (low || unknown) ? (
+    hasAnyReset ? (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <span className={`usage-window-status ${tone}`}>
+              <BadgeDot />
+              <span>{status}</span>
             </span>
-          </span>
-        )
-      }
-      if (feedback.phase === 'queued') {
-        return (
-          <span className='uq-win-foot-status is-queued' role='status'>
-            <ClockSmallIcon size={10} />
-            <span>
-              {feedback.queuePosition
-                ? t('排队 · 前{n}', { n: feedback.queuePosition })
-                : t('排队中')}
-            </span>
-          </span>
-        )
-      }
-      if (feedback.hasFailure) {
-        return <UsageFailurePopover feedback={feedback} variant='window-foot' hasReading />
-      }
-      if (feedback.configChanged) {
-        return <span className='uq-win-foot-status is-warn'>{t('配置已变更，请重查')}</span>
-      }
-      if (feedback.cancelled) {
-        return <span className='uq-win-foot-status'>{t('已取消查询')}</span>
-      }
-      if (feedback.flashOk && feedback.settlement?.outcome === 'updated') {
-        return (
-          <span className='uq-win-foot-status is-just-ok' role='status'>
-            <CheckCircleSmallIcon size={10.5} />
-            <span>{t('刚刚更新')}</span>
-          </span>
-        )
-      }
-      if (feedback.flashOk && feedback.settlement?.outcome === 'unchanged') {
-        return (
-          <span className='uq-win-foot-status is-just-ok' role='status'>
-            <CheckCircleSmallIcon size={10.5} />
-            <span>{t('已核对 · 额度未变')}</span>
-          </span>
-        )
-      }
-    }
-    return (
-      <span className='usage-window-updated' title={updateTitle}>
-        <span className='usage-window-caption'>{caption}</span>
+          }
+        />
+        <TooltipContent variant='plain' side='top' sideOffset={6} className='p-2.5'>
+          <AllWindowsTooltipBoard groups={groups} models={models} now={now} referenceNow={referenceNow} />
+        </TooltipContent>
+      </Tooltip>
+    ) : (
+      <span className={`usage-window-status ${tone}`} title={status}>
+        <BadgeDot /><span>{status}</span>
       </span>
     )
-  }
+  ) : null
+
+  const isRunning = feedback?.phase === 'running' || feedback?.phase === 'starting'
+  const isQueued = feedback?.phase === 'queued'
+
+  const liveStatusNode = (() => {
+    if (!feedback) return null
+    if (isRunning) {
+      return (
+        <span className='uq-win-foot-status is-running' role='status'>
+          <Spinner className='size-2.5' />
+          <span>
+            {feedback.phase === 'starting'
+              ? t('启动中…')
+              : t('查询中 {sec}s', { sec: feedback.elapsedSeconds.toFixed(1) })}
+          </span>
+        </span>
+      )
+    }
+    if (isQueued) {
+      return (
+        <span className='uq-win-foot-status is-queued' role='status'>
+          <ClockSmallIcon size={10} />
+          <span>
+            {feedback.queuePosition
+              ? t('排队 · 前{n}', { n: feedback.queuePosition })
+              : t('排队中')}
+          </span>
+        </span>
+      )
+    }
+    if (feedback.configChanged) {
+      return <span className='uq-win-foot-status is-warn'>{t('配置已变')}</span>
+    }
+    if (feedback.cancelled) {
+      return <span className='uq-win-foot-status'>{t('已取消')}</span>
+    }
+    if (feedback.flashOk && feedback.settlement?.outcome === 'updated') {
+      return (
+        <span className='uq-win-foot-status is-just-ok' role='status'>
+          <CheckCircleSmallIcon size={10.5} />
+          <span>{t('刚刚更新')}</span>
+        </span>
+      )
+    }
+    if (feedback.flashOk && feedback.settlement?.outcome === 'unchanged') {
+      return (
+        <span className='uq-win-foot-status is-just-ok' role='status'>
+          <CheckCircleSmallIcon size={10.5} />
+          <span>{t('已核对 · 未变')}</span>
+        </span>
+      )
+    }
+    return null
+  })()
+
+  const showHead = Boolean(planName || topBadge || liveStatusNode || alertStatusNode || models.length > 0)
+  const triggerTitle = [detailTitle, updateTitle].filter(Boolean).join('\n')
 
   return (
     <TooltipProvider delay={150}>
       <span className='usage-cell usage-window-cell'>
-        <span className='usage-window-quota'>
-          <span className='usage-window-top'>
-            {planName ? <Badge variant={isFreePlan(planName) ? 'secondary' : 'brand'} shape='tag'
-              className='usage-window-plan' title={planName}>{planBadgeLabel(planName)}</Badge> : null}
-            {topBadge}
-            {topStatusNode}
-          </span>
+        <span className={cn('usage-window-quota', multiCol && 'is-multi-col')}>
           <div className={cn(
-            'uq-win-grid-wrap',
+            'usage-window-card',
+            popOpen && 'is-open',
             isRunning && 'is-running',
+            isQueued && 'is-queued',
+            feedback?.hasFailure && 'is-failed',
             feedback?.flashOk && 'is-flash-ok',
             feedback?.flashErr && 'is-flash-err',
           )}>
-            <span
-              className={`usage-window-grid${grouped ? ' grouped' : ' ungrouped'}${grouped && groups.length > 2 ? ' has-overflow-row' : ''}`}
-              style={{ '--quota-columns': maxCols } as React.CSSProperties}
-            >
-              {grouped ? (
-                groups.map((group, idx) => {
-                  const title = groupTitleFor(group.name, models)
-                  const spanFull = groups.length > 2 && groups.length % 2 === 1 && idx === groups.length - 1
-                  return (
-                    <span className={`usage-window-group${spanFull ? ' is-span-full' : ''}`} key={group.id}>
-                      {group.name ? <span className='usage-window-group-name' title={title || group.name}>{group.name}</span> : null}
+            <Popover open={popOpen} onOpenChange={setPopOpen}>
+              {showHead ? (
+                <div
+                  className='usage-window-top'
+                  title={triggerTitle}
+                  onPointerDown={event => {
+                    if ((event.target as Element | null)?.closest?.('button, a')) return
+                    headToggleGuard.current = popOpen
+                  }}
+                  onClick={event => {
+                    if ((event.target as Element | null)?.closest?.('button, a')) return
+                    const wasOpen = headToggleGuard.current
+                    headToggleGuard.current = false
+                    setPopOpen(!wasOpen)
+                  }}
+                >
+                  <div className='usage-window-top-badges'>
+                    {planName ? <Badge variant={isFreePlan(planName) ? 'secondary' : 'brand'} shape='tag'
+                      className='usage-window-plan' title={planName}>{planBadgeLabel(planName)}</Badge> : null}
+                    {topBadge}
+                  </div>
+                  <span className='usage-window-top-right'>
+                    {liveStatusNode ?? alertStatusNode}
+                    {!liveStatusNode && models.length > 0 ? (
+                      <span className='usage-window-model-count'>{t('{count} 模型', { count: models.length })}</span>
+                    ) : null}
+                    <span className='uq-pill-caret' aria-hidden='true'>▾</span>
+                  </span>
+                </div>
+              ) : null}
+              <PopoverTrigger
+                render={
+                  <button
+                    type='button'
+                    className='usage-window-trigger'
+                    title={triggerTitle}
+                    aria-label={detailTitle}
+                  />
+                }
+              >
+                <span
+                  className={`usage-window-grid${grouped ? ' grouped' : ' ungrouped'}${grouped && groups.length > 2 ? ' has-overflow-row' : ''}`}
+                  style={{ '--quota-columns': maxCols } as React.CSSProperties}
+                >
+                  {grouped ? (
+                    groups.map((group, idx) => {
+                      const title = groupTitleFor(group.name, models)
+                      const spanFull = groups.length > 2 && groups.length % 2 === 1 && idx === groups.length - 1
+                      return (
+                        <span className={`usage-window-group${spanFull ? ' is-span-full' : ''}`} key={group.id}>
+                          {group.name ? (
+                            <span className='usage-window-group-name' title={title || group.name}>
+                              <span>{group.name}</span>
+                              {!showHead && idx === groups.length - 1 ? <span className='uq-pill-caret' aria-hidden='true'>▾</span> : null}
+                            </span>
+                          ) : null}
+                          <span className='usage-window-rows'>
+                            {group.rows.map((row, rowIdx) => (
+                              <WindowReading
+                                key={row.id}
+                                row={row}
+                                models={models}
+                                now={now}
+                                referenceNow={referenceNow}
+                                showCaret={!showHead && !group.name && idx === groups.length - 1 && rowIdx === 0}
+                              />
+                            ))}
+                          </span>
+                        </span>
+                      )
+                    })
+                  ) : (
+                    <span className='usage-window-group'>
                       <span className='usage-window-rows'>
-                        {group.rows.map(row => <WindowReading key={row.id} row={row} models={models} now={now} />)}
+                        {visible.map((row, rowIdx) => (
+                          <WindowReading
+                            key={row.id}
+                            row={row}
+                            models={models}
+                            now={now}
+                            referenceNow={referenceNow}
+                            showCaret={!showHead && rowIdx === 0}
+                          />
+                        ))}
+                        {split.hiddenPrimary.length ? <UsageMoreWindows rows={split.hiddenPrimary} now={now} referenceNow={referenceNow} /> : null}
                       </span>
                     </span>
-                  )
-                })
-              ) : (
-                <span className='usage-window-group'>
-                  <span className='usage-window-rows'>
-                    {visible.map(row => <WindowReading key={row.id} row={row} models={models} now={now} />)}
-                    {split.hiddenPrimary.length ? <UsageMoreWindows rows={split.hiddenPrimary} now={now} /> : null}
-                  </span>
+                  )}
                 </span>
-              )}
-            </span>
-            {isRunning ? (
-              <div className='uq-shimmer-track' aria-hidden='true'>
-                <div className='uq-shimmer-bar' />
-              </div>
-            ) : null}
-          </div>
-          {split.folds.map(fold => <UsageFoldLine key={fold.name} fold={fold} split={split} now={now} />)}
-          <span className='usage-window-foot'>
-            {renderFootLeft()}
-            <Popover>
-              <PopoverTrigger render={<Button type='button' size='xs' variant='ghost' className='usage-window-detail' />}>
-                {models.length > 0 ? t('模型配额（{count}）', { count: models.length }) : t('额度详情')}
-                <span aria-hidden='true' className='usage-window-caret'>⌄</span>
               </PopoverTrigger>
-              <PopoverContent align='end' sideOffset={6}
+              <PopoverContent align='center' sideOffset={6}
                 className={cn('usage-window-pop', models.length > 0 && 'usage-window-pop-wide', detailSections && 'usage-window-pop-sections')}>
                 <PopoverHeader className={cn(detailSections && planName && 'usage-pop-head')}>
                   <PopoverTitle>{detailTitle}</PopoverTitle>
@@ -560,11 +616,11 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
                       ) : detailGroups.map(group => (
                         <React.Fragment key={group.id}>
                           {group.name ? <div className='usage-pop-group'>{group.name}</div> : null}
-                          {group.rows.map(row => <UsagePopRow key={row.id} row={row} now={now} />)}
+                          {group.rows.map(row => <UsagePopRow key={row.id} row={row} now={now} referenceNow={referenceNow} />)}
                         </React.Fragment>
                       ))}
                       {detailHero && split.inlineSupplement.length ? <div className='usage-pop-divider' /> : null}
-                      {split.inlineSupplement.map(row => <UsagePopRow key={row.id} row={row} now={now} />)}
+                      {split.inlineSupplement.map(row => <UsagePopRow key={row.id} row={row} now={now} referenceNow={referenceNow} />)}
                       {split.folds.map(fold => <UsageFoldSection key={fold.name} fold={fold} split={split} now={now} />)}
                     </>
                   ) : (
@@ -573,7 +629,7 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
                       const value = row.percentText || row.view
                       const isConstrainedShort = row.constrainedByModel && isShortWindowCode(row.windowCode)
                       const isConstrainedLong = row.constrainedByModel && isLongWindowCode(row.windowCode)
-                      const effectiveResetAt = effectiveWindowResetAt(row)
+                      const effectiveResetAt = effectiveWindowResetAt(row, referenceNow)
                       const inlineReset = effectiveResetAt !== null ? formatResetCountdown(effectiveResetAt, now) : null
                       return (
                         <div className='usage-window-reset' key={row.id}>
@@ -600,7 +656,7 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
                             )
                           ) : (
                             <>
-                              {row.resetsAt !== null && !isFull ? (
+                              {hasActiveWindowCountdown(row, referenceNow) && row.resetsAt !== null ? (
                                 <WindowResetRow resetsAt={row.resetsAt} now={now} tone={row.tone} layout='pop' />
                               ) : !isConstrainedLong && row.expiresAt === null ? (
                                 <span className='usage-window-reset-unknown'>
@@ -636,9 +692,22 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
                 </div>
               </PopoverContent>
             </Popover>
-          </span>
-          {creditDetail ? <span className='usage-window-credit'>{creditDetail}</span> : null}
-          {children}
+            {feedback?.hasFailure ? (
+              <UsageFailurePopover feedback={feedback} variant='window-foot' hasReading />
+            ) : null}
+            {isRunning ? (
+              <div className='uq-shimmer-track' aria-hidden='true'>
+                <div className='uq-shimmer-bar' />
+              </div>
+            ) : null}
+          </div>
+          {split.folds.map(fold => <UsageFoldLine key={fold.name} fold={fold} split={split} now={now} />)}
+          {creditDetail || children ? (
+            <span className='usage-window-extras'>
+              {creditDetail ? <span className='usage-window-credit'>{creditDetail}</span> : null}
+              {children}
+            </span>
+          ) : null}
         </span>
       </span>
     </TooltipProvider>

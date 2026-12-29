@@ -105,13 +105,16 @@ pub fn resolve_batch_targets(
     provider: Option<&str>,
     id: Option<&str>,
 ) -> Result<(Vec<Value>, usize), TargetError> {
-    let snapshot = store.list_accounts();
-    let accounts: Vec<Value> = snapshot
-        .get("accounts")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    resolve_batch_targets_from(&accounts, provider, id)
+    let accounts = take_accounts(store.list_accounts());
+    resolve_batch_targets_from(accounts, provider, id)
+}
+
+/// list_accounts 的结果是独占 JSON；直接取出数组而不是逐条深复制。
+fn take_accounts(mut snapshot: Value) -> Vec<Value> {
+    match snapshot.get_mut("accounts").map(Value::take) {
+        Some(Value::Array(accounts)) => accounts,
+        _ => Vec::new(),
+    }
 }
 
 /// 与 [`resolve_batch_targets`] 同一份口径，只是账号集合由调用方给（**不读库**）。
@@ -121,7 +124,7 @@ pub fn resolve_batch_targets(
 /// 读一遍 —— 同一轮里把这份数据读盘解密两遍，账号多、数据大时这不是小开销。
 /// 走快照入口后只剩一次，判定逻辑仍是同一份实现，两条路径不会漂。
 pub fn resolve_batch_targets_from(
-    accounts: &[Value],
+    accounts: Vec<Value>,
     provider: Option<&str>,
     id: Option<&str>,
 ) -> Result<(Vec<Value>, usize), TargetError> {
@@ -142,9 +145,8 @@ pub fn resolve_batch_targets_from(
     };
     if let Some(id) = id.filter(|value| !value.is_empty()) {
         let found: Vec<Value> = accounts
-            .iter()
+            .into_iter()
             .filter(|account| account.get("id").and_then(Value::as_str) == Some(id))
-            .cloned()
             .collect();
         if found.is_empty() {
             return Err(TargetError { message: "账号不存在".to_string(), status_code: 404 });
@@ -154,9 +156,9 @@ pub fn resolve_batch_targets_from(
     // 目标集合 = 范围内全部**可用**账号（不看 enabled，见函数头）；
     // skipped 记的是范围内不可用的数量，供界面说清「为什么少了几行」
     let (mut targets, mut skipped) = (Vec::new(), 0usize);
-    for account in accounts.iter().filter(|account| in_scope(account)) {
-        if is_available(account) {
-            targets.push(account.clone());
+    for account in accounts.into_iter().filter(|account| in_scope(account)) {
+        if is_available(&account) {
+            targets.push(account);
         } else {
             skipped += 1;
         }
@@ -165,42 +167,21 @@ pub fn resolve_batch_targets_from(
 }
 
 pub(crate) fn is_verification_required(code: Option<&str>) -> bool {
-    matches!(
-        code,
-        Some("usage_verification_required" | "antigravity_verification_required" | "antigravity_account_action")
-    )
+    crate::server::core::account_error_semantics::is_verification_required(None, code)
 }
 
 pub(crate) fn is_usage_notice_code(code: Option<&str>) -> bool {
-    matches!(
-        code,
-        Some(
-            "usage_not_configured"
-                | "usage_unavailable"
-                | "account_origin_authorization_required"
-                | "account_origin_proxy_unsupported"
-                | "antigravity_eligibility"
-                | "antigravity_scope_relogin"
-        )
-    )
+    crate::server::core::account_error_semantics::is_usage_notice(None, code)
 }
 
-fn no_usage_retry(code: Option<&str>) -> bool {
+pub(super) fn no_usage_retry_for(provider: Option<&str>, code: Option<&str>) -> bool {
     recovery::requires_action(code)
-        || is_verification_required(code)
-        || is_usage_notice_code(code)
-        || code.is_some_and(|code| {
-            matches!(
-                code,
-                "account_proxy_unavailable"
-                    | "refresh_token_expired"
-                    | "credential_refresh_unavailable"
-                    | "plugin_busy"
-                    | "antigravity_service_restricted"
-                    | "accio_auth"
-                    | "accio_refresh_unconfirmed"
-            ) || code.starts_with("cline_refresh_")
-        })
+        || crate::server::core::account_error_semantics::is_no_usage_retry(provider, code)
+}
+
+#[cfg(test)]
+fn no_usage_retry(code: Option<&str>) -> bool {
+    no_usage_retry_for(None, code)
 }
 
 fn clear_relogin_after_usage_auth_proven(
@@ -225,12 +206,7 @@ fn clear_relogin_after_usage_auth_proven(
 }
 
 fn error_proves_auth_alive(error: &crate::server::errors::GatewayError) -> bool {
-    error.status_code == 403
-        && (is_verification_required(error.code.as_deref())
-            || matches!(
-                error.code.as_deref(),
-                Some("antigravity_eligibility" | "usage_unavailable")
-            ))
+    crate::server::core::account_error_semantics::error_proves_auth_alive(None, error)
 }
 
 /// 查询一个账号的余额 / 积分（**按账号所属 provider 分流到适配器**）。
@@ -280,6 +256,16 @@ async fn query_usage_inner(
             501,
         ));
     };
+    query_usage_with_adapter(store, adapter.as_ref(), provider_id, id, refresh_available).await
+}
+
+async fn query_usage_with_adapter(
+    store: &AccountStore,
+    adapter: &dyn crate::server::core::providers::adapter::ProviderAdapter,
+    provider_id: &str,
+    id: &str,
+    refresh_available: &mut bool,
+) -> Result<Value, UsageFailure> {
     let query_before = store.credential_stamp(id);
     match adapter.query_usage(store, id).await {
         Ok(usage) => {
@@ -287,7 +273,10 @@ async fn query_usage_inner(
             Ok(usage)
         }
         Err(error) => {
-            if error_proves_auth_alive(&error) {
+            if crate::server::core::account_error_semantics::error_proves_auth_alive(
+                Some(provider_id),
+                &error,
+            ) {
                 clear_relogin_after_usage_auth_proven(
                     store,
                     provider_id,
@@ -295,13 +284,18 @@ async fn query_usage_inner(
                     "余额查询已通过登录鉴权（仅账号验证或资格受限）",
                 );
             }
-            if error.code.as_deref() == Some("accio_refresh_unconfirmed") {
-                crate::server::core::credential_maintenance::note_refresh_failure(
+            if crate::server::core::account_error_semantics::is_relogin_required(
+                Some(provider_id),
+                &error,
+            ) {
+                crate::server::core::credential_maintenance::note_refresh_failure_for(
                     store,
+                    Some(provider_id),
                     id,
                     query_before,
                     &error,
                 );
+                return Err(UsageFailure::Request(error.message, error.code, error.status_code));
             }
             // 不支持刷新的家直接返回原错误（CatPaw：重试必然失败，见上）
             if error.status_code != 401 || !adapter.supports_refresh() || store.needs_relogin(id) || !*refresh_available {
@@ -318,8 +312,9 @@ async fn query_usage_inner(
             match adapter.refresh_access_token(store, id).await {
                 Ok(_) => crate::server::core::credential_maintenance::note_refresh_success(store, id),
                 Err(refresh_error) => {
-                    crate::server::core::credential_maintenance::note_refresh_failure(
+                    crate::server::core::credential_maintenance::note_refresh_failure_for(
                         store,
+                        Some(provider_id),
                         id,
                         refresh_before,
                         &refresh_error,
@@ -342,10 +337,25 @@ async fn query_usage_inner(
                     ));
                 }
             }
+            let retry_before = store.credential_stamp(id);
             adapter
                 .query_usage(store, id)
                 .await
-                .map_err(|retry| UsageFailure::Request(retry.message, retry.code, retry.status_code))
+                .map_err(|retry| {
+                    if crate::server::core::account_error_semantics::is_relogin_required(
+                        Some(provider_id),
+                        &retry,
+                    ) {
+                        crate::server::core::credential_maintenance::note_refresh_failure_for(
+                            store,
+                            Some(provider_id),
+                            id,
+                            retry_before,
+                            &retry,
+                        );
+                    }
+                    UsageFailure::Request(retry.message, retry.code, retry.status_code)
+                })
         }
     }
 }
@@ -485,6 +495,22 @@ pub async fn query_all(store: &AccountStore, id: Option<&str>) -> Result<Value, 
     Ok(json!({ "results": results, "skipped": skipped }))
 }
 
+/// 强制启动一次单账号实时额度刷新并等待完成（供预热后核验倒计时状态使用）。
+pub async fn refresh_account_now(store: &AccountStore, id: &str) -> Result<Value, TargetError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(TargetError { message: "账号不存在".to_string(), status_code: 404 });
+    }
+    let (targets, _) = resolve_batch_targets(store, None, Some(trimmed))?;
+    let Some(account) = targets.first() else {
+        return Err(TargetError { message: "账号不存在".to_string(), status_code: 404 });
+    };
+    let Some(job) = run::start(store, account, true, true) else {
+        return Err(TargetError { message: "余额查询未能启动，请检查账号与数据库状态".to_string(), status_code: 503 });
+    };
+    Ok(jobs::wait(job).await)
+}
+
 // ─── Token 限制器的自动禁用钩子 ──────────────────────────────
 
 /// 「Token 限额自动禁用」钩子：sweeper 每轮（10 秒）在窗口事实刷新后判定。
@@ -583,12 +609,7 @@ async fn sweep_due(store: &AccountStore) {
         let now = logging::now_ms();
         // 全量账号快照（不看启用 / 可用）：Token 事实表要覆盖所有配了规则的账号，
         // 包括禁用的 —— 用户重新启用时读数已经在，不用等下一轮刷新才生效
-        let all_accounts: Vec<Value> = blocking_store
-            .list_accounts()
-            .get("accounts")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let all_accounts = take_accounts(blocking_store.list_accounts());
         if limiter::refresh(&all_accounts) {
             limiter::enforce_disable(&blocking_store, &all_accounts);
         }
@@ -601,8 +622,9 @@ async fn sweep_due(store: &AccountStore) {
             return None;
         }
         let records = usage_records::cached_snapshot();
-        // 复用上面那份快照，不再整表读一遍账号
-        let candidates: Vec<(Value, i64, i64)> = match resolve_batch_targets_from(&all_accounts, None, None) {
+        // 移交上面那份快照，不再整表读一遍账号，也不深复制每个可用账号。
+        // 上面限制器仍读取完整账号集合，调度、配额和过滤语义不变。
+        let candidates: Vec<(Value, i64, i64)> = match resolve_batch_targets_from(all_accounts, None, None) {
             Ok((targets, _skipped)) => targets,
             Err(_) => return None, // 目标集合解析失败（库不可用等）：这一轮什么都不做
         }
@@ -625,13 +647,14 @@ async fn sweep_due(store: &AccountStore) {
     .ok()
     .flatten();
     let Some((candidates, now)) = candidates else { return };
-    let due = schedule::select_due(candidates, now);
-    if due.is_empty() {
-        return;
-    }
-    for account in &due {
-        run::start(&store, account, false, false);
-    }
+    // 到期排序及逐项占位同样含同步数据库读写。延续本轮原有发车顺序，
+    // 但在多线程运行时让这段工作退出异步 worker，避免大量到期账号拖慢流式转发。
+    crate::server::core::blocking::in_place(|| {
+        let due = schedule::select_due(candidates, now);
+        for account in &due {
+            run::start(&store, account, false, false);
+        }
+    });
 }
 
 // ─── 快照（前端 20 秒轮询的读点）─────────────────────────────
@@ -808,7 +831,7 @@ mod tests {
             let (from_store, skipped_store) =
                 resolve_batch_targets(&store, provider, None).expect("store 路径应成功");
             let (from_snapshot, skipped_snapshot) =
-                resolve_batch_targets_from(&snapshot, provider, None).expect("快照路径应成功");
+                resolve_batch_targets_from(snapshot.clone(), provider, None).expect("快照路径应成功");
             assert_eq!(skipped_store, skipped_snapshot, "provider={provider:?} 的 skipped 应一致");
             let ids = |accounts: &[Value]| {
                 let mut ids: Vec<String> = accounts
@@ -823,14 +846,32 @@ mod tests {
 
         // 指定 id 的路径同样要等价
         let (from_store, _) = resolve_batch_targets(&store, None, Some("a2")).expect("store 路径应成功");
-        let (from_snapshot, _) = resolve_batch_targets_from(&snapshot, None, Some("a2")).expect("快照路径应成功");
+        let (from_snapshot, _) = resolve_batch_targets_from(snapshot.clone(), None, Some("a2")).expect("快照路径应成功");
         assert_eq!(from_store.len(), 1);
         assert_eq!(from_snapshot.len(), 1);
         assert_eq!(from_snapshot[0].get("id").and_then(Value::as_str), Some("a2"));
 
         // 不存在的 id 两条路径都要报 404
         assert_eq!(resolve_batch_targets(&store, None, Some("nope")).unwrap_err().status_code, 404);
-        assert_eq!(resolve_batch_targets_from(&snapshot, None, Some("nope")).unwrap_err().status_code, 404);
+        assert_eq!(resolve_batch_targets_from(snapshot.clone(), None, Some("nope")).unwrap_err().status_code, 404);
+    }
+
+    #[test]
+    fn owned_snapshot_preserves_filters_and_moves_payload() {
+        let accounts = vec![
+            json!({"id":"a", "provider":"workbuddy", "available":true, "large":"x".repeat(65536)}),
+            json!({"id":"b", "provider":"workbuddy", "available":false}),
+            json!({"id":"c", "provider":"trae", "available":true}),
+        ];
+        let addr = accounts[0]["large"].as_str().unwrap().as_ptr();
+        let mut snapshot = json!({"accounts": []});
+        snapshot["accounts"] = Value::Array(accounts);
+        let (targets, skipped) = resolve_batch_targets_from(take_accounts(snapshot), Some("workbuddy"), None).unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0]["id"], "a");
+        // 字符串分配原址证明两段快照提取/过滤均移动对象而非深复制。
+        assert_eq!(targets[0]["large"].as_str().unwrap().as_ptr(), addr);
     }
 
     fn seed_account(db: &Db, id: &str, provider: &str) {
@@ -883,7 +924,162 @@ mod tests {
         assert!(!error_proves_auth_alive(&unauth));
         assert!(no_usage_retry(Some("accio_auth")));
         assert!(no_usage_retry(Some("accio_refresh_unconfirmed")));
+        assert!(no_usage_retry(Some("refresh_outcome_uncertain")));
+        assert!(no_usage_retry(Some("refresh_result_unconfirmed")));
+        assert!(no_usage_retry(Some("qoder_refresh_unconfirmed")));
+        assert!(no_usage_retry(Some("raccoon_refresh_unconfirmed")));
+        assert!(no_usage_retry(Some("refresh_token_expired")));
+        assert!(no_usage_retry(Some("relogin_required")));
         assert!(!no_usage_retry(Some("accio_quota")));
+    }
+
+    struct MockUsageAdapter {
+        query_err: GatewayError,
+        refresh_err: GatewayError,
+        refresh_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::server::core::providers::adapter::ProviderAdapter for MockUsageAdapter {
+        fn kind(&self) -> crate::server::core::providers::ProviderKind {
+            crate::server::core::providers::ProviderKind::WorkBuddy
+        }
+        fn provider_id(&self) -> &'static str {
+            "workbuddy"
+        }
+        fn supports_refresh(&self) -> bool {
+            true
+        }
+        fn supports_usage(&self) -> bool {
+            true
+        }
+        fn list_models(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn build_chat_request(
+            &self,
+            _: &Value,
+            _: &Value,
+            _: &axum::http::HeaderMap,
+        ) -> Result<crate::server::core::providers::adapter::ChatRequestPlan, GatewayError> {
+            panic!("not used")
+        }
+        fn ensure_access_token<'a>(
+            &'a self,
+            _: &'a AccountStore,
+            _: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, GatewayError>> + Send + 'a>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn refresh_access_token<'a>(
+            &'a self,
+            _: &'a AccountStore,
+            _: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, GatewayError>> + Send + 'a>> {
+            let err = self.refresh_err.clone();
+            let calls = std::sync::Arc::clone(&self.refresh_calls);
+            Box::pin(async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(err)
+            })
+        }
+        fn query_usage<'a>(
+            &'a self,
+            _: &'a AccountStore,
+            _: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, GatewayError>> + Send + 'a>> {
+            let err = self.query_err.clone();
+            Box::pin(async move { Err(err) })
+        }
+        fn refresh_models<'a>(
+            &'a self,
+            _: &'a AccountStore,
+            _: &'a str,
+            _: bool,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::server::core::providers::adapter::ModelRefreshOutcome> + Send + 'a>> {
+            panic!("not used")
+        }
+        fn classify_error(&self, status: u16, _: &Value) -> crate::server::core::providers::adapter::UpstreamErrorClass {
+            crate::server::core::providers::adapter::UpstreamErrorClass::Fatal {
+                status,
+                message: String::new(),
+                upstream_code: None,
+            }
+        }
+        fn is_error_response(&self, status: u16, _: &axum::http::HeaderMap) -> bool {
+            !(200..300).contains(&status)
+        }
+    }
+
+    fn seed_healthy_workbuddy(db: &Db, id: &str) {
+        let data = json!({
+            "id": id,
+            "provider": "workbuddy",
+            "name": "wb-user",
+            "refreshToken": "rt-1",
+            "enabled": true,
+            "priority": 1
+        });
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts(id, provider, priority, enabled, added_at, data)
+                 VALUES(?1, 'workbuddy', 1, 1, 1, ?2)",
+                rusqlite::params![id, data.to_string()],
+            )
+        })
+        .expect("db open")
+        .expect("insert account");
+    }
+
+    #[tokio::test]
+    async fn query_usage_marks_relogin_immediately_without_redundant_refresh() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = Db::open(&dir.path().join("agent2api.db")).expect("temp db");
+        seed_healthy_workbuddy(&db, "wb-direct");
+        seed_healthy_workbuddy(&db, "wb-refresh-revoked");
+        seed_healthy_workbuddy(&db, "wb-refresh-transient");
+        let store = AccountStore::with_db(Some(db));
+
+        // 1. query_usage 内部懒续期直接返回 refresh_token_expired：立即标 needsRelogin，不再多调一次 refresh_access_token
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = MockUsageAdapter {
+            query_err: GatewayError::with_status(401, "refresh token revoked")
+                .with_code("refresh_token_expired"),
+            refresh_err: GatewayError::with_status(500, "should not be called"),
+            refresh_calls: std::sync::Arc::clone(&calls),
+        };
+        let mut refresh_available = true;
+        let res = query_usage_with_adapter(&store, &adapter, "workbuddy", "wb-direct", &mut refresh_available).await;
+        assert!(res.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(store.needs_relogin("wb-direct"));
+
+        // 2. 普通 401 -> 调 refresh_access_token 一次返回 refresh_token_expired：标 needsRelogin
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = MockUsageAdapter {
+            query_err: GatewayError::with_status(401, "WorkBuddy未返回合法JSON"),
+            refresh_err: GatewayError::with_status(401, "12153: invalid_grant: refresh token revoked")
+                .with_code("refresh_token_expired"),
+            refresh_calls: std::sync::Arc::clone(&calls),
+        };
+        let mut refresh_available = true;
+        let res = query_usage_with_adapter(&store, &adapter, "workbuddy", "wb-refresh-revoked", &mut refresh_available).await;
+        assert!(res.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(store.needs_relogin("wb-refresh-revoked"));
+
+        // 3. 普通 401 -> 调 refresh_access_token 返回普通 workbuddy_upstream（偶发 12153）：不误标 needsRelogin
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = MockUsageAdapter {
+            query_err: GatewayError::with_status(401, "WorkBuddy未返回合法JSON"),
+            refresh_err: GatewayError::with_status(401, "12153: upstream timeout")
+                .with_code("workbuddy_upstream"),
+            refresh_calls: std::sync::Arc::clone(&calls),
+        };
+        let mut refresh_available = true;
+        let res = query_usage_with_adapter(&store, &adapter, "workbuddy", "wb-refresh-transient", &mut refresh_available).await;
+        assert!(res.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!store.needs_relogin("wb-refresh-transient"));
     }
 }
 
