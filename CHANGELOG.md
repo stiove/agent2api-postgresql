@@ -6,7 +6,7 @@
 
 2026-12-29
 
-- 跟进上游 Agent2API v3.7.8（含 v3.7.5–v3.7.7）：新增管理面板安全入口、管理员改名、全局 IP 白名单与 Fail2ban 风格 IP 黑名单、三档调试报文模式、账号 FIFO 排队与耗时瀑布图、流式心跳与超时处理、密钥筛选、积分过期与用量拆分报表、语音转写与语音合成、Antigravity 独立多开、插件 ZIP 导出/导入与版本兼容预检、模型测试后台任务、表格冻结窗格与列宽交互优化，以及网关 Key 与核心配置防误删保护。
+- 跟进上游 Agent2API v3.7.8 及 `main` 最新提交（PR 指南 Skill、PR 模板与单主干协作说明；二开继续维护在 `beta` 分支并保留 `beta` 的 CI 触发）。v3.7.8（含 v3.7.5–v3.7.7）主要更新：新增管理面板安全入口、管理员改名、全局 IP 白名单与 Fail2ban 风格 IP 黑名单、三档调试报文模式、账号 FIFO 排队与耗时瀑布图、流式心跳与超时处理、密钥筛选、积分过期与用量拆分报表、语音转写与语音合成、Antigravity 独立多开、插件 ZIP 导出/导入与版本兼容预检、模型测试后台任务、表格冻结窗格与列宽交互优化，以及网关 Key 与核心配置防误删保护。
 - PG 表结构从 v19 升到 v20：`debug_traffic` 新增 `capture_mode`、`error_attempts` 列；`account_credit_snapshots` 与 `account_credit_daily` 新增 `credit_expired` 列。启动时自动迁移，可沿用旧版 Compose 数据库直接升级。
 - 安全与入口配置适配 PG：IP 黑白名单、安全入口与管理会话等持久化到 PG KV；配置写入与 `write_key_and_remove` 走 PG `ConfigStore` 并排除受保护 Key，避免误清空配置。
 - 调试流量与积分报表适配 PG：`debug_traffic` 写入和读取新列；PG 积分报表输出 `creditExpired` / `totalCreditExpired` 并按活跃用户当日成功用量判定积分过期状态。
