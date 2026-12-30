@@ -22,6 +22,6 @@ Agent2API PostgreSQL is the `stiove` fork of Agent2API for self-hosted gateway d
 
 ## Versions and license
 
-The `beta` branch contains the PostgreSQL fork. In a version such as `3.7.8-pg-stiove0.6`, `3.7.8` is the upstream Agent2API version and `pg-stiove0.6` is the fork revision.
+The `beta` branch contains the PostgreSQL fork. In a version such as `3.7.10-pg-stiove0.7`, `3.7.10` is the upstream Agent2API version and `pg-stiove0.7` is the fork revision.
 
 Based on [Agent2API](https://github.com/aimod-cc/Agent2API) by `aimod-cc` and upstream contributors. Licensed under [AGPL-3.0](LICENSE).

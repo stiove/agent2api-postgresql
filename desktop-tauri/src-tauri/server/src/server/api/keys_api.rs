@@ -1294,6 +1294,7 @@ mod tests {
                         strategy: "order".into(),
                         sticky: "off".into(),
                         priority: None,
+                        busy_policy: None,
                         members: vec![config::RoutingMember {
                             id: "mem-a".into(),
                             provider: prov_a.clone(),
@@ -1315,6 +1316,7 @@ mod tests {
                         strategy: "order".into(),
                         sticky: "off".into(),
                         priority: None,
+                        busy_policy: None,
                         members: vec![config::RoutingMember {
                             id: "mem-b".into(),
                             provider: prov_b.clone(),
