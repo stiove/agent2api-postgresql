@@ -327,7 +327,7 @@ pub fn record(account_id: &str, usage: &Value, now_ms: i64) {
     #[cfg(feature = "postgres-backend")]
     if let Some(Storage::Postgres(db)) = STORAGE.get() {
         let outcome = run_blocking(|| async {
-            db.credit_snapshots().record(account_id, &snapshots, now_ms).await
+            db.credit_snapshots().record(account_id, &snapshots, usage, now_ms).await
         });
         match outcome {
             Ok(true) if rollup_due(now_ms, &NEXT_ROLLUP_MS) => {

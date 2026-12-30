@@ -1,10 +1,10 @@
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { readFileSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { displayVersion } from './display-version'
 
-const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const CHUNKS_OUT_DIR = fileURLToPath(new URL('../ui/islands/chunks', import.meta.url))
 const ENTRY_ID = fileURLToPath(new URL('./src/index.tsx', import.meta.url)).replace(/\\/g, '/')
 
@@ -140,7 +140,7 @@ export default defineConfig({
   },
   define: {
     'process.env.NODE_ENV': JSON.stringify('production'),
-    __AGENT2API_DISPLAY_VERSION__: JSON.stringify(`${version}-pg-stiove0.5`),
+    __AGENT2API_DISPLAY_VERSION__: JSON.stringify(displayVersion),
   },
   build: {
     outDir: '../ui/islands',

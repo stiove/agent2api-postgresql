@@ -5,6 +5,8 @@ use futures::TryStreamExt;
 use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 
+use super::request_stats::begin_write;
+#[cfg(test)]
 use super::request_stats::begin_request_transaction;
 use crate::server::core::key_usage::{KeyUsageSnapshot, PeriodBounds, WindowTotals};
 use crate::server::core::limiter::TokenFact;
@@ -64,7 +66,7 @@ impl<'a> RequestLedgerRepository<'a> {
         limiter: Option<&LimiterEvent<'_>>,
         key: Option<&KeyLedgerEvent<'_>>,
     ) -> Result<LedgerOutcome, String> {
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_write(self.pool).await?;
         let outcome = insert_usage_ledgers(&mut tx, limiter, key).await?;
         tx.commit().await.map_err(storage_error)?;
         Ok(outcome)
@@ -131,7 +133,8 @@ impl<'a> RequestLedgerRepository<'a> {
         if key_id.is_empty() {
             return Ok(());
         }
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_write(self.pool).await?;
+        lock_ledgers(&mut tx).await?;
         sqlx::query("DELETE FROM agent2api.api_key_usage_events WHERE key_id = $1")
             .bind(key_id.as_bytes())
             .execute(&mut *tx)
@@ -261,13 +264,25 @@ fn add_legacy_window(
     }
 }
 
-/// The caller holds the request lifecycle lock for this transaction. An
-/// already completed request can still contribute previously unrecorded quota.
+// Keep sequence allocation in commit order for the limiter watermark. Acquire
+// this lock last, independent of request history, including during fallback.
+async fn lock_ledgers(conn: &mut PgConnection) -> Result<(), String> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(i64::from_be_bytes(*b"a2ledger"))
+        .execute(conn).await.map_err(storage_error)?;
+    Ok(())
+}
+
+/// An earlier completion can still receive previously unrecorded usage.
 pub(super) async fn insert_usage_ledgers(
     conn: &mut PgConnection,
     limiter: Option<&LimiterEvent<'_>>,
     key: Option<&KeyLedgerEvent<'_>>,
 ) -> Result<LedgerOutcome, String> {
+    if limiter.is_none() && key.is_none() {
+        return Ok(LedgerOutcome::default());
+    }
+    lock_ledgers(conn).await?;
     let limiter_row_id = match limiter {
         Some(event) => insert_limiter_event(conn, event).await?,
         None => None,

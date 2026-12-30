@@ -62,8 +62,7 @@ impl RequestStats {
             return;
         }
         let bounds = self.retention_bounds();
-        let guard = self.guard();
-        let sqlite_finish = || self.with_conn_mut(&guard, |conn| {
+        let sqlite_finish = || self.with_conn_mut(&self.guard(), |conn| {
             let tx = conn.transaction()?;
             sql::update_running_progress(&tx, id, progress)?;
             let mut entries = {

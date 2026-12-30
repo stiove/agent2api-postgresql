@@ -4,7 +4,7 @@
 
 ## 已有 PostgreSQL 实例升级
 
-`3.7.10-pg-stiove0.7` 沿用应用表结构 v20（v20 在调试报文表增加采集模式与错误尝试记录列，并为积分快照及日汇总增加过期积分列），可沿用 `3.7.8-pg-stiove0.6` 或 `3.7.4-pg-stiove0.5` 的 Compose 项目、数据库、网关资产目录和账号密钥直接升级（从 v19 升级时启动会自动迁移到 v20）。注意旧版 v19 镜像会因数据库结构版本高于程序支持版本而拒绝启动，回退前请先备份数据库。
+`3.7.10-pg-stiove0.8` 沿用应用表结构 v20（v20 在调试报文表增加采集模式与错误尝试记录列，并为积分快照及日汇总增加过期积分列），可沿用 `3.7.10-pg-stiove0.7`、`3.7.8-pg-stiove0.6` 或 `3.7.4-pg-stiove0.5` 的 Compose 项目、数据库、网关资产目录和账号密钥直接升级（从 v19 升级时启动会自动迁移到 v20）。注意旧版 v19 镜像会因数据库结构版本高于程序支持版本而拒绝启动，回退前请先备份数据库。
 
 ## 初始化
 
@@ -44,7 +44,9 @@ docker compose --env-file /srv/private/agent2api.env -f docker-compose.postgres.
 
 ## 导入旧库
 
-1. 在隔离环境先跑完整演练。正式迁移时停止旧网关和写入方，保留原容器、镜像、环境文件和数据目录。用 SQLite Backup API 或已关闭且已完成 WAL 检查点的库文件制作独立快照。旧库应已由原版网关完成启动迁移和后台历史整理，见[存储清单](postgresql-storage-inventory.md)。
+以下步骤适用于 **SQLite 应用表结构 v45 → PostgreSQL 应用表结构 v20**。先用 `PRAGMA user_version` 确认 SQLite 快照版本。导入器会校验两端的表结构、字段和行数据，并检查 v18 至 v20 新增字段的默认值。已运行 PG 版本的实例直接按上方升级流程更新网关。
+
+1. 在隔离环境先跑完整演练。正式迁移时停止旧网关和写入方，保留原容器、镜像、环境文件和数据目录。用 SQLite Backup API 或已关闭且已完成 WAL 检查点的库文件制作独立快照。请使用与 v45 兼容的网关完成后台历史整理，见[存储清单](postgresql-storage-inventory.md)。
 2. 将全部匹配的密钥文件、已注册插件版本目录、插件注册表、UMID 和附件复制到新的资产目录。保留文件所有权与可执行位。环境变量或独立挂载提供的密钥和文件按原方式配置到新容器。SQLite 主库和 WAL、SHM、journal 留在原数据目录和独立快照中。
 3. 使用能访问 Docker 内部网络 `agent2api-pg_database` 的 Linux 工具容器或受控迁移主机。迁移工具需要 Python 3.11 或以上、SQLite 3.37 或以上、`psql` 和同平台的 PostgreSQL 版 `agent2api-server`。使用下方命令从已构建镜像中提取二进制，制作工具容器，并为 libpq 准备独立的密码文件。
 4. 先验证源库，再导入新建的专用空库。对同一快照重跑且收到 `already_identical`，即完成逐表比对。数据库大时需要为快照、暂存与备份预留空间。完整工具选项见[迁移手册](../tools/postgres-migration/README.md)。
@@ -73,9 +75,9 @@ docker run --rm --network agent2api-pg_database --entrypoint sh \
     install -m 0600 /migration/pgpass /tmp/pgpass
     install -m 0700 /migration/agent2api-server /tmp/agent2api-server
     export PGPASSFILE=/tmp/pgpass
-    python3 -B /tools/import_snapshot_v17.py /snapshot/agent2api.db \
+    python3 -B /tools/import_snapshot_v20.py /snapshot/agent2api.db \
       --stats-extractor /tmp/agent2api-server --check-source
-    python3 -B /tools/import_snapshot_v17.py /snapshot/agent2api.db \
+    python3 -B /tools/import_snapshot_v20.py /snapshot/agent2api.db \
       --stats-extractor /tmp/agent2api-server --database agent2api
   '
 ```

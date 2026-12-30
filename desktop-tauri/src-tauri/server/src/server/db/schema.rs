@@ -231,6 +231,9 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     "codexResetCreditPending",
     // 模型行为指纹持久化探测结果（core::fingerprint::records）：本地探测记录，不进云同步，也不能在保存网关配置时被清空。
     "modelFingerprintRecords",
+    // 兑换码属于本机领取记录，独立于网关配置与云同步。
+    "voucherClientId",
+    "voucherClaimedMap",
 ];
 
 pub(crate) const DOCS_BUNDLE_CACHE_KEY_PREFIX: &str = "docsBundleCache:v1:";

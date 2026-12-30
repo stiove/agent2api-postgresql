@@ -76,6 +76,7 @@ async fn requests_complete_once_and_keep_order_and_exact_diagnostics() -> Result
             || second_outcome == completed && first_outcome == RecordOutcome::AlreadyRecorded
     );
     assert!(!first.update_running(id, &progress).await?);
+    assert!(first.record_started(&started).await?.is_none());
     let terminal = second.load(row_id).await?.expect("completed row");
     assert_eq!(terminal.entry.status, 200);
     assert!(terminal.entry.phase.is_empty());
@@ -173,5 +174,37 @@ async fn requests_complete_once_and_keep_order_and_exact_diagnostics() -> Result
     assert_eq!(stale.entry.duration_ms, 31);
     let day = first.daily(&date).await?.expect("daily aggregate");
     assert_eq!((day.requests, day.successful, day.tokens), (4, 2, 14));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
+async fn slow_capture_does_not_block_completion_or_quota_and_concurrent_days_are_exact() -> Result<(), String> {
+    let url = std::env::var("AGENT2API_TEST_POSTGRES_URL").expect("disposable PG fixture");
+    let store = PostgresStore::connect(&url).await?;
+    let requests = store.request_stats();
+    let ts = 2_352_283_200_000;
+    let first = example("fixture-capture-independent-1", ts, 200);
+    let second = example("fixture-capture-independent-2", ts, 200);
+    let upload = begin_capture(&store.pool).await?;
+    let unrelated = begin_live_request(&store.pool, "other-request").await?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::try_join!(requests.record_terminal(&first, true), requests.record_terminal(&second, true))
+    }).await.expect("unrelated requests or capture blocked completion")?;
+    unrelated.rollback().await.map_err(storage_error)?;
+    upload.rollback().await.map_err(storage_error)?;
+    let day = requests.daily(&request_day_key(ts)).await?.expect("daily stats");
+    assert_eq!((day.requests, day.tokens), (2, 14));
+
+    let maintenance = begin_request_transaction(&store.pool).await?;
+    let event = KeyLedgerEvent {
+        request_id: &first.id, key_id: "fixture-key-independent", ts, tokens: 7, requests: 1,
+    };
+    let ledgers = store.request_ledgers();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), ledgers.persist(None, Some(&event)))
+        .await.expect("quota fallback waited on request history")?;
+    assert!(result.key_row_id.is_some());
+    maintenance.rollback().await.map_err(storage_error)?;
+    assert!(ledgers.persist(None, Some(&event)).await?.key_row_id.is_none());
     Ok(())
 }

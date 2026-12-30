@@ -22,6 +22,6 @@
 
 ## 版本和许可
 
-PG 二开代码维护在 `beta` 分支。以 `3.7.10-pg-stiove0.7` 为例，`3.7.10` 是合入的上游版本，`pg-stiove0.7` 是二开版本标识。
+PG 二开代码维护在 `beta` 分支。以 `3.7.10-pg-stiove0.8` 为例，`3.7.10` 是合入的上游版本，`pg-stiove0.8` 是二开版本标识。
 
 基于 `aimod-cc` 与贡献者维护的 [Agent2API](https://github.com/aimod-cc/Agent2API)，使用 [AGPL-3.0](../LICENSE) 许可证。

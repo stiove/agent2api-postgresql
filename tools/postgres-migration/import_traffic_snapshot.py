@@ -46,7 +46,7 @@ def _stage_statement(table: str, columns: list[tuple]) -> bytes:
     fields = ", ".join(_field_list(columns))
     return f"""\
 \\.
-CREATE TEMP TABLE {table}_import_stage (LIKE agent2api.{table}) ON COMMIT DROP;
+CREATE TEMP TABLE {table}_import_stage (LIKE agent2api.{table} INCLUDING DEFAULTS) ON COMMIT DROP;
 ALTER TABLE pg_temp.{table}_import_stage ADD PRIMARY KEY (id), ADD UNIQUE (row_id);
 COPY pg_temp.{table}_import_stage ({fields}) FROM STDIN;
 """.encode("ascii")

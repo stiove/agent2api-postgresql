@@ -2,7 +2,7 @@ use futures::TryStreamExt;
 use serde::Deserialize;
 
 use super::{
-    apply_filters, begin_request_transaction, decode, list_requests, storage_error, PgConnection,
+    apply_filters, begin_cleanup, decode, list_requests, storage_error, PgConnection,
     PgPool, Postgres, QueryBuilder, RequestQuery, RequestRecord, RequestStatsRepository,
     Transaction,
 };
@@ -165,7 +165,7 @@ impl RequestStatsRepository<'_> {
         filter: &RequestQuery,
         options: ClearOptions,
     ) -> Result<RequestClearResult, String> {
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_cleanup(self.pool).await?;
         let result = clear_in(&mut tx, filter, options).await?;
         tx.commit().await.map_err(storage_error)?;
         Ok(result)

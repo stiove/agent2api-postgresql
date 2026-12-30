@@ -98,7 +98,7 @@ async fn clear_deduplicates_raw_by_id_keeps_daily_and_removes_local_refs() -> Re
     let store = PostgresStore::connect(&url).await?;
     // Keep the entire synthetic fixture in a transaction so other repository
     // tests never see the extra raw records.
-    let mut tx = begin_request_transaction(&store.pool).await?;
+    let mut tx = begin_cleanup(&store.pool).await?;
     let id = "fixture-query-cleanup\u{0}shared";
     let model = "fixture-query-cleanup-model";
     let ts = 1_735_970_400_123;

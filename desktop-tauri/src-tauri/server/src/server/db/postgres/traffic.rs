@@ -1,10 +1,12 @@
 //! Upstream debug traffic and downstream request bodies. Capture decisions
-//! stay at the caller. Writes share the request lifecycle transaction lock so
+//! stay at the caller. Writes share the capture lock with other uploads so
 //! a concurrent history cleanup cannot reintroduce removed downstream rows.
 
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 
+use super::request_stats::begin_capture;
+#[cfg(test)]
 use super::request_stats::begin_request_transaction;
 use crate::server::core::debug_traffic::{TrafficEntry, MAX_ENTRIES};
 use crate::server::request_stats::MAX_RAW_ROWS;
@@ -15,6 +17,7 @@ mod tests;
 
 pub struct TrafficRepository<'a> {
     pool: &'a PgPool,
+    slots: &'a tokio::sync::Semaphore,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,13 +51,14 @@ type UpstreamRow = (
 );
 
 impl<'a> TrafficRepository<'a> {
-    pub(super) fn new(pool: &'a PgPool) -> Self {
-        Self { pool }
+    pub(super) fn new(pool: &'a PgPool, slots: &'a tokio::sync::Semaphore) -> Self {
+        Self { pool, slots }
     }
 
     /// Save the latest upstream exchange, even if its request row has not
     /// been recorded. Keep the original sort position if its ID was reused.
     pub async fn record_upstream(&self, mut entry: TrafficEntry) -> Result<(), String> {
+        let _slot = self.slots.acquire().await.map_err(|_| "调试报文写入已停止")?;
         entry.redact_for_storage();
         let headers = entry.request_headers.to_string();
         let body = entry.request_body.to_string();
@@ -78,7 +82,7 @@ impl<'a> TrafficRepository<'a> {
             &error_attempts,
         ])?;
 
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_capture(self.pool).await?;
         sqlx::query(
             "INSERT INTO agent2api.debug_traffic
                  (id, ts, url, provider, request_headers, request_body,
@@ -110,6 +114,13 @@ impl<'a> TrafficRepository<'a> {
         .await
         .map_err(storage_error)?;
 
+        tx.commit().await.map_err(storage_error)?;
+        // Trim separately, after the upload releases its row lock. Concurrent
+        // captures must not deadlock by trying to delete each other's rows.
+        let mut tx = begin_capture(self.pool).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(i64::from_be_bytes(*b"a2itrimu"))
+            .execute(&mut *tx).await.map_err(storage_error)?;
         sqlx::query(
             "DELETE FROM agent2api.debug_traffic WHERE id IN (
                  SELECT id FROM agent2api.debug_traffic ORDER BY ts DESC, row_id DESC OFFSET $1
@@ -163,8 +174,9 @@ impl<'a> TrafficRepository<'a> {
         if id.is_empty() || (request.is_empty() && response.is_empty()) {
             return Ok(false);
         }
+        let _slot = self.slots.acquire().await.map_err(|_| "调试报文写入已停止")?;
         let size = body_size(&[request, response])?;
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_capture(self.pool).await?;
         let inserted = sqlx::query(
             "INSERT INTO agent2api.request_raw (id, ts, request_body, response_body, size, truncated)
              SELECT $1, $2, $3, $4, $5, false
@@ -226,13 +238,13 @@ impl<'a> TrafficRepository<'a> {
 
     /// Trim at the maintenance interval, separately from capturing a body.
     pub async fn prune_downstream(&self) -> Result<u64, String> {
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_capture(self.pool).await?;
         let removed = Self::prune_downstream_in(&mut tx).await?;
         tx.commit().await.map_err(storage_error)?;
         Ok(removed)
     }
 
-    /// The caller must hold the request lifecycle lock for this transaction.
+    /// The caller holds the shared capture lock for this transaction.
     pub(super) async fn prune_downstream_in(conn: &mut PgConnection) -> Result<u64, String> {
         sqlx::query(
             "DELETE FROM agent2api.request_raw WHERE id IN (

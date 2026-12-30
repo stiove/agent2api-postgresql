@@ -38,6 +38,9 @@ def create_v13_snapshot(snapshot, omitted_table=None):
     ddl = re.search(r'const CREATE_TABLE_SQL: &str = "([^"]+)";', source)[1]
     with closing(sqlite3.connect(snapshot)) as db, db:
         db.executescript(ddl)
+        # The historical v45 source predates the expiry split.
+        db.execute("ALTER TABLE account_credit_snapshots DROP COLUMN credit_expired")
+        db.execute("ALTER TABLE account_credit_daily DROP COLUMN credit_expired")
         db.execute(
             "INSERT INTO account_credit_snapshots VALUES (?, ?, ?, ?, ?, ?)",
             (ACCOUNT, WALLET, -10, 5e-324, float("-inf"), float("inf")),

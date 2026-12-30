@@ -197,7 +197,7 @@ def initialize_schema(cleanup, image, postgres, binary_volume):
                       "PostgreSQL schema-only initialization failed")
     receipt = postgres_client(
         postgres, ROLE,
-        "SELECT min(version) = 1 AND count(*) = max(version) AND max(version) >= 19 "
+        "SELECT min(version) = 1 AND count(*) = max(version) AND max(version) = 20 "
         "AND NOT EXISTS (SELECT 1 FROM agent2api.kv) "
         "AND NOT EXISTS (SELECT 1 FROM agent2api.accounts) "
         "FROM agent2api.schema_migrations", password=APP_PASSWORD,
@@ -666,8 +666,11 @@ def fixture_credit_history(postgres):
 
 def verify_credit_history(gateway, headers):
     report = gateway.require("/api/stats/credits?range=all", headers=headers)
-    totals = {row["id"]: (row["creditUsed"], row["resets"]) for row in report["accounts"]}
-    require_check(totals == {"balance-only": (13.5, 0), "mixed": (3, 0)},
+    # The balance-only account had no requests on that date, so both drops
+    # count as expiry. The mixed account uses only the cumulative wallet.
+    totals = {row["id"]: (row["creditUsed"], row["creditExpired"], row["resets"])
+              for row in report["accounts"]}
+    require_check(totals == {"balance-only": (0, 13.5, 0), "mixed": (3, 0, 0)},
                   "Balance-only credits, recharge handling or cumulative-wallet priority differed")
 
 

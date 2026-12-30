@@ -31,7 +31,7 @@ REQUEST_COMPARISON = "\n                  ".join(
 )
 REQUEST_STAGE = f"""\
 \\.
-CREATE TEMP TABLE requests_import_stage (LIKE agent2api.requests) ON COMMIT DROP;
+CREATE TEMP TABLE requests_import_stage (LIKE agent2api.requests INCLUDING DEFAULTS) ON COMMIT DROP;
 ALTER TABLE pg_temp.requests_import_stage ADD PRIMARY KEY (row_id);
 COPY pg_temp.requests_import_stage ({REQUEST_COLUMNS}) FROM STDIN;
 """.encode("ascii")

@@ -40,6 +40,14 @@ impl LimiterEvent<'_> {
     }
 }
 
+fn note_credit_activity(record: &super::RequestEntry) {
+    if !record.is_test && !record.account_id.is_empty()
+        && (record.status == 0 || (200..400).contains(&record.status) || record.total_tokens > 0)
+    {
+        crate::server::core::credit_expiry::note_real_request(&record.account_id, record.ts);
+    }
+}
+
 impl RequestStats {
     pub fn record(&self, entry: NewRequestEntry) {
         self.record_with_limiter(entry, None);
@@ -137,14 +145,8 @@ impl RequestStats {
             })
         };
         if let Some((_, _, terminal_exists, did_trim)) = outcome {
-            if !terminal_exists
-                && !record.is_test
-                && !record.account_id.is_empty()
-                && (record.status == 0
-                    || (200..400).contains(&record.status)
-                    || record.total_tokens > 0)
-            {
-                crate::server::core::credit_expiry::note_real_request(&record.account_id, record.ts);
+            if !terminal_exists {
+                note_credit_activity(&record);
             }
             if did_trim {
                 self.origin_daily_cache.invalidate();
@@ -189,17 +191,16 @@ impl RequestStats {
         limiter: Option<&LimiterEvent<'_>>,
         key: Option<&KeyLedgerEvent<'_>>,
     ) {
-        let result = {
-            let _guard = self.guard();
-            run_blocking(|| async {
-                postgres
-                    .request_stats()
-                    .record_terminal_with_retention(record, write_request_row, limiter, key, Some(retention))
-                    .await
-            })
-        };
+        let result = run_blocking(|| async {
+            postgres.request_stats()
+                .record_terminal_with_retention(record, write_request_row, limiter, key, Some(retention))
+                .await
+        });
         let usage = match result {
             Ok((outcome, usage, trimmed)) => {
+                if matches!(outcome, RecordOutcome::Recorded { .. }) {
+                    note_credit_activity(record);
+                }
                 if trimmed {
                     self.origin_daily_cache.invalidate();
                 } else if matches!(outcome, RecordOutcome::Recorded { .. }) {
@@ -276,8 +277,7 @@ impl RequestStats {
         let client_model = clamp_model_cow(client_model);
         let bounds = self.retention_bounds();
         let maintain = self.should_maintain();
-        let guard = self.guard();
-        let sqlite_outcome = || self.with_conn_mut(&guard, |conn| {
+        let sqlite_outcome = || self.with_conn_mut(&self.guard(), |conn| {
             let tx = conn.transaction()?;
             sql::insert_started_request(&tx, id, ts, &model, &client_model, client_reasoning, client_protocol, source, is_test)?;
             let finished = lifecycle::finish_stale(&tx, stale_cutoff(), now_ms())?;
@@ -333,8 +333,7 @@ impl RequestStats {
 
     pub fn sweep_stale_running(&self) {
         let bounds = self.retention_bounds();
-        let guard = self.guard();
-        let sqlite_finish = || self.with_conn_mut(&guard, |conn| {
+        let sqlite_finish = || self.with_conn_mut(&self.guard(), |conn| {
             let tx = conn.transaction()?;
             let finished = lifecycle::finish_stale(&tx, stale_cutoff(), now_ms())?;
             daily::delete_daily_before(&tx, &bounds.daily_key)?;
@@ -374,9 +373,8 @@ impl RequestStats {
             copy
         });
         let progress = clamped_progress.as_ref().unwrap_or(progress);
-        let guard = self.guard();
         let sqlite_update = || self
-            .with_conn_mut(&guard, |conn| sql::update_running_progress(conn, id, progress))
+            .with_conn_mut(&self.guard(), |conn| sql::update_running_progress(conn, id, progress))
             .map(|rows| rows > 0);
         #[cfg(feature = "postgres-backend")]
         let result = if let Some(postgres) = &self.postgres {

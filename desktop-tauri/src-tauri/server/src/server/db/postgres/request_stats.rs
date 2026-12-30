@@ -17,6 +17,7 @@ mod usage_report;
 pub use queries::{RequestClearPreview, RequestClearResult, RequestPage, RequestSummary};
 
 const REQUEST_LOCK_ID: i64 = i64::from_be_bytes(*b"a2ireqst");
+const CAPTURE_LOCK_ID: i64 = i64::from_be_bytes(*b"a2icaptu");
 const STALE_ERROR: &str = "网关重启或流中断，请求未能完成";
 
 pub struct RequestStatsRepository<'a> {
@@ -42,7 +43,7 @@ impl<'a> RequestStatsRepository<'a> {
 
     /// Accept a normalized started entry and keep at most one active row per ID.
     pub async fn record_started(&self, entry: &RequestEntry) -> Result<Option<i64>, String> {
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_live_request(self.pool, &entry.id).await?;
         let row_id = record_started_in(&mut tx, entry).await?;
         tx.commit().await.map_err(storage_error)?;
         Ok(row_id)
@@ -55,17 +56,15 @@ impl<'a> RequestStatsRepository<'a> {
         now: i64,
         bounds: Option<&RetentionBounds>,
     ) -> Result<(Vec<RequestEntry>, bool), String> {
-        let mut tx = begin_request_transaction(self.pool).await?;
-        record_started_in(&mut tx, entry).await?;
-        let finished = finish_stale_in(&mut tx, stale_before, now).await?;
-        let trimmed = match bounds {
-            Some(bounds) => retention::prune_requests(
-                &mut tx, bounds.requests_ms, bounds.request_count,
-            ).await?,
-            None => false,
-        };
-        tx.commit().await.map_err(storage_error)?;
-        Ok((finished, trimmed))
+        self.record_started(entry).await?;
+        // A cleanup failure must not roll back a newly started request.
+        let Some(bounds) = bounds else { return Ok((Vec::new(), false)) };
+        let finished = self.finish_stale_with_retention(stale_before, now, None)
+            .await.unwrap_or_else(|error| {
+                eprintln!("[Stats] 清理已中断请求失败: {error}");
+                Vec::new()
+            });
+        Ok((finished, self.maintain_history(bounds).await))
     }
 
     pub async fn update_running(
@@ -76,7 +75,7 @@ impl<'a> RequestStatsRepository<'a> {
         if id.is_empty() {
             return Ok(false);
         }
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_live_request(self.pool, id).await?;
         let records = running_records(&mut tx, id).await?;
         let updated = !records.is_empty();
         for mut record in records {
@@ -125,21 +124,14 @@ impl<'a> RequestStatsRepository<'a> {
         if entry.status == 0 {
             return Err("Expected a terminal request status".to_owned());
         }
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_live_request(self.pool, &entry.id).await?;
         let outcome = record_terminal_in(&mut tx, entry, log_enabled).await?;
-        let mut trimmed = false;
-        if let (RecordOutcome::Recorded { row_id }, Some((bounds, maintain))) = (&outcome, retention) {
-            if row_id.is_some() && maintain {
-                trimmed = retention::prune_requests(
-                    &mut tx, bounds.requests_ms, bounds.request_count,
-                ).await?;
-            }
-            if row_id.is_some() || !entry.is_test {
-                retention::prune_daily(&mut tx, &bounds.daily_key).await?;
-            }
-        }
         let usage = insert_usage_ledgers(&mut tx, limiter, key).await?;
         tx.commit().await.map_err(storage_error)?;
+        let trimmed = match (&outcome, retention) {
+            (RecordOutcome::Recorded { .. }, Some((bounds, true))) => self.maintain_history(bounds).await,
+            _ => false,
+        };
         Ok((outcome, usage, trimmed))
     }
 
@@ -167,7 +159,7 @@ impl<'a> RequestStatsRepository<'a> {
         if id.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tx = begin_request_transaction(self.pool).await?;
+        let mut tx = begin_live_request(self.pool, id).await?;
         let records = running_records(&mut tx, id).await?;
         let mut finished = Vec::with_capacity(records.len());
         for mut record in records {
@@ -238,7 +230,7 @@ async fn record_started_in(
         return Err("Expected a running request with a non-empty ID".to_owned());
     }
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM agent2api.requests WHERE id = $1 AND status = 0)",
+        "SELECT EXISTS(SELECT 1 FROM agent2api.requests WHERE id = $1)",
     )
     .bind(entry.id.as_bytes())
     .fetch_one(&mut *conn)
@@ -339,25 +331,77 @@ async fn list_requests(
         .collect()
 }
 
-pub(super) async fn begin_request_transaction(
-    pool: &PgPool,
-) -> Result<Transaction<'_, Postgres>, String> {
+pub(super) async fn begin_write(pool: &PgPool) -> Result<Transaction<'_, Postgres>, String> {
     let mut tx = pool.begin().await.map_err(storage_error)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
+        .execute(&mut *tx).await.map_err(storage_error)?;
     sqlx::query("SET LOCAL lock_timeout = '5s'")
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?;
-    // Like the SQLite writer lock, this serializes deduplication across
-    // writes, including when neither a started row nor a daily row exists.
+    Ok(tx)
+}
+
+// Bulk edits exclude live writes. A live write only serializes its own ID,
+// including requests without a row yet. The two-int namespace is independent
+// of the bigint locks used for maintenance and quota accounting.
+async fn begin_live_request<'a>(pool: &'a PgPool, id: &str) -> Result<Transaction<'a, Postgres>, String> {
+    let mut tx = begin_write(pool).await?;
+    // Only retry a failed lock acquisition before any writes. Never replay a
+    // transaction after a commit with an unknown outcome.
+    if let Err(error) = lock_request_id(&mut tx, id).await {
+        if error.as_database_error().and_then(|e| e.code()).as_deref() != Some("55P03") {
+            return Err(storage_error(error));
+        }
+        tx.rollback().await.map_err(storage_error)?;
+        tx = begin_write(pool).await?;
+        lock_request_id(&mut tx, id).await.map_err(storage_error)?;
+    }
+    Ok(tx)
+}
+
+async fn lock_request_id(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(REQUEST_LOCK_ID)
+        .execute(&mut *conn).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(encode($2::bytea, 'hex')))")
+        .bind(i32::from_be_bytes(*b"a2id"))
+        .bind(id.as_bytes())
+        .execute(conn).await?;
+    Ok(())
+}
+
+pub(super) async fn begin_request_transaction(
+    pool: &PgPool,
+) -> Result<Transaction<'_, Postgres>, String> {
+    let mut tx = begin_write(pool).await?;
+    lock_history(&mut tx).await?;
+    Ok(tx)
+}
+
+async fn lock_history(conn: &mut PgConnection) -> Result<(), String> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(REQUEST_LOCK_ID)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
+        .execute(conn).await.map_err(storage_error)?;
+    Ok(())
+}
+
+// Body uploads can span megabytes. Only cleanup needs to wait for them, and
+// it must finish waiting before taking the request history lock.
+pub(super) async fn begin_capture(pool: &PgPool) -> Result<Transaction<'_, Postgres>, String> {
+    let mut tx = begin_write(pool).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(CAPTURE_LOCK_ID)
+        .execute(&mut *tx).await.map_err(storage_error)?;
+    Ok(tx)
+}
+
+async fn begin_cleanup(pool: &PgPool) -> Result<Transaction<'_, Postgres>, String> {
+    let mut tx = begin_write(pool).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(CAPTURE_LOCK_ID)
+        .execute(&mut *tx).await.map_err(storage_error)?;
+    lock_history(&mut tx).await?;
     Ok(tx)
 }
 
@@ -519,6 +563,12 @@ async fn add_to_daily(conn: &mut PgConnection, entry: &RequestEntry) -> Result<(
         return Ok(());
     }
     let date = request_day_key(entry.ts);
+    // Lock the day even for the first completion after midnight. Take the
+    // lock in a separate statement so READ COMMITTED sees the winning insert.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(i32::from_be_bytes(*b"a2dy"))
+        .bind(&date)
+        .execute(&mut *conn).await.map_err(storage_error)?;
     let stored = sqlx::query_scalar::<_, String>(
         "SELECT entry::text FROM agent2api.request_daily WHERE date = $1",
     )

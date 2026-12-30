@@ -38,10 +38,12 @@ impl<'a> CreditRepository<'a> {
         &self,
         account_id: &str,
         snapshots: &[CreditSnapshot],
+        usage: &Value,
         now: i64,
     ) -> Result<bool, String> {
         let mut tx = self.write_transaction().await?;
         let account = account_id.as_bytes();
+        let mut expired = 0.0;
         let primary = primary_snapshot(snapshots);
         if let Some(wallet) = primary {
             let last = sqlx::query_as(
@@ -53,19 +55,26 @@ impl<'a> CreditRepository<'a> {
             .fetch_optional(&mut *tx)
             .await
             .map_err(storage_error)?;
-            if !should_write_sample(last, wallet, now) {
+            let write = should_write_sample(last, wallet, now);
+            if wallet.wallet_type == BALANCE_WALLET {
+                expired = observe_balance(&mut tx, account_id, usage, now, last, wallet.credit_remaining, write).await?;
+            }
+            if !write {
+                // An expiry event can precede the next non-throttled sample.
+                tx.commit().await.map_err(storage_error)?;
                 return Ok(false);
             }
         }
         for snapshot in snapshots {
             sqlx::query(
                 "INSERT INTO agent2api.account_credit_snapshots
-                 (account_id, wallet_type, ts, credit_used, credit_remaining, credit_total)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                 (account_id, wallet_type, ts, credit_used, credit_remaining, credit_total, credit_expired)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (account_id, wallet_type, ts) DO UPDATE SET
                     credit_used = EXCLUDED.credit_used,
                     credit_remaining = EXCLUDED.credit_remaining,
-                    credit_total = EXCLUDED.credit_total",
+                    credit_total = EXCLUDED.credit_total,
+                    credit_expired = EXCLUDED.credit_expired",
             )
             .bind(account)
             .bind(snapshot.wallet_type.as_bytes())
@@ -73,6 +82,7 @@ impl<'a> CreditRepository<'a> {
             .bind(snapshot.credit_used)
             .bind(snapshot.credit_remaining)
             .bind(snapshot.credit_total)
+            .bind(if snapshot.wallet_type == BALANCE_WALLET { expired } else { 0.0 })
             .execute(&mut *tx)
             .await
             .map_err(storage_error)?;
@@ -160,6 +170,39 @@ impl<'a> CreditRepository<'a> {
     }
 }
 
+// Keep the per-account tracker in the existing credit metadata table. The
+// credit writer lock protects state changes, sample insertion and report reset.
+async fn observe_balance(
+    conn: &mut PgConnection,
+    account_id: &str,
+    usage: &Value,
+    now: i64,
+    last: Option<(i64, f64, f64)>,
+    remaining: f64,
+    write: bool,
+) -> Result<f64, String> {
+    let key = format!("expiry_state_v1:{account_id}").into_bytes();
+    let raw: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT value FROM agent2api.account_credit_meta WHERE key = $1",
+    ).bind(&key).fetch_optional(&mut *conn).await.map_err(storage_error)?;
+    let mut state: credit_expiry::ExpiryTrackState = raw.as_deref()
+        .map(serde_json::from_slice).transpose()
+        .map_err(|_| "积分过期跟踪状态格式错误".to_string())?.unwrap_or_default();
+    let same_day = last.is_some_and(|(ts, _, _)| day_of_local(ts) == day_of_local(now));
+    let expired = state.observe(account_id, Some(usage), now, last, remaining, same_day, write);
+    if state.needs_storage() {
+        let encoded = serde_json::to_vec(&state).map_err(|_| "积分过期跟踪状态编码失败".to_string())?;
+        sqlx::query(
+            "INSERT INTO agent2api.account_credit_meta (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        ).bind(key).bind(encoded).execute(conn).await.map_err(storage_error)?;
+    } else if raw.is_some() {
+        sqlx::query("DELETE FROM agent2api.account_credit_meta WHERE key = $1")
+            .bind(key).execute(conn).await.map_err(storage_error)?;
+    }
+    Ok(expired)
+}
+
 async fn first_snapshot(conn: &mut PgConnection) -> Result<Option<i64>, String> {
     sqlx::query_scalar("SELECT MIN(ts) FROM agent2api.account_credit_snapshots")
         .fetch_one(conn)
@@ -216,13 +259,16 @@ async fn refresh_rollups(conn: &mut PgConnection, now: i64) -> Result<(), String
         .await
         .map_err(storage_error)?;
     }
+    let today = day_of_local(now);
+    // Upgrade older rollups once, under the same lock as new samples. Only
+    // reclassify complete, reconciled series. Keep pruned/partial totals.
+    repair_expiry_split(conn, first, today, now).await?;
     let last: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT day FROM agent2api.account_credit_daily_days ORDER BY day DESC LIMIT 1",
     )
     .fetch_optional(&mut *conn)
     .await
     .map_err(storage_error)?;
-    let today = day_of_local(now);
     let mut next = match last.as_deref().and_then(decode_day) {
         Some(day) => day.succ_opt(),
         None => Some(first),
@@ -269,49 +315,83 @@ async fn refresh_rollups(conn: &mut PgConnection, now: i64) -> Result<(), String
     Ok(())
 }
 
+async fn repair_expiry_split(
+    conn: &mut PgConnection,
+    first: NaiveDate,
+    today: NaiveDate,
+    now: i64,
+) -> Result<(), String> {
+    let inserted = sqlx::query(
+        "INSERT INTO agent2api.account_credit_meta (key, value)
+         VALUES ('expiry_split_v1'::bytea, $1) ON CONFLICT DO NOTHING",
+    )
+    .bind(now.to_string().into_bytes())
+    .execute(&mut *conn).await.map_err(storage_error)?;
+    if inserted.rows_affected() == 0 {
+        return Ok(());
+    }
+    let days: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT DISTINCT day FROM agent2api.account_credit_daily
+         WHERE day >= $1 AND day < $2 AND credit_used > 0 AND credit_expired = 0",
+    )
+    .bind(date_key(first).into_bytes())
+    .bind(date_key(today).into_bytes())
+    .fetch_all(&mut *conn).await.map_err(storage_error)?;
+    for key in days {
+        let Some(day) = decode_day(&key) else { continue };
+        // A missing daily request row can also mean the history was pruned.
+        let has_history: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM agent2api.request_daily WHERE date = $1)",
+        ).bind(date_key(day)).fetch_one(&mut *conn).await.map_err(storage_error)?;
+        if !has_history {
+            continue;
+        }
+        let active = credit_expiry::load_day_active_accounts_pg(conn, day).await.map_err(storage_error)?;
+        for (id, series) in day_series(conn, day).await? {
+            let Some(usage) = daily_usage_for_series(&id, &series, &active, day_of_local).remove(&day) else { continue };
+            if usage.credit_expired <= 0.0 || usage.partial {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE agent2api.account_credit_daily
+                 SET credit_used = $3, credit_expired = $4
+                 WHERE account_id = $1 AND day = $2 AND credit_expired = 0
+                   AND samples = $5 AND abs(credit_used - $3 - $4) < 0.000001",
+            )
+            .bind(id.as_bytes()).bind(&key).bind(usage.credit_used).bind(usage.credit_expired)
+            .bind(series.len() as i64)
+            .execute(&mut *conn).await.map_err(storage_error)?;
+        }
+    }
+    Ok(())
+}
+
 type AccountSeries = BTreeMap<String, DaySeries>;
 
 async fn day_series(conn: &mut PgConnection, day: NaiveDate) -> Result<AccountSeries, String> {
     let Some((start, end)) = day_bounds(day) else { return Ok(BTreeMap::new()) };
-    let accounts: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT account_id FROM agent2api.account_credit_seen WHERE first_ts < $1 ORDER BY account_id",
+    // Read once per day. The cumulative wallet wins for the whole account-day.
+    type Point = (Vec<u8>, bool, i64, f64, f64, f64, f64);
+    let mut rows = sqlx::query_as::<_, Point>(
+        "SELECT account_id, wallet_type = $1 AS cumulative, ts, credit_used,
+                credit_remaining, credit_total, credit_expired
+         FROM agent2api.account_credit_snapshots
+         WHERE wallet_type IN ($1, $2) AND ts >= $3 AND ts < $4
+         ORDER BY account_id, cumulative DESC, ts",
     )
-    .bind(end)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(storage_error)?;
-    let mut out: AccountSeries = BTreeMap::new();
-    for account in accounts {
-        let used_points: Vec<(i64, f64, f64, f64)> = sqlx::query_as(
-            "SELECT ts, credit_used, credit_remaining, credit_total
-             FROM agent2api.account_credit_snapshots
-             WHERE account_id = $1 AND wallet_type = $2 AND ts >= $3 AND ts < $4 ORDER BY ts",
-        )
-        .bind(&account)
-        .bind(TOTAL_WALLET.as_bytes())
-        .bind(start)
-        .bind(end)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(storage_error)?;
-        if !used_points.is_empty() {
-            out.insert(utf8(account)?, DaySeries::Used(used_points));
-            continue;
-        }
-        let balance_points: Vec<(i64, f64, f64)> = sqlx::query_as(
-            "SELECT ts, credit_remaining, credit_expired
-             FROM agent2api.account_credit_snapshots
-             WHERE account_id = $1 AND wallet_type = $2 AND ts >= $3 AND ts < $4 ORDER BY ts",
-        )
-        .bind(&account)
-        .bind(BALANCE_WALLET.as_bytes())
-        .bind(start)
-        .bind(end)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(storage_error)?;
-        if !balance_points.is_empty() {
-            out.insert(utf8(account)?, DaySeries::Remaining(balance_points));
+    .bind(TOTAL_WALLET.as_bytes()).bind(BALANCE_WALLET.as_bytes())
+    .bind(start).bind(end).fetch(conn);
+    let mut out = BTreeMap::new();
+    while let Some((id, cumulative, ts, used, remaining, total, expired)) =
+        rows.try_next().await.map_err(storage_error)?
+    {
+        let series = out.entry(utf8(id)?).or_insert_with(|| {
+            if cumulative { DaySeries::Used(Vec::new()) } else { DaySeries::Remaining(Vec::new()) }
+        });
+        match series {
+            DaySeries::Used(points) if cumulative => points.push((ts, used, remaining, total)),
+            DaySeries::Remaining(points) => points.push((ts, remaining, expired)),
+            DaySeries::Used(_) => {}
         }
     }
     Ok(out)

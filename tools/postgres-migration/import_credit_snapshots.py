@@ -94,7 +94,7 @@ def stage_reviewed_table(
     if not check_source:
         yield f"""\
 \\.
-CREATE TEMP TABLE {table}_import_stage (LIKE agent2api.{table}) ON COMMIT DROP;
+CREATE TEMP TABLE {table}_import_stage (LIKE agent2api.{table} INCLUDING DEFAULTS) ON COMMIT DROP;
 ALTER TABLE {stage} ADD PRIMARY KEY ({", ".join(keys)});
 COPY {stage} ({field_list}) FROM STDIN;
 """.encode("ascii")

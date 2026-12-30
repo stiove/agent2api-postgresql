@@ -1103,6 +1103,12 @@ impl ServerState {
         crate::spawn_task(async move {
             logging::log("[Stats]", "历史统计整理已在后台开始（不阻塞面板打开）");
             let started = std::time::Instant::now();
+            #[cfg(feature = "postgres-backend")]
+            if let Some(store) = state.postgres() {
+                if let Err(error) = store.credit_snapshots().refresh_rollups(logging::now_ms()).await {
+                    logging::log("[Credits]", &format!("历史积分整理失败，将在下一次汇总时重试：{error}"));
+                }
+            }
             let stats = state.request_stats();
             let outcome = tokio::task::spawn_blocking(move || {
                 stats.remap_model_dimension_once();

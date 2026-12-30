@@ -71,6 +71,7 @@ where
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    capture_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl PostgresStore {
@@ -216,7 +217,9 @@ impl PostgresStore {
             .map_err(|_| "Could not connect to PostgreSQL".to_owned())?;
 
         migrate::apply(&pool).await?;
-        Ok(Self { pool })
+        // Leave pool capacity for request completion and quota accounting
+        // even while clients are sending several large debug bodies.
+        Ok(Self { pool, capture_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(3)) })
     }
 
     pub fn config(&self) -> ConfigRepository<'_> {
@@ -276,7 +279,7 @@ impl PostgresStore {
     }
 
     pub fn traffic(&self) -> TrafficRepository<'_> {
-        TrafficRepository::new(&self.pool)
+        TrafficRepository::new(&self.pool, &self.capture_slots)
     }
 
     pub(crate) fn usage_records(&self) -> usage_records::UsageRepository<'_> {

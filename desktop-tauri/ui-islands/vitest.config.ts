@@ -1,14 +1,12 @@
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import { fileURLToPath } from 'node:url'
-import { readFileSync } from 'node:fs'
-
-const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+import { displayVersion } from './display-version'
 
 export default defineConfig({
   plugins: [react()],
   define: {
-    __AGENT2API_DISPLAY_VERSION__: JSON.stringify(`${version}-pg-stiove0.5`),
+    __AGENT2API_DISPLAY_VERSION__: JSON.stringify(displayVersion),
   },
   resolve: {
     alias: {

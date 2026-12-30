@@ -1,5 +1,17 @@
 # Agent2API PostgreSQL migration tools
 
+## Current PostgreSQL gateway
+
+For a standalone SQLite schema v45 snapshot and a fresh PostgreSQL application schema v20 database, use `import_snapshot_v20.py`. Run the source check first, then import with the gateway stopped. The importer checks the same 32 application tables as the v17 importer and verifies the added columns against their v18–v20 defaults. See the [Docker migration guide](../../docs/postgresql-docker.zh-CN.md#导入旧库).
+
+```sh
+python tools/postgres-migration/import_snapshot_v20.py /path/to/stopped-snapshot.db --stats-extractor /path/to/agent2api-server --check-source
+python tools/postgres-migration/import_snapshot_v20.py /path/to/stopped-snapshot.db --stats-extractor /path/to/agent2api-server --database agent2api_migration_fixture
+```
+
+## Source checks and earlier schema versions
+
+
 `snapshot_audit.py` inventories a standalone SQLite backup of Agent2API v3.6.3 (SQLite schema 45). It prints schema metadata, row identity rules, foreign keys and reviewed sequence high-water marks. It never prints application rows, default expressions, credentials or raw request bodies. The structural hash compares the reviewed metadata only. It does not establish row parity or certify an input database as safe to import.
 
 ```sh

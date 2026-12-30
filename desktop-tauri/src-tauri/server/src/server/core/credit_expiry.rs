@@ -283,7 +283,7 @@ pub(crate) async fn load_day_active_accounts_pg(
             .await?;
         let mut out = HashSet::new();
         let Some(text) = raw else { return Ok(out) };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else { return Ok(out) };
+        let value: Value = serde_json::from_str(&text).map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
         let Some(items) = value.get("accountStats").and_then(Value::as_array) else { return Ok(out) };
         for item in items {
             let Some(id) = item.get("accountId").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) else { continue };
@@ -341,7 +341,7 @@ fn active_accounts_on_day_key(conn: &Connection, day_key: &str) -> rusqlite::Res
 // ─── 写入时上游明示过期追踪 ──────────────────────────────────
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct ExpiryTrackState {
+pub(crate) struct ExpiryTrackState {
     last_ts: i64,
     pending_expired: f64,
     seen_events: Vec<String>,
@@ -376,108 +376,9 @@ pub(crate) fn observe_balance_expiry(
 ) -> rusqlite::Result<f64> {
     let mut state = load_state(conn, account_id)?;
     let original_state = state.clone();
-    let prev_ts = if state.last_ts > 0 {
-        Some(state.last_ts)
-    } else {
-        last_sample.map(|(ts, _, _)| ts)
-    };
-
-    if let Some(usage) = usage {
-        let mut delta_explicit = 0.0;
-
-        // 1. 显式过期流水（如智谱清言 `{"name":"积分过期","amount":-200,"at":...,"record":true}`）
-        let events = extract_expiry_ledger_events(usage);
-        for event in events {
-            if state.seen_events.iter().any(|seen| seen == &event.key) {
-                continue;
-            }
-            if let Some(after_ts) = prev_ts {
-                if event.at > after_ts && event.at <= now_ms + CLOCK_SKEW_MS {
-                    delta_explicit += event.amount;
-                }
-            }
-            state.seen_events.push(event.key);
-        }
-        if state.seen_events.len() > MAX_SEEN_EVENTS {
-            let drain = state.seen_events.len() - MAX_SEEN_EVENTS;
-            state.seen_events.drain(0..drain);
-        }
-
-        // 2. 带到期时间的余额包（WorkBuddy / Trae / MiniMax Code 等）
-        let current_packs = extract_expiring_packs(usage);
-        let current_by_key: HashMap<&str, &TrackedPack> =
-            current_packs.iter().map(|pack| (pack.key.as_str(), pack)).collect();
-        if let Some(after_ts) = prev_ts {
-            for prev_pack in &state.tracked_packs {
-                if prev_pack.remain <= EPSILON {
-                    continue;
-                }
-                let crossed_expiry = prev_pack.expire_at <= now_ms + CLOCK_SKEW_MS
-                    && prev_pack.expire_at >= after_ts - CLOCK_SKEW_MS;
-                if !crossed_expiry {
-                    continue;
-                }
-                match current_by_key.get(prev_pack.key.as_str()) {
-                    None => {
-                        delta_explicit += prev_pack.remain;
-                    }
-                    Some(curr_pack) => {
-                        let rem_drop = prev_pack.remain - curr_pack.remain;
-                        if rem_drop > EPSILON {
-                            let used_rise = match (prev_pack.used, curr_pack.used) {
-                                (Some(pu), Some(cu)) if cu > pu => cu - pu,
-                                _ => 0.0,
-                            };
-                            let unexplained = (rem_drop - used_rise).max(0.0);
-                            if unexplained > EPSILON {
-                                delta_explicit += unexplained;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        state.tracked_packs = current_packs
-            .into_iter()
-            .filter(|pack| {
-                pack.remain > EPSILON
-                    && pack.expire_at > now_ms - CLOCK_SKEW_MS
-                    && pack.expire_at <= now_ms + TRACK_HORIZON_MS
-            })
-            .collect();
-        if delta_explicit > EPSILON {
-            state.pending_expired += delta_explicit;
-        }
-        state.last_ts = now_ms;
-    }
-
-    let stamped = if will_write_snapshot {
-        let drop = last_sample
-            .map(|(_, _, prev_rem)| (prev_rem - curr_remaining).max(0.0))
-            .unwrap_or(0.0);
-        let mut expired = if drop > EPSILON {
-            state.pending_expired.min(drop)
-        } else {
-            0.0
-        };
-        if same_local_day && drop - expired > EPSILON {
-            if let Some((prev_ts, _, _)) = last_sample {
-                if had_no_recent_request_in_memory(account_id, prev_ts, now_ms) {
-                    expired = drop;
-                }
-            }
-        }
-        state.pending_expired = 0.0;
-        expired
-    } else {
-        0.0
-    };
-
-    let has_worthwhile_state = !state.seen_events.is_empty()
-        || !state.tracked_packs.is_empty()
-        || state.pending_expired > EPSILON;
+    let stamped = state.observe(account_id, usage, now_ms, last_sample, curr_remaining, same_local_day, will_write_snapshot);
     if state != original_state {
-        if has_worthwhile_state {
+        if state.needs_storage() {
             save_state(conn, account_id, &state)?;
         } else if original_state != ExpiryTrackState::default() {
             conn.execute(
@@ -487,6 +388,120 @@ pub(crate) fn observe_balance_expiry(
         }
     }
     Ok(stamped)
+}
+
+impl ExpiryTrackState {
+    pub(crate) fn needs_storage(&self) -> bool {
+        !self.seen_events.is_empty() || !self.tracked_packs.is_empty() || self.pending_expired > EPSILON
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        account_id: &str,
+        usage: Option<&Value>,
+        now_ms: i64,
+        last_sample: Option<(i64, f64, f64)>,
+        curr_remaining: f64,
+        same_local_day: bool,
+        will_write_snapshot: bool,
+    ) -> f64 {
+        let prev_ts = if self.last_ts > 0 {
+            Some(self.last_ts)
+        } else {
+            last_sample.map(|(ts, _, _)| ts)
+        };
+
+        if let Some(usage) = usage {
+            let mut delta_explicit = 0.0;
+
+            // 1. 显式过期流水（如智谱清言 `{"name":"积分过期","amount":-200,"at":...,"record":true}`）
+            let events = extract_expiry_ledger_events(usage);
+            for event in events {
+                if self.seen_events.iter().any(|seen| seen == &event.key) {
+                    continue;
+                }
+                if let Some(after_ts) = prev_ts {
+                    if event.at > after_ts && event.at <= now_ms + CLOCK_SKEW_MS {
+                        delta_explicit += event.amount;
+                    }
+                }
+                self.seen_events.push(event.key);
+            }
+            if self.seen_events.len() > MAX_SEEN_EVENTS {
+                let drain = self.seen_events.len() - MAX_SEEN_EVENTS;
+                self.seen_events.drain(0..drain);
+            }
+
+            // 2. 带到期时间的余额包（WorkBuddy / Trae / MiniMax Code 等）
+            let current_packs = extract_expiring_packs(usage);
+            let current_by_key: HashMap<&str, &TrackedPack> =
+                current_packs.iter().map(|pack| (pack.key.as_str(), pack)).collect();
+            if let Some(after_ts) = prev_ts {
+                for prev_pack in &self.tracked_packs {
+                    if prev_pack.remain <= EPSILON {
+                        continue;
+                    }
+                    let crossed_expiry = prev_pack.expire_at <= now_ms + CLOCK_SKEW_MS
+                        && prev_pack.expire_at >= after_ts - CLOCK_SKEW_MS;
+                    if !crossed_expiry {
+                        continue;
+                    }
+                    match current_by_key.get(prev_pack.key.as_str()) {
+                        None => {
+                            delta_explicit += prev_pack.remain;
+                        }
+                        Some(curr_pack) => {
+                            let rem_drop = prev_pack.remain - curr_pack.remain;
+                            if rem_drop > EPSILON {
+                                let used_rise = match (prev_pack.used, curr_pack.used) {
+                                    (Some(pu), Some(cu)) if cu > pu => cu - pu,
+                                    _ => 0.0,
+                                };
+                                let unexplained = (rem_drop - used_rise).max(0.0);
+                                if unexplained > EPSILON {
+                                    delta_explicit += unexplained;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.tracked_packs = current_packs
+                .into_iter()
+                .filter(|pack| {
+                    pack.remain > EPSILON
+                        && pack.expire_at > now_ms - CLOCK_SKEW_MS
+                        && pack.expire_at <= now_ms + TRACK_HORIZON_MS
+                })
+                .collect();
+            if delta_explicit > EPSILON {
+                self.pending_expired += delta_explicit;
+            }
+            self.last_ts = now_ms;
+        }
+
+        if will_write_snapshot {
+            let drop = last_sample
+                .map(|(_, _, prev_rem)| (prev_rem - curr_remaining).max(0.0))
+                .unwrap_or(0.0);
+            let mut expired = if drop > EPSILON {
+                self.pending_expired.min(drop)
+            } else {
+                0.0
+            };
+            if same_local_day && drop - expired > EPSILON {
+                if let Some((prev_ts, _, _)) = last_sample {
+                    if had_no_recent_request_in_memory(account_id, prev_ts, now_ms) {
+                        expired = drop;
+                    }
+                }
+            }
+            self.pending_expired = 0.0;
+            expired
+        } else {
+            0.0
+        }
+    }
 }
 
 fn load_state(conn: &Connection, account_id: &str) -> rusqlite::Result<ExpiryTrackState> {

@@ -1,11 +1,42 @@
-use super::{begin_request_transaction, storage_error, PgConnection, RequestStatsRepository, RetentionBounds};
+use super::{begin_cleanup, begin_write, storage_error, PgConnection, RequestStatsRepository,
+    RetentionBounds, CAPTURE_LOCK_ID, REQUEST_LOCK_ID};
 
 impl RequestStatsRepository<'_> {
-    pub(crate) async fn prune(&self, bounds: &RetentionBounds) -> Result<(), String> {
-        let mut tx = begin_request_transaction(self.pool).await?;
-        prune_requests(&mut tx, bounds.requests_ms, bounds.request_count).await?;
+    pub(super) async fn maintain_history(&self, bounds: &RetentionBounds) -> bool {
+        self.try_prune(bounds).await.unwrap_or_else(|error| {
+            eprintln!("[Stats] 清理过期请求失败: {error}");
+            false
+        })
+    }
+
+    // Periodic maintenance is opportunistic. A queued exclusive lock would
+    // block new shared writers even while an earlier upload is still running.
+    async fn try_prune(&self, bounds: &RetentionBounds) -> Result<bool, String> {
+        let mut tx = begin_write(self.pool).await?;
+        for lock in [CAPTURE_LOCK_ID, REQUEST_LOCK_ID] {
+            let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                .bind(lock).fetch_one(&mut *tx).await.map_err(storage_error)?;
+            if !acquired {
+                tx.rollback().await.map_err(storage_error)?;
+                return Ok(false);
+            }
+        }
+        Self::prune_in(tx, bounds).await
+    }
+
+    pub(crate) async fn prune(&self, bounds: &RetentionBounds) -> Result<bool, String> {
+        let tx = begin_cleanup(self.pool).await?;
+        Self::prune_in(tx, bounds).await
+    }
+
+    async fn prune_in(
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        bounds: &RetentionBounds,
+    ) -> Result<bool, String> {
+        let trimmed = prune_requests(&mut tx, bounds.requests_ms, bounds.request_count).await?;
         prune_daily(&mut tx, &bounds.daily_key).await?;
-        tx.commit().await.map_err(storage_error)
+        tx.commit().await.map_err(storage_error)?;
+        Ok(trimmed)
     }
 }
 

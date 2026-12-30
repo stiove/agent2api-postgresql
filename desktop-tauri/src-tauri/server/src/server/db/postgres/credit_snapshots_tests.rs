@@ -110,3 +110,44 @@ fn postgres_credit_report_combines_rolled_history_and_new_samples() -> Result<()
             .map_err(storage_error)
     })
 }
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in tests/postgres"]
+async fn postgres_expiry_survives_throttling_and_repairs_only_reconciled_rollups() -> Result<(), String> {
+    let url = std::env::var("AGENT2API_TEST_POSTGRES_URL").expect("disposable PG fixture");
+    let mut url = url::Url::parse(&url).map_err(|_| "invalid fixture URL")?;
+    url.set_path("/agent2api_expiry_fixture");
+    let store = PostgresStore::connect(url.as_str()).await?;
+    let repo = store.credit_snapshots();
+    let date = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+    let ts = day_start(date).unwrap() + 12 * 3_600_000;
+    let key = date_key(date);
+    sqlx::query("INSERT INTO agent2api.request_daily (date, entry) VALUES ($1, $2)")
+        .bind(&key).bind(json!({"date":key,"accountStats":[{"accountId":"active","requests":1,"successful":1}]}).to_string())
+        .execute(&store.pool).await.map_err(storage_error)?;
+    let sample = |remaining| CreditSnapshot {
+        wallet_type: BALANCE_WALLET.into(), credit_used: 0.0, credit_remaining: remaining, credit_total: 100.0,
+    };
+    for id in ["active", "inactive", "partial"] {
+        assert!(repo.record(id, &[sample(100.0)], &json!({}), ts).await?);
+    }
+    let event = json!({"credits":[{"at":ts + 1500,"amount":-6,"name":"expired","record":true}]});
+    assert!(!repo.record("active", &[sample(94.0)], &event, ts + 2000).await?);
+    let reopened = PostgresStore::connect(url.as_str()).await?;
+    for id in ["active", "inactive", "partial"] {
+        assert!(reopened.credit_snapshots().record(id, &[sample(90.0)], &json!({}), ts + MIN_GAP_MS).await?);
+    }
+    sqlx::query("INSERT INTO agent2api.account_credit_daily (account_id, day, credit_used, resets, samples)
+                 VALUES ('active'::bytea,$1,10,0,2), ('inactive'::bytea,$1,10,0,2), ('partial'::bytea,$1,15,0,3)")
+        .bind(key.as_bytes()).execute(&store.pool).await.map_err(storage_error)?;
+    sqlx::query("INSERT INTO agent2api.account_credit_daily_days (day) VALUES ($1)")
+        .bind(key.as_bytes()).execute(&store.pool).await.map_err(storage_error)?;
+    for _ in 0..2 {
+        repo.refresh_rollups(ts + 86_400_000).await?;
+        let rows: Vec<(f64, f64)> = sqlx::query_as(
+            "SELECT credit_used,credit_expired FROM agent2api.account_credit_daily ORDER BY account_id",
+        ).fetch_all(&store.pool).await.map_err(storage_error)?;
+        assert_eq!(rows, vec![(4.0, 6.0), (0.0, 10.0), (15.0, 0.0)]);
+    }
+    Ok(())
+}
